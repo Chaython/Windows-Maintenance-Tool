@@ -8,30 +8,12 @@ does not self-update, and keeps all writable state in the user's LocalAppData.
 The portable GitHub release is unchanged and still embeds an administrator
 manifest (`PS2EXE\Build-Exe.ps1 -RequireAdmin`).
 
-## What changed for the Store build
-
-| Area | Portable build | MSIX / Store build |
-| --- | --- | --- |
-| Launch elevation | `requireAdministrator` manifest | `asInvoker`, medium integrity |
-| Automatic UAC restart | Yes | Removed |
-| Manual elevation | Support/tray "Restart as Administrator" | Not offered |
-| Data location | `data\` beside the EXE | `%LOCALAPPDATA%\WindowsMaintenanceTool\data` (packaged apps redirect this to `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Local\WindowsMaintenanceTool\data`) |
-| Self-update | GitHub/WinGet updater | Disabled; Microsoft Store services the app |
-| Start with Windows | Elevated scheduled task | Disabled in packaged mode |
-| Take Ownership shell menu | HKCR registration | Disabled in packaged mode |
-| System Restore / HKLM export | Available when elevated | Blocked with an explanation |
-| Taskbar AppUserModelID | Explicit WMT ID | Package identity (system-assigned) |
-
-Admin-only actions are checked at runtime, not only hidden in the UI, so a
-button reached through search or automation still shows a clear permission
-message instead of failing halfway through.
-
 ## Store edition feature availability
 
-The Store package is intentionally a **safe, standard-user edition**. It is not
-a drop-in replacement for the portable build: the repair features that make WMT
-useful on an administrator account cannot run inside an MSIX package without
-violating Store policy.
+> **Read this first:** the Store package is a **safe, standard-user edition**,
+> not a drop-in replacement for the portable build. The repair features that
+> make WMT useful on an administrator account cannot run inside an MSIX package
+> without violating Store policy.
 
 | Page | Store MSIX | Portable build |
 | --- | --- | --- |
@@ -57,6 +39,24 @@ The Store edition therefore focuses on **updates, per-user tweaks, user
 cleanup, reports, and read-only diagnostics**. If a customer needs SFC, DISM,
 DNS repair, firewall editing, or driver cleanup, point them to the portable
 build.
+
+## What changed for the Store build
+
+| Area | Portable build | MSIX / Store build |
+| --- | --- | --- |
+| Launch elevation | `requireAdministrator` manifest | `asInvoker`, medium integrity |
+| Automatic UAC restart | Yes | Removed |
+| Manual elevation | Support/tray "Restart as Administrator" | Not offered |
+| Data location | `data\` beside the EXE | `%LOCALAPPDATA%\WindowsMaintenanceTool\data` (packaged apps redirect this to `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Local\WindowsMaintenanceTool\data`) |
+| Self-update | GitHub/WinGet updater | Disabled; Microsoft Store services the app |
+| Start with Windows | Elevated scheduled task | Disabled in packaged mode |
+| Take Ownership shell menu | HKCR registration | Disabled in packaged mode |
+| System Restore / HKLM export | Available when elevated | Blocked with an explanation |
+| Taskbar AppUserModelID | Explicit WMT ID | Package identity (system-assigned) |
+
+Admin-only actions are checked at runtime, not only hidden in the UI, so a
+button reached through search or automation still shows a clear permission
+message instead of failing halfway through.
 
 ## Prerequisites
 
