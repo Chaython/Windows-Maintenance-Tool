@@ -4,7 +4,11 @@ param(
     [string]$InputFile,
     [string]$OutputFile,
     [string]$IconFile,
-    [switch]$InstallPS2EXE
+    [switch]$InstallPS2EXE,
+    # Portable builds opt in to the embedded administrator manifest. Store/MSIX
+    # builds must leave this off: a requestedExecutionLevel of requireAdministrator
+    # fails Microsoft Store certification and Windows App Certification Kit.
+    [switch]$RequireAdmin
 )
 
 Set-StrictMode -Version 2.0
@@ -281,7 +285,9 @@ try {
 
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "NoConsole"
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "STA"
-    Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "RequireAdmin"
+    if ($RequireAdmin) {
+        Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "RequireAdmin"
+    }
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "DPIAware"
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "LongPaths"
 

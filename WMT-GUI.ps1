@@ -177,6 +177,56 @@ if ([string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
 $script:WmtRootPath = (Get-Location).Path
 }
 
+# ==========================================
+# PACKAGE IDENTITY / ELEVATION STATE
+# ==========================================
+# MSIX packages run at medium integrity. Microsoft Store policy does not allow
+# packaged apps to request administrator elevation at launch or at runtime.
+# Detect package identity once, then use it to select Store-safe behavior:
+# user-writable data, no self-update, and no UAC prompts.
+$script:WmtIsPackaged = $false
+$script:WmtPackageFullName = $null
+try {
+    if (-not ([System.Management.Automation.PSTypeName]'WmtPackageIdentity.Native').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace WmtPackageIdentity {
+    public static class Native {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetCurrentPackageFullName(ref uint packageFullNameLength, StringBuilder packageFullName);
+        public static bool IsPackaged() {
+            uint length = 0;
+            return GetCurrentPackageFullName(ref length, null) == 122; // ERROR_INSUFFICIENT_BUFFER
+        }
+        public static string GetPackageFullName() {
+            uint length = 0;
+            if (GetCurrentPackageFullName(ref length, null) != 122) { return null; }
+            var buffer = new StringBuilder((int)length);
+            return GetCurrentPackageFullName(ref length, buffer) == 0 ? buffer.ToString() : null;
+        }
+    }
+}
+'@
+    }
+    $script:WmtIsPackaged = [WmtPackageIdentity.Native]::IsPackaged()
+    if ($script:WmtIsPackaged) { $script:WmtPackageFullName = [WmtPackageIdentity.Native]::GetPackageFullName() }
+}
+catch { $script:WmtIsPackaged = $false }
+
+$script:WmtIsElevated = $false
+try {
+    $wmtIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $wmtPrincipal = New-Object System.Security.Principal.WindowsPrincipal($wmtIdentity)
+    $script:WmtIsElevated = [bool]$wmtPrincipal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+catch {}
+
+# Packaged apps must never attempt elevation. Unpackaged builds may offer a
+# user-initiated restart from the Support page when an admin task is needed.
+$script:WmtElevationAllowed = -not $script:WmtIsPackaged
+
 # HIDE CONSOLE + DPI + TOKEN MANIPULATOR (consolidated into one Add-Type call)
 # This prevents crashes if you run the script twice in the same session
 if (-not ([System.Management.Automation.PSTypeName]'WmtNativeStartup.Native').Type) {
@@ -236,7 +286,14 @@ namespace WmtTaskbarAppId {
 }
 '@
 }
-try { [void][WmtTaskbarAppId.Native]::SetCurrentProcessExplicitAppUserModelID($script:WmtTaskbarAppUserModelId) } catch {}
+# Packaged apps receive their AppUserModelID from package identity. Overriding
+# it breaks Start-menu/taskbar pinning for MSIX, so only apply it to portable builds.
+try {
+    if (-not $script:WmtIsPackaged) {
+        [void][WmtTaskbarAppId.Native]::SetCurrentProcessExplicitAppUserModelID($script:WmtTaskbarAppUserModelId)
+    }
+}
+catch {}
 if (-not ([System.Management.Automation.PSTypeName]'WmtTaskbarWindowAppId.Native').Type) {
     Add-Type -TypeDefinition @'
 using System;
@@ -630,33 +687,14 @@ finally {
     if ($startupProc) { try { $startupProc.Dispose() } catch {} }
 }
 
-# ADMIN CHECK
-$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
-if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
-try {
-    if ($script:WmtIsCompiledExe -and (Test-Path -LiteralPath $script:WmtLaunchPath)) {
-        Start-Process -FilePath $script:WmtLaunchPath -Verb RunAs -WorkingDirectory $script:WmtRootPath
-    }
-    elseif ($script:WmtScriptPath -and (Test-Path -LiteralPath $script:WmtScriptPath)) {
-        $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $script:WmtScriptPath))
-        Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -WindowStyle Hidden -WorkingDirectory $script:WmtRootPath
-    }
-    else {
-        throw "Could not resolve the WMT launch path."
-    }
-}
-catch {
-    try {
-        Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue
-        [System.Windows.MessageBox]::Show("Failed to restart Windows Maintenance Tool as administrator.`r`n`r`n$($_.Exception.Message)", "WMT Launch Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
-    }
-    catch {}
-}
-exit
-}
+# ELEVATION POLICY
+# WMT no longer elevates itself automatically. The GUI runs as the interactive
+# user so it can start from an MSIX package and from the Microsoft Store.
+# System-level actions report a permission error; portable-build users can
+# explicitly choose "Restart as Administrator" from Support or the tray menu.
+# MSIX/Store builds never request elevation.
 
-# Keep one elevated WMT process per interactive Windows session. A later launch
+# Keep one WMT process per interactive Windows session. A later launch
 # signals the existing window to restore/focus, then exits before doing any work.
 $script:WmtBackgroundWorkerMode = [bool]($AutoCleanWorker -or $CleanerRefreshWorker)
 $script:WmtSingleInstanceMutexName = "Local\WindowsMaintenanceTool.SingleInstance"
@@ -10115,22 +10153,30 @@ if (-not [string]::IsNullOrWhiteSpace($script:DataDir) -and [System.IO.Directory
     return $script:DataDir
 }
 
-$root = $script:WmtRootPath
-if ([string]::IsNullOrWhiteSpace($root)) {
-    foreach ($candidate in @($script:WmtLaunchPath, $script:WmtScriptPath, $PSCommandPath)) {
-        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
-            try {
-                $root = Split-Path -Parent $candidate
-                if (-not [string]::IsNullOrWhiteSpace($root)) { break }
+# MSIX install directories are read-only. Packaged builds keep mutable state
+# in the user's LocalAppData so settings, caches, backups, and logs survive
+# package updates and work for standard (non-administrator) users.
+if ($script:WmtIsPackaged) {
+    $dataPath = Join-Path $env:LOCALAPPDATA "WindowsMaintenanceTool\data"
+}
+else {
+    $root = $script:WmtRootPath
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        foreach ($candidate in @($script:WmtLaunchPath, $script:WmtScriptPath, $PSCommandPath)) {
+            if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+                try {
+                    $root = Split-Path -Parent $candidate
+                    if (-not [string]::IsNullOrWhiteSpace($root)) { break }
+                }
+                catch {}
             }
-            catch {}
         }
     }
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        $root = (Get-Location).Path
+    }
+    $dataPath = Join-Path $root "data"
 }
-if ([string]::IsNullOrWhiteSpace($root)) {
-    $root = (Get-Location).Path
-}
-$dataPath = Join-Path $root "data"
 try {
     if (-not [System.IO.Directory]::Exists($dataPath)) {
         [void][System.IO.Directory]::CreateDirectory($dataPath)
@@ -14489,6 +14535,10 @@ try {
     $utilsItem = New-Object System.Windows.Forms.ToolStripMenuItem -ArgumentList "Open Utilities"
     $themeItem = New-Object System.Windows.Forms.ToolStripMenuItem -ArgumentList "Toggle WMT theme"
     $themeItem.Name = "WmtThemeToggle"
+    $elevateItem = $null
+    if (-not $script:WmtIsPackaged -and -not $script:WmtIsElevated) {
+        $elevateItem = New-Object System.Windows.Forms.ToolStripMenuItem -ArgumentList "Restart as Administrator"
+    }
     $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem -ArgumentList "Exit WMT"
 
     [void]$menu.Items.Add($openItem)
@@ -14501,6 +14551,7 @@ try {
     [void]$menu.Items.Add($utilsItem)
     [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     [void]$menu.Items.Add($themeItem)
+    if ($elevateItem) { [void]$menu.Items.Add($elevateItem) }
     [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     [void]$menu.Items.Add($exitItem)
 
@@ -14542,6 +14593,9 @@ try {
     $driversItem.Add_Click({ Show-WmtTrayPage -ButtonName "btnTabDrivers" -PageName "Drivers" }.GetNewClosure())
     $utilsItem.Add_Click({ Show-WmtTrayPage -ButtonName "btnTabUtils" -PageName "Utilities" }.GetNewClosure())
     $themeItem.Add_Click({ Invoke-WmtTrayThemeToggle }.GetNewClosure())
+    if ($elevateItem) {
+        $elevateItem.Add_Click({ Restart-WmtAsAdministrator }.GetNewClosure())
+    }
     $exitItem.Add_Click({
             Invoke-WmtFinalExitFromTray -Window $Window
         }.GetNewClosure())
@@ -14782,6 +14836,12 @@ Invoke-WmtUiBackgroundCommand -Name "ReleaseDownloadStats" -Msg "Fetching latest
 
 # --- UPDATE CHECKER ---
 function Start-UpdateCheckBackground {
+# Microsoft Store packages are serviced by the Store. Downloading and replacing
+# the package EXE at runtime is not allowed for Store-distributed MSIX apps.
+if ($script:WmtIsPackaged) {
+    Write-GuiLog "Updates are delivered by the Microsoft Store; the in-app self-updater is disabled."
+    return
+}
 # 1. Access LogBox
 $lbStart = Get-Ctrl "LogBox"
 if ($lbStart) { 
@@ -25263,6 +25323,13 @@ return [string]$dialog.Tag
 function Invoke-RegistryTask {
 param([string]$Action)
 
+# Exporting/restoring HKLM requires an administrator token. Do not let the
+# operation fail halfway through; explain the requirement up front.
+if (-not $script:WmtIsElevated) {
+    Show-WmtStoreAdminUnavailable -Feature "Registry export/restore"
+    return
+}
+
 $bkDir = Join-Path (Get-DataPath) "RegistryBackups"
 if (-not (Test-Path $bkDir)) { New-Item -Path $bkDir -ItemType Directory | Out-Null }
 
@@ -33926,6 +33993,10 @@ Invoke-WmtUiBackgroundCommand -Name "WinREStatus" -Msg "Checking WinRE status...
 }
 
 function Invoke-QuickFixSuite {
+if (-not $script:WmtIsElevated) {
+    Show-WmtStoreAdminUnavailable -Feature "Quick Fix (SFC, DISM, and Windows Temp cleanup)"
+    return
+}
 $confirmMsg = @"
 Run Quick Fix now?
 
@@ -34057,6 +34128,10 @@ Remove-WmtFileDeferred -Path $tmpScript -DelayMs 2000
 
 # --- SYSTEM RESTORE MANAGER ---
 function Show-SystemRestoreManager {
+if (-not $script:WmtIsElevated) {
+    Show-WmtStoreAdminUnavailable -Feature "System Restore Manager"
+    return
+}
 try {
     if ($script:WmtRestoreManagerWindow -and $script:WmtRestoreManagerWindow.IsVisible) {
         $script:WmtRestoreManagerWindow.Activate() | Out-Null
@@ -37166,6 +37241,11 @@ return $helperPath
 function Set-WmtTakeOwnershipMenu {
 param([bool]$Enable)
 
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "The Take Ownership shell menu"
+    return
+}
+
 $helperPath = if ($Enable) { Get-WmtShellActionHelperPath } else { $null }
 $targets = @(
     @{Path = "Registry::HKEY_CLASSES_ROOT\*\shell\WMT_TakeOwnership"; Mode = "TakeOwnershipFile" },
@@ -37193,6 +37273,11 @@ foreach ($target in $targets) {
 
 function Set-WmtPowerShellHereMenu {
 param([bool]$Enable)
+
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "The Open PowerShell Here shell menu"
+    return
+}
 
 $helperPath = if ($Enable) { Get-WmtShellActionHelperPath } else { $null }
 $targets = @(
@@ -39728,8 +39813,17 @@ catch { & $failed $_ }
                             <Button Name="btnDebugMode" Content="Debug Logs: Off" Style="{StaticResource ActionBtn}" Height="32" MinWidth="135" Margin="0,0,8,8" ToolTip="Extra internal diagnostic error logging is disabled. Click to enable additional WMT troubleshooting logs."/>
                             <Button Name="btnRememberWindowSizes" Content="Remember Window Sizes: On" Style="{StaticResource ActionBtn}" Height="32" MinWidth="210" Margin="0,0,8,8" ToolTip="Remember and restore sizes and maximized states for resizable tool windows."/>
                             <Button Name="btnToggleTheme" Content="Toggle Theme" Style="{StaticResource ActionBtn}" Height="32" MinWidth="112" Margin="0,0,8,8" ToolTip="Switch between dark and light theme"/>
+                            <Button Name="btnRestartElevated" Content="Restart as Administrator" Style="{StaticResource ActionBtn}" Height="32" MinWidth="190" Margin="0,0,8,8" ToolTip="Restart the portable build with administrator rights. The Microsoft Store edition never elevates."/>
                         </WrapPanel>
                     </HeaderedContentControl>
+                </Border>
+
+                <!-- Store edition notice -->
+                <Border Name="brdStoreModeNotice" Style="{StaticResource CardStyle}" Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock Text="MICROSOFT STORE EDITION" Style="{StaticResource SubHeader}"/>
+                        <TextBlock Name="txtStoreModeNotice" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,0" Text="This build runs as a standard user and never requests administrator elevation. Read-only scans, diagnostics, and user-level cleanup work normally. Actions that change machine-wide settings are unavailable here; use the portable build from GitHub when you need administrator-level repair, driver, firewall, or Windows Update operations."/>
+                    </StackPanel>
                 </Border>
 
                 <!-- Credits Card -->
@@ -39776,6 +39870,7 @@ catch { & $failed $_ }
 $ErrorActionPreference = 'Stop'
 try {
 $window = New-WmtWindowFromFullXaml -Xaml $xaml -NoOwner
+$script:WmtMainWindow = $window
 } catch {
 Write-Host "FATAL: XAML load failed: $($_.Exception.Message)" -ForegroundColor Red
 Write-Host "Inner: $(($_.Exception.InnerException).Message)" -ForegroundColor Yellow
@@ -52689,6 +52784,14 @@ exit /b %WMT_EXIT%
         $storeFallbackUri = ""
         $storeFallbackWebUri = ""
         $skipReason = $null
+
+        # WMT itself is serviced by the Microsoft Store in packaged builds. The
+        # WinGet portable package cannot replace the read-only MSIX image.
+        if ($script:WmtIsPackaged -and $act -eq "Update" -and
+            [string]::Equals([string]$id, [string]$script:WmtWingetPackageId, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $skipReason = "The Microsoft Store edition updates through the Store. Use Microsoft Store > Library > Get updates."
+        }
+
         Write-Output "PROGRESS:${index}/${total}:$name"
         Write-Output "ITEM_SOURCE:$srcKey"
 
@@ -53242,7 +53345,8 @@ exit /b %WMT_EXIT%
             # the new one. If this row is WMT's own package and the running image
             # is the installed package EXE, move it aside so the upgrade can
             # proceed without exiting WMT or interrupting the rest of the batch.
-            if ($srcKey -eq "winget" -and $act -eq "Update" -and
+            if (-not $script:WmtIsPackaged -and
+                $srcKey -eq "winget" -and $act -eq "Update" -and
                 -not $isCustomUpdateCommand -and
                 [string]::IsNullOrWhiteSpace([string]$tmpl) -and
                 [string]::Equals($id, $wmtWingetPackageId, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -64590,9 +64694,17 @@ $btnWingetUninstall.Add_Click({
 # --- System Health ---
 $btnQuickFix.Add_Click({ Invoke-QuickFixSuite })
 $btnSFC.Add_Click({
-    Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "sfc /scannow; Write-Host; Write-Host ''Execution Complete.'' -ForegroundColor Green; Write-Host ''Press Enter to close...'' -NoNewline -ForegroundColor Gray; Read-Host"' -Verb RunAs -WindowStyle Normal
+    if (-not $script:WmtIsElevated) {
+        Show-WmtStoreAdminUnavailable -Feature "System File Checker (sfc /scannow)"
+        return
+    }
+    Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "sfc /scannow; Write-Host; Write-Host ''Execution Complete.'' -ForegroundColor Green; Write-Host ''Press Enter to close...'' -NoNewline -ForegroundColor Gray; Read-Host"' -WindowStyle Normal
 })
 $btnDISMCheck.Add_Click({
+    if (-not $script:WmtIsElevated) {
+        Show-WmtStoreAdminUnavailable -Feature "DISM component-store checks"
+        return
+    }
     $done = {
         param($results)
         $r = @($results | Where-Object { $_ -and $_.PSObject.Properties["Message"] } | Select-Object -Last 1)[0]
@@ -64602,7 +64714,11 @@ $btnDISMCheck.Add_Click({
         if ([bool]$r.NeedsRepair) {
             $prompt = Show-WmtMessageBox -Message "DISM found repairable corruption.`n`nRun DISM RestoreHealth now?" -Title "DISM CheckHealth" -Button YesNo -Image Question
             if ($prompt -eq [System.Windows.MessageBoxResult]::Yes) {
-                Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "dism /online /cleanup-image /restorehealth; Write-Host; Write-Host ''Execution Complete.'' -ForegroundColor Green; Write-Host ''Press Enter to close...'' -NoNewline -ForegroundColor Gray; Read-Host"' -Verb RunAs -WindowStyle Normal
+                if (-not $script:WmtIsElevated) {
+                    Show-WmtStoreAdminUnavailable -Feature "DISM RestoreHealth"
+                    return
+                }
+                Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "dism /online /cleanup-image /restorehealth; Write-Host; Write-Host ''Execution Complete.'' -ForegroundColor Green; Write-Host ''Press Enter to close...'' -NoNewline -ForegroundColor Gray; Read-Host"' -WindowStyle Normal
             }
         }
     }.GetNewClosure()
@@ -64636,7 +64752,11 @@ $btnDISMRestore.Add_Click({
 
 })
 $btnDISMRestore.Add_Click({
-    Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "dism /online /cleanup-image /restorehealth; Write-Host; Write-Host ''Execution Complete.'' -ForegroundColor Green; Write-Host ''Press Enter to close...'' -NoNewline -ForegroundColor Gray; Read-Host"' -Verb RunAs -WindowStyle Normal
+    if (-not $script:WmtIsElevated) {
+        Show-WmtStoreAdminUnavailable -Feature "DISM RestoreHealth"
+        return
+    }
+    Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "dism /online /cleanup-image /restorehealth; Write-Host; Write-Host ''Execution Complete.'' -ForegroundColor Green; Write-Host ''Press Enter to close...'' -NoNewline -ForegroundColor Gray; Read-Host"' -WindowStyle Normal
 })
 $btnCHKDSK.Add_Click({ Invoke-ChkdskAll })
 
@@ -69360,6 +69480,12 @@ function Set-WmtCompactRecompressSchedule {
         [ValidateRange(1, 1439)][int]$IntervalMinutes = 60
     )
 
+    # Scheduled recompression registers a SYSTEM/HIGHEST task. Store MSIX
+    # packages cannot add an elevation mechanism, so the schedule is disabled.
+    if ($script:WmtIsPackaged) {
+        throw "Automatic recompression scheduling is unavailable in the Microsoft Store edition because it requires a system-level scheduled task."
+    }
+
     $taskName = "Windows Maintenance Tool - Compact Recompress"
     $data = Get-WmtCompactTrackerData
 
@@ -73029,6 +73155,80 @@ if ($btnUpdateRepair) { $btnUpdateRepair.Add_Click({ Invoke-WindowsUpdateRepairF
 if ($btnCtxBuilder) { $btnCtxBuilder.Add_Click({ Show-ContextMenuBuilder }) }
 
 # --- Support ---
+function Show-WmtStoreAdminUnavailable {
+    param([string]$Feature = "This action")
+    $suffix = if ($script:WmtIsPackaged) {
+        "The Microsoft Store edition runs as a standard user and cannot request administrator elevation. Install the portable build from GitHub for this operation."
+    }
+    else {
+        "Choose 'Restart as Administrator' from the Support page or the tray menu, then try again."
+    }
+    Show-WmtMessageBox -Message ("$Feature requires administrator rights.`n`n$suffix") -Title "Administrator Rights Required" -Image Information | Out-Null
+}
+
+function Restart-WmtAsAdministrator {
+    if ($script:WmtIsPackaged) {
+        Show-WmtMessageBox -Message "The Microsoft Store edition runs as a standard user and cannot request administrator elevation.`n`nInstall the portable build from the GitHub releases page when you need system-level repair, driver, firewall, or Windows Update operations." -Title "Administrator Access" -Image Information | Out-Null
+        return
+    }
+    if ($script:WmtIsElevated) {
+        Show-WmtMessageBox -Message "Windows Maintenance Tool is already running as administrator." -Title "Administrator Access" -Image Information | Out-Null
+        return
+    }
+
+    try {
+        $launchPath = [string]$script:WmtLaunchPath
+        if ([string]::IsNullOrWhiteSpace($launchPath)) { throw "Could not resolve the WMT launch path." }
+
+        # Release the per-session mutex before starting the elevated copy,
+        # otherwise the new process would see the old instance and exit.
+        try {
+            if ($script:WmtSingleInstanceMutexOwned -and $script:WmtSingleInstanceMutex) {
+                $script:WmtSingleInstanceMutex.ReleaseMutex()
+            }
+        }
+        catch {}
+        try { if ($script:WmtSingleInstanceMutex) { $script:WmtSingleInstanceMutex.Dispose() } } catch {}
+        $script:WmtSingleInstanceMutex = $null
+        $script:WmtSingleInstanceMutexOwned = $false
+
+        if ($script:WmtIsCompiledExe -and (Test-Path -LiteralPath $launchPath -PathType Leaf)) {
+            Start-Process -FilePath $launchPath -Verb RunAs -WorkingDirectory $script:WmtRootPath -ErrorAction Stop
+        }
+        elseif ($script:WmtScriptPath -and (Test-Path -LiteralPath $script:WmtScriptPath -PathType Leaf)) {
+            $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $script:WmtScriptPath))
+            Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -WindowStyle Normal -WorkingDirectory $script:WmtRootPath -ErrorAction Stop
+        }
+        else {
+            throw "Could not resolve the WMT launch path."
+        }
+
+        $script:WmtAllowFinalClose = $true
+        if ($script:WmtMainWindow) { $script:WmtMainWindow.Close() }
+    }
+    catch {
+        # Reacquire the mutex so this instance keeps its single-instance role
+        # when UAC is cancelled or the elevated launch fails.
+        try {
+            $createdNew = $false
+            $script:WmtSingleInstanceMutex = [System.Threading.Mutex]::new($true, $script:WmtSingleInstanceMutexName, [ref]$createdNew)
+            $script:WmtSingleInstanceMutexOwned = [bool]$createdNew
+        }
+        catch {}
+        Show-WmtMessageBox -Message "Could not restart Windows Maintenance Tool as administrator.`n`n$($_.Exception.Message)" -Title "Administrator Access" -Image Error | Out-Null
+    }
+}
+
+if ($btnRestartElevated) {
+    $btnRestartElevated.Add_Click({ Restart-WmtAsAdministrator })
+    if ($script:WmtIsPackaged) {
+        $btnRestartElevated.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+    elseif ($script:WmtIsElevated) {
+        $btnRestartElevated.Content = "Running as Administrator"
+        $btnRestartElevated.IsEnabled = $false
+    }
+}
 if ($btnSupportDiscord) { $btnSupportDiscord.Add_Click({ Start-Process "https://discord.gg/bCQqKHGxja" }) }
 if ($btnSupportIssue) { $btnSupportIssue.Add_Click({ Start-Process "https://github.com/ios12checker/Windows-Maintenance-Tool/issues/new/choose" }) }
 if ($btnDonateIos12) { $btnDonateIos12.Add_Click({ Start-Process "https://github.com/sponsors/ios12checker" }) }
@@ -73104,6 +73304,13 @@ function Test-WmtStartWithWindows {
 
 function Set-WmtStartWithWindows {
     param([Parameter(Mandatory = $true)][bool]$Enabled)
+
+    # The startup task is registered with RunLevel=Highest to avoid UAC. That
+    # is an elevation mechanism and is not permitted for Store MSIX packages.
+    if ($script:WmtIsPackaged) {
+        Write-GuiLog "Start with Windows is unavailable in the Microsoft Store edition because it requires an elevated scheduled task."
+        return $false
+    }
 
     try {
         $service = New-WmtTaskSchedulerService
@@ -73222,6 +73429,14 @@ function Test-WmtStartupEntryValid {
 
 function Start-WmtStartWithWindowsTaskOperation {
     param([ValidateSet("Refresh", "Toggle")][string]$Action)
+    if ($script:WmtIsPackaged) {
+        # Refresh runs during startup; stay silent so packaged launches never
+        # open an unexpected dialog. Only explain the limitation on a click.
+        if ($Action -eq "Toggle") {
+            Show-WmtMessageBox -Message "Start with Windows is unavailable in the Microsoft Store edition.`n`nThe portable build can create an elevated startup task; Store packages must not register elevated tasks." -Title "Start with Windows" -Image Information | Out-Null
+        }
+        return
+    }
     $button = Get-Ctrl "btnStartWithWindows"
     if (-not $button) { return }
     $command = Get-WmtStartupCommand
@@ -73335,7 +73550,7 @@ function Update-WmtStartWithWindowsButton {
     Start-WmtStartWithWindowsTaskOperation -Action "Refresh"
 }
 
-if ($btnStartWithWindows) {
+if ($btnStartWithWindows -and -not $script:WmtIsPackaged) {
     Update-WmtStartWithWindowsButton
 
     $btnStartWithWindows.Add_Click({
@@ -81511,6 +81726,41 @@ try {
 catch {}
 }
 [void]$window.Add_Closed($onMainWindowClosed)
+
+# Apply Store-edition UI state. Packaged builds are standard-user only; make
+# the limitation visible and disable controls that are known to require UAC.
+if ($script:WmtIsPackaged) {
+    $storeNotice = Get-Ctrl "brdStoreModeNotice"
+    if ($storeNotice) { $storeNotice.Visibility = [System.Windows.Visibility]::Visible }
+
+    $storeStartButton = Get-Ctrl "btnStartWithWindows"
+    if ($storeStartButton) {
+        $storeStartButton.IsEnabled = $false
+        $storeStartButton.ToolTip = "Unavailable in the Microsoft Store edition: the portable build uses an elevated scheduled task, which Store MSIX packages cannot register."
+    }
+
+    # Keep WinGet-driven updates enabled: WinGet can service per-user packages
+    # without elevation and reports machine-scope failures itself. Disable only
+    # controls that are inherently machine-wide and would otherwise fail.
+    foreach ($storeAdminButtonName in @(
+        "btnRestartElevated",
+        "btnBackupHKLM",
+        "btnUtilRestoreMgr",
+        "btnToggleTakeOwnership",
+        "btnTogglePsHere",
+        "btnQuickFix",
+        "btnSFC",
+        "btnDISMCheck",
+        "btnDISMRestore",
+        "btnCHKDSK"
+    )) {
+        $storeAdminButton = Get-Ctrl $storeAdminButtonName
+        if ($storeAdminButton) {
+            $storeAdminButton.IsEnabled = $false
+            $storeAdminButton.ToolTip = "Unavailable in the Microsoft Store edition because it requires administrator rights. Use the portable build from GitHub for this operation."
+        }
+    }
+}
 
 # Show the Window.
 # Use a real WPF Application message loop instead of ShowDialog().

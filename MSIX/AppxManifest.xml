@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Microsoft Store / MSIX manifest for Windows Maintenance Tool.
+
+  Replace Identity Name, Publisher, and PublisherDisplayName with the values
+  Partner Center assigns under Product management > Product identity before
+  submitting. Build-Msix.ps1 can override all three without editing this file.
+
+  Store compliance notes:
+  * EntryPoint Windows.FullTrustApplication + runFullTrust is required for a
+    packaged Win32/.NET desktop app.
+  * No allowElevation capability is declared. The packaged app runs at medium
+    integrity and must never request administrator elevation.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 rescap">
+
+  <Identity
+    Name="Chaython.WindowsMaintenanceTool"
+    Publisher="CN=Chaython"
+    Version="1.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Windows Maintenance Tool</DisplayName>
+    <PublisherDisplayName>Chaython</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>All-in-one Windows maintenance, repair, cleanup, update, and tuning tool.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="WMT"
+                 Executable="WindowsMaintenanceTool.exe"
+                 EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Windows Maintenance Tool"
+        Description="All-in-one Windows maintenance, repair, cleanup, update, and tuning tool."
+        BackgroundColor="#1E1E1E"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="WMT" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#1E1E1E" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

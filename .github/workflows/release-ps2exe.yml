@@ -134,7 +134,10 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          .\PS2EXE\Build-Exe.ps1 -InstallPS2EXE
+          # The portable release keeps the embedded administrator manifest so
+          # system-level repair tools start elevated without a second prompt.
+          # The Microsoft Store MSIX build omits -RequireAdmin.
+          .\PS2EXE\Build-Exe.ps1 -InstallPS2EXE -RequireAdmin
 
       - name: Calculate final release SHA-256
         id: checksum
