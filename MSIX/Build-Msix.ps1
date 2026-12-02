@@ -66,6 +66,131 @@ if (-not (Test-Path -LiteralPath $manifestTemplate -PathType Leaf)) {
     throw "Manifest template not found: $manifestTemplate"
 }
 
+function New-WmtStorePayloadSource {
+    <#
+    .SYNOPSIS
+        Creates the Store-only source copy used to compile the MSIX payload.
+
+    .DESCRIPTION
+        The portable build keeps the full feature set. The Store payload must
+        not contain activation-bypass or driver-signature-bypass code at all,
+        even behind a hidden button or a runtime guard, because Store policy
+        review can inspect the package contents. This function removes those
+        code paths and fails the build if any identifying string survives.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+
+    $text = [System.IO.File]::ReadAllText($SourcePath)
+
+    # Use the PowerShell parser to remove whole functions, assignments, and
+    # switch clauses. Regex deletion is unsafe here because the activation
+    # helper contains nested braces at column zero.
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        throw "The source file did not parse before Store sanitization: $($parseErrors[0].Message)"
+    }
+
+    $removals = New-Object System.Collections.Generic.List[object]
+    foreach ($node in $ast.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-MASActivation'
+            }, $true)) {
+        $removals.Add([pscustomobject]@{ Start = $node.Extent.StartOffset; End = $node.Extent.EndOffset })
+    }
+    foreach ($node in $ast.FindAll({
+                param($n)
+                if ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+                    $left = $n.Left
+                    return ($left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                        @('btnUtilMas', 'btnPowerUserSigDriver') -contains $left.VariablePath.UserPath)
+                }
+                if ($n -is [System.Management.Automation.Language.IfStatementAst]) {
+                    $conditionText = ([string]$n.Clauses[0].Item1.Extent.Text).Trim()
+                    return ($conditionText -eq '$btnUtilMas' -or $conditionText -eq '$btnPowerUserSigDriver')
+                }
+                return $false
+            }, $true)) {
+        $removals.Add([pscustomobject]@{ Start = $node.Extent.StartOffset; End = $node.Extent.EndOffset })
+    }
+    foreach ($switchNode in $ast.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.SwitchStatementAst]
+            }, $true)) {
+        foreach ($clause in $switchNode.Clauses) {
+            $condition = if ($clause.PSObject.Properties['Condition']) { $clause.Condition } else { $clause.Item1 }
+            $body = if ($clause.PSObject.Properties['Body']) { $clause.Body } else { $clause.Item2 }
+            if ($condition -and (([string]$condition.Extent.Text).Trim('"', "'") -eq 'btnPowerUserSigDriver')) {
+                $removals.Add([pscustomobject]@{ Start = $condition.Extent.StartOffset; End = $body.Extent.EndOffset })
+            }
+        }
+    }
+
+    # Apply removals from the end of the file so earlier offsets stay valid.
+    # Consume the trailing newline so the sanitized source keeps clean spacing.
+    foreach ($removal in @($removals | Sort-Object -Property Start -Descending)) {
+        $start = [int]$removal.Start
+        $end = [int]$removal.End
+        while ($end -lt $text.Length -and ($text[$end] -eq "`r" -or $text[$end] -eq "`n")) { $end++ }
+        $text = $text.Remove($start, $end - $start)
+    }
+
+    $linePatterns = @(
+        '^[ \t]*<Button Name="btnUtilMas".*?\r?\n',
+        '^[ \t]*<Button Name="btnPowerUserSigDriver".*?\r?\n',
+        '^[ \t]*Set-ButtonIcon "btnUtilMas".*?\r?\n',
+        '^[ \t]*\$btnUtilMas = Get-Ctrl "btnUtilMas".*?\r?\n',
+        '^[ \t]*if \(\$btnUtilMas\).*?\r?\n',
+        '^[ \t]*if \(-not \$script:WmtIsPackaged\) \{ Add-SearchIndexEntry "btnUtilMas".*?\r?\n',
+        '^[ \t]*Add-SearchIndexEntry "btnPowerUserSigDriver".*?\r?\n',
+        '^[ \t]*btnUtilMas = ".*?".*?\r?\n',
+        '^[ \t]*"btnPowerUserSigDriver"\s*=\s*@\{.*?\r?\n',
+        '^[ \t]*\$tmBtn = Get-Ctrl "btnPowerUserSigDriver".*?\r?\n[ \t]*if \(\$tmBtn\).*?\r?\n'
+    )
+    foreach ($pattern in $linePatterns) {
+        $text = [regex]::Replace($text, '(?m)' + $pattern, '')
+    }
+
+    $text = $text.Replace("'btnPowerUserSigDriver', ", "")
+    $text = $text.Replace(", 'btnPowerUserSigDriver'", "")
+    $text = [regex]::Replace($text, '@\("btnUtilMas",\s*"btnPowerUserSigDriver"\)', '@()')
+
+    # Scoop's installer only needs -RunAsAdmin when WMT itself is elevated.
+    # The Store payload runs at medium integrity, so drop the flag.
+    $text = $text.Replace(' -RunAsAdmin', '')
+
+    $forbidden = @(
+        'massgrave',
+        'get.activated.win',
+        'AllowNonSignedDrivers',
+        'Invoke-MASActivation',
+        'btnUtilMas',
+        'btnPowerUserSigDriver',
+        '-RunAsAdmin'
+    )
+    $survivors = @($forbidden | Where-Object { $text.IndexOf($_, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if ($survivors.Count -gt 0) {
+        throw "Store sanitization left forbidden payload strings: $($survivors -join ', '). Update New-WmtStorePayloadSource in MSIX\Build-Msix.ps1."
+    }
+
+    $tokens = $null
+    $parseErrors = $null
+    [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors) | Out-Null
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        $messages = $parseErrors | ForEach-Object {
+            "{0}:{1}: {2}" -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message
+        }
+        throw "The Store payload source did not parse after sanitization:`r`n$($messages -join "`r`n")"
+    }
+
+    [System.IO.File]::WriteAllText($DestinationPath, $text, [System.Text.UTF8Encoding]::new($true))
+    Write-Host "Store payload source sanitized: $DestinationPath"
+}
+
 $templateIdentity = Get-WmtMsixIdentity -ManifestPath $manifestTemplate
 if ([string]::IsNullOrWhiteSpace($PackageName)) { $PackageName = $templateIdentity.Name }
 if ([string]::IsNullOrWhiteSpace($Publisher)) { $Publisher = $templateIdentity.Publisher }
@@ -106,8 +231,10 @@ $payloadExe = Join-Path $payloadDir "WindowsMaintenanceTool.exe"
 
 if (-not $SkipExeBuild) {
     $buildExe = Join-Path $repoRoot "PS2EXE\Build-Exe.ps1"
+    $storeSource = Join-Path $OutputDirectory "WMT-GUI.store.ps1"
+    New-WmtStorePayloadSource -SourcePath (Join-Path $repoRoot "WMT-GUI.ps1") -DestinationPath $storeSource
     Write-Host "Building Store payload EXE without an administrator manifest..."
-    & $buildExe -OutputFile $payloadExe -InstallPS2EXE:$InstallPS2EXE
+    & $buildExe -InputFile $storeSource -OutputFile $payloadExe -InstallPS2EXE:$InstallPS2EXE
 }
 elseif (-not (Test-Path -LiteralPath $payloadExe -PathType Leaf)) {
     $payloadExe = Join-Path $repoRoot "dist\WindowsMaintenanceTool.exe"

@@ -26,10 +26,10 @@
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Windows Maintenance Tool</DisplayName>
+    <DisplayName>WMT Maintenance Tool</DisplayName>
     <PublisherDisplayName>Chaython</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>All-in-one Windows maintenance, repair, cleanup, update, and tuning tool.</Description>
+    <Description>Safe, per-user maintenance, cleanup, update, and tuning toolkit for Windows.</Description>
   </Properties>
 
   <Dependencies>
@@ -45,8 +45,8 @@
                  Executable="WindowsMaintenanceTool.exe"
                  EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="Windows Maintenance Tool"
-        Description="All-in-one Windows maintenance, repair, cleanup, update, and tuning tool."
+        DisplayName="WMT Maintenance Tool"
+        Description="Safe, per-user maintenance, cleanup, update, and tuning toolkit for Windows."
         BackgroundColor="#1E1E1E"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">

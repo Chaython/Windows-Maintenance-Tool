@@ -227,6 +227,53 @@ catch {}
 # user-initiated restart from the Support page when an admin task is needed.
 $script:WmtElevationAllowed = -not $script:WmtIsPackaged
 
+# Controls that require an administrator token or write machine-wide state.
+# The Store build runs as a standard user, so these are disabled with one
+# consistent explanation instead of failing later with an access-denied error.
+# Kept here (before the UI and tweak-state code) so every path can enforce it.
+$script:WmtStoreAdminButtons = @(
+    # Support / repair
+    'btnRestartElevated', 'btnBackupHKLM', 'btnCleanReg', 'btnUtilRestoreMgr',
+    'btnToggleTakeOwnership', 'btnTogglePsHere', 'btnQuickFix',
+    'btnSFC', 'btnDISMCheck', 'btnDISMRestore', 'btnCHKDSK',
+    # Network and DNS
+    'btnNetRepair', 'btnFlushDNS', 'btnResetWifi',
+    'btnDnsGoogle', 'btnDnsCloudflare', 'btnDnsQuad9', 'btnDnsAdGuard',
+    'btnDnsAuto', 'btnDnsCustom', 'btnDohAuto', 'btnDohDisable',
+    'btnHostsUpdate', 'btnHostsEdit', 'btnHostsRestore',
+    # Firewall
+    'btnFwAdd', 'btnFwEdit', 'btnFwEnable', 'btnFwDisable', 'btnFwDelete',
+    'btnFwExport', 'btnFwImport', 'btnFwDefaults', 'btnFwPurge',
+    # Drivers and storage
+    'btnDrvBackup', 'btnDrvGhost', 'btnDrvClean', 'btnDrvRestore',
+    'btnUtilTrim', 'btnMyDeviceTrim', 'btnMyDeviceDiskpart',
+    # Cleanup tools that open an elevating Windows console
+    'btnCleanDisk',
+    # Windows Update, features, and services
+    'btnUpdateRepair', 'btnUpdateServices', 'btnInstallGpedit', 'btnManageProviders',
+    'btnSearchIndexRebuild', 'btnUtilWinRE',
+    'btnWUDefault', 'btnWUSecurity', 'btnWUDisable',
+    'btnPerfServicesManual', 'btnPerfServicesRevert', 'btnToggleSuperfetch',
+    'btnToggleSearchIndex',
+    # Toggles that write HKLM/HKCR or change a service
+    'btnTogglePagefile', 'btnToggleHibernate', 'btnToggleHags',
+    'btnToggleMemCompress', 'btnToggleFastStartup',
+    'btnToggle3DObjects', 'btnToggleActivity', 'btnToggleAISvcAutoStart',
+    'btnToggleBitlocker', 'btnToggleCEIP', 'btnToggleClickToDo',
+    'btnToggleCompatTelemetry', 'btnToggleCopilot', 'btnToggleDeliveryOpt',
+    'btnToggleDeviceAutoApp', 'btnToggleDevMode', 'btnToggleDiagData',
+    'btnToggleDrvMeta', 'btnToggleDrvUpdates', 'btnToggleDVR',
+    'btnToggleEdgeAI', 'btnToggleFindMyDevice', 'btnToggleHomeExplorer',
+    'btnToggleIPv6', 'btnToggleLocationSvc', 'btnToggleLockScreen',
+    'btnToggleLockSpotlight', 'btnToggleLongPaths', 'btnToggleModernStandby',
+    'btnToggleNetLocationWizard', 'btnToggleNetThrottling', 'btnToggleRecall',
+    'btnToggleStartAllApps', 'btnToggleStartupSound', 'btnToggleSudo',
+    'btnToggleNTFS83', 'btnToggleNTFSLastAccess',
+    'btnToggleUpdateASAP', 'btnToggleWifiSense',
+    'btnPowerUserSigDriver', 'btnPowerUserUEFI'
+)
+$script:WmtStoreAdminTooltip = "Unavailable in the Microsoft Store edition because this action changes a system-wide setting or service and requires administrator rights. Install the portable build from GitHub to use it."
+
 # HIDE CONSOLE + DPI + TOKEN MANIPULATOR (consolidated into one Add-Type call)
 # This prevents crashes if you run the script twice in the same session
 if (-not ([System.Management.Automation.PSTypeName]'WmtNativeStartup.Native').Type) {
@@ -15319,6 +15366,7 @@ finally {
 }
 
 function Start-UpdateRepair {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Repairing Windows Update"; return }
 Invoke-WmtUiBackgroundCommand -Name "WindowsUpdateRepairQuick" -Msg "Repairing Windows Update..." -Sb {
     $serviceNames = @("wuauserv", "bits", "cryptsvc", "msiserver")
     $servicesToRestart = [System.Collections.Generic.List[string]]::new()
@@ -15858,6 +15906,7 @@ Invoke-WmtUiBackgroundCommand -Name "XboxCredentialCleanup" -Msg "Cleaning Xbox 
 }
 
 function Start-GpeditInstall {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Installing Group Policy Editor"; return }
 $msg = "Install Local Group Policy Editor?`n`nThis enables the Group Policy Editor (gpedit.msc) on Windows Home editions by installing the built-in system packages.`n`nContinue?"
 $res = Show-WmtMessageBox -Message $msg -Title "Confirm Install" -Button YesNo -Image Question
 if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
@@ -16085,6 +16134,10 @@ param(
     [scriptblock]$OnComplete
 )
 
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "Changing DNS servers"
+    return $false
+}
 if (Test-WmtDnsRunspaceBusy) {
     Write-GuiLog "A DNS or DoH operation is already running."
     return $false
@@ -16561,6 +16614,10 @@ Set-DnsAddresses -Addresses $customDns.Addresses -Label "Custom DNS"
 function Start-DohJob {
 param($List, $IsEnable)
 
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "Changing DNS-over-HTTPS settings"
+    return
+}
 $dnsList = @($List)
 if (-not $dnsList -or $dnsList.Count -eq 0) {
     Write-GuiLog "No DoH targets configured."
@@ -16689,6 +16746,10 @@ function Disable-AllDoh { Start-DohJob -List $script:DohTargets -IsEnable $false
 
 # --- Hosts Adblock ---
 function Invoke-HostsUpdate {
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "Updating the Hosts file"
+    return
+}
 $hostsPath = "$env:windir\System32\drivers\etc\hosts"
 $backupDir = Join-Path (Get-DataPath) "hosts_backups"
 Invoke-WmtUiBackgroundCommand -Name "HostsUpdate" -Msg "Updating hosts file..." -Sb {
@@ -16796,6 +16857,10 @@ Invoke-WmtUiBackgroundCommand -Name "HostsUpdate" -Msg "Updating hosts file..." 
 
 # --- HOSTS EDITOR ---
 function Show-HostsEditor {
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "Editing the Hosts file"
+    return
+}
 $hostsPath = "$env:windir\System32\drivers\etc\hosts"
 $content = ""
 
@@ -16934,6 +16999,7 @@ $dialog.ShowDialog() | Out-Null
 }
 # --- STORAGE / SYSTEM ---
 function Invoke-ChkdskAll {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Running CHKDSK"; return }
 $confirm = Show-WmtMessageBox -Message ("Run CHKDSK /f /r on all file-system drives in a live console window?`n`nThis can take a long time. System drive repairs may be scheduled for next reboot.") -Title ("Confirm CHKDSK") -Button ([System.Windows.MessageBoxButton]::YesNo) -Image ([System.Windows.MessageBoxImage]::Warning)
 if ($confirm -ne "Yes") { return }
 Start-ChkdskConsole
@@ -19815,6 +19881,7 @@ $dialog.Add_Closed({
 }.GetNewClosure())
 
 if ($btnEventLogs) { $btnEventLogs.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Clearing Windows event logs"; return }
     if ($eventLogStateVar.Value -and $eventLogStateVar.Value.Active) { return }
     $confirm = Show-WmtMessageBox -Owner $dialog -Message "Clear all Windows Event Logs?`n`nThis safely flushes all registered Event Logs on your system." -Title "Confirm Clear Logs" -Button YesNo -Image Warning
     if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
@@ -24351,6 +24418,13 @@ param(
 
 $script:WmtLastRegistryDeleteFailure = $null
 
+# Defender exclusion changes are machine-wide and require an elevated token.
+# Never let a Store build fall through to a direct registry delete.
+if ($script:WmtIsPackaged) {
+    $script:WmtLastRegistryDeleteFailure = "Removing Defender exclusions requires administrator rights and is unavailable in the Microsoft Store edition. No registry value was deleted."
+    return $false
+}
+
 try {
     $pathText = [string]$RegPath
     $typeName = [string]$ExclusionType
@@ -25326,7 +25400,7 @@ param([string]$Action)
 # Exporting/restoring HKLM requires an administrator token. Do not let the
 # operation fail halfway through; explain the requirement up front.
 if (-not $script:WmtIsElevated) {
-    Show-WmtStoreAdminUnavailable -Feature "Registry export/restore"
+    Show-WmtStoreAdminUnavailable -Feature "Registry cleaning/export/restore"
     return
 }
 
@@ -30449,6 +30523,7 @@ if ($Action -eq "DeepClean") {
 }
 
 function Invoke-SSDTrim {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Running SSD Trim/ReTrim"; return }
 $log = Join-Path (Get-DataPath) ("SSD_OPTIMIZE_{0}.log" -f (Get-Date -Format "yyyy-MM-dd_HHmmss"))
 Invoke-WmtUiBackgroundCommand -Name "SSDTrim" -Msg "Running SSD Trim/ReTrim..." -Sb {
     param($log)
@@ -30526,6 +30601,7 @@ Invoke-WmtUiBackgroundCommand -Name "SSDTrim" -Msg "Running SSD Trim/ReTrim..." 
 }
 
 function Start-SSDTrimConsole {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Running SSD Trim/ReTrim"; return }
 $consoleScript = @'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = "Continue"
@@ -30610,6 +30686,7 @@ Remove-WmtFileDeferred -Path $tmpScript -DelayMs 2000
 }
 
 function Start-DiskManagementGui {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Opening Disk Management"; return }
 try {
     Start-Process -FilePath "diskmgmt.msc" -WindowStyle Normal
     Write-GuiLog "[Storage] Opened Disk Management."
@@ -32193,11 +32270,13 @@ Invoke-UiCommand {
 
 # --- FIREWALL TOOLS ---
 function Invoke-FirewallExport {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Exporting firewall rules"; return }
 $target = Join-Path (Get-DataPath) ("firewall_rules_{0}.wfw" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
 Invoke-WmtUiBackgroundCommand -Name "FirewallExport" -Msg "Exporting firewall rules..." -Sb { param($target) netsh advfirewall export "$target" } -ArgumentList $target | Out-Null
 }
 
 function Invoke-FirewallImport {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Importing firewall rules"; return }
 $dlg = [Microsoft.Win32.OpenFileDialog]::new()
 $dlg.Filter = "Windows Firewall Policy (*.wfw)|*.wfw"
 if ($dlg.ShowDialog() -ne $true) { return }
@@ -32206,12 +32285,14 @@ Invoke-WmtUiBackgroundCommand -Name "FirewallImport" -Msg "Importing firewall ru
 }
 
 function Invoke-FirewallDefaults {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restoring default firewall rules"; return }
 $confirm = Show-WmtMessageBox -Message ("Restore default Windows Firewall rules? Custom rules will be removed.") -Title ("Restore Defaults") -Button ([System.Windows.MessageBoxButton]::YesNo) -Image ([System.Windows.MessageBoxImage]::Warning)
 if ($confirm -ne "Yes") { return }
 Invoke-WmtUiBackgroundCommand -Name "FirewallReset" -Msg "Restoring default firewall rules..." -Sb { netsh advfirewall reset } | Out-Null
 }
 
 function Invoke-FirewallPurge {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Deleting firewall rules"; return }
 $confirm = Show-WmtMessageBox -Message ("Delete ALL firewall rules? This is destructive.") -Title ("Delete All Rules") -Button ([System.Windows.MessageBoxButton]::YesNo) -Image ([System.Windows.MessageBoxImage]::Warning)
 if ($confirm -ne "Yes") { return }
 Invoke-WmtUiBackgroundCommand -Name "FirewallPurge" -Msg "Deleting all firewall rules..." -Sb { Remove-NetFirewallRule -All } | Out-Null
@@ -32268,6 +32349,7 @@ Invoke-WmtUiBackgroundCommand -Name "DriverReport" -Msg "Creating driver report.
 }
 
 function Invoke-ExportDrivers {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Exporting drivers"; return }
 Write-GuiLog "Starting Driver Export Tool..."
 $dataPath = try { Get-DataPath } catch { Join-Path $env:PUBLIC "WMT_Exports" }
 
@@ -32461,6 +32543,7 @@ function Get-WmtGhostDeviceCandidates {
 }
 
 function Show-GhostDevicesDialog {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Removing ghost devices"; return }
 $content = @"
 <Grid>
     <Grid.RowDefinitions>
@@ -33138,6 +33221,8 @@ param(
     [object[]]$DriverPackages = $null
 )
 
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Cleaning old drivers"; return }
+
 if ($null -eq $DriverOutput -and $null -eq $DriverPackages) {
     # Reuse completed, verified driver inventory. The deletion worker still
     # rechecks usage immediately before every delete (including force retries).
@@ -33546,6 +33631,7 @@ $dialog.ShowDialog() | Out-Null
 
 # --- RESTORE DRIVERS ---
 function Invoke-RestoreDrivers {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restoring drivers"; return }
 $dataPath = Get-DataPath
 $backups = @()
 try {
@@ -33641,6 +33727,7 @@ Invoke-WmtUiBackgroundCommand -Name "DriverRestore" -Msg "Restoring drivers..." 
 
 # --- UPDATE / REPORT TOOLS ---
 function Invoke-WindowsUpdateRepairFull {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Repairing Windows Update"; return }
 Invoke-WmtUiBackgroundCommand -Name "WindowsUpdateRepairFull" -Msg "Running full Windows Update repair..." -Sb {
     $services = @('wuauserv', 'bits', 'cryptsvc', 'msiserver', 'usosvc', 'trustedinstaller')
     foreach ($svc in $services) { try { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue } catch {} }
@@ -33673,6 +33760,7 @@ Invoke-WmtUiBackgroundCommand -Name "SystemReports" -Msg "Generating system repo
 }
 
 function Invoke-UpdateServiceReset {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restarting Windows Update services"; return }
 Invoke-WmtUiBackgroundCommand -Name "UpdateServiceReset" -Msg "Restarting Windows Update services..." -Sb {
     Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue
     Stop-Service -Name cryptsvc -Force -ErrorAction SilentlyContinue
@@ -33686,6 +33774,10 @@ Invoke-WmtUiBackgroundCommand -Name "UpdateServiceReset" -Msg "Restarting Window
 
 function Set-DotNetRollForward {
 param([string]$Mode)
+if ($script:WmtIsPackaged -and ($Mode -eq "Runtime" -or $Mode -eq "Both")) {
+    Show-WmtStoreAdminUnavailable -Feature "Changing machine-wide .NET roll-forward settings"
+    return
+}
 switch ($Mode) {
     "Runtime" { [System.Environment]::SetEnvironmentVariable("DOTNET_ROLL_FORWARD", "LatestMajor", "Machine"); Write-Output "Runtime roll-forward enabled (LatestMajor)." }
     "SDK" {
@@ -33719,7 +33811,11 @@ switch ($Mode) {
         Write-Output "Runtime + SDK roll-forward configured."
     }
     "Disable" {
-        [System.Environment]::SetEnvironmentVariable("DOTNET_ROLL_FORWARD", $null, "Machine")
+        # Machine-wide environment variables need elevation. In the Store
+        # build, only remove the per-user SDK policy that WMT can create.
+        if (-not $script:WmtIsPackaged) {
+            [System.Environment]::SetEnvironmentVariable("DOTNET_ROLL_FORWARD", $null, "Machine")
+        }
         $globalJsonPath = "$env:USERPROFILE\global.json"
         if (Test-Path $globalJsonPath) {
             try {
@@ -33734,6 +33830,10 @@ switch ($Mode) {
 }
 
 function Invoke-MASActivation {
+if ($script:WmtIsPackaged) {
+    Show-WmtMessageBox -Message "Windows activation tools are not included in the Microsoft Store edition.`n`nUse Settings > System > Activation to check your Windows license." -Title "Windows Activation" -Image Information | Out-Null
+    return
+}
 $masInput = Show-WmtInputDialog -Title "MAS Activation Confirmation" -Prompt "Type YES, I UNDERSTAND to download and run MAS from massgrave.dev"
 if ($masInput -ne "YES, I UNDERSTAND") { return }
 Invoke-WmtUiBackgroundCommand -Name "MASActivation" -Msg "Running MAS activation..." -Sb {
@@ -33793,8 +33893,17 @@ $btnApply = $dialog.FindName("btnApply")
 $btnRemove = $dialog.FindName("btnRemove")
 $btnClose = $dialog.FindName("btnClose")
 
-$txtName.Text = "Take Ownership"
-$txtCmd.Text = 'powershell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/c takeown /f \"%1\" /r /d y && icacls \"%1\" /grant administrators:F /t'' -Verb runAs"'
+if ($script:WmtIsPackaged) {
+    # Do not seed the Store build with an elevation request. The builder still
+    # accepts any user-supplied per-user command, but its default must work
+    # without UAC.
+    $txtName.Text = "Open"
+    $txtCmd.Text = 'explorer.exe "%1"'
+}
+else {
+    $txtName.Text = "Take Ownership"
+    $txtCmd.Text = 'powershell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/c takeown /f \"%1\" /r /d y && icacls \"%1\" /grant administrators:F /t'' -Verb runAs"'
+}
 $txtIcon.Text = "imageres.dll,-78"
 
 $btnBrowseCmd.Add_Click({
@@ -33900,6 +34009,7 @@ return $state.Result
 
 # --- WINRE STATUS CHECK ---
 function Invoke-WinREStatusCheck {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Checking Windows Recovery Environment status"; return }
 $done = {
     param($results)
     $r = @($results | Where-Object { $_ -and $_.PSObject.Properties["Message"] } | Select-Object -Last 1)
@@ -34822,7 +34932,10 @@ $btnRestore.Add_Click({
         try { Restore-Computer -RestorePoint $seq -Confirm:$false }
         catch { Show-WmtMessageBox -Owner $dialog -Message "Failed to initialize restore.`n$($_.Exception.Message)" -Title "Error" -Image Error | Out-Null }
     }.GetNewClosure())
-$btnOpenUi.Add_Click({ Start-Process "rstrui.exe" }.GetNewClosure())
+$btnOpenUi.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Opening System Restore"; return }
+    Start-Process "rstrui.exe"
+}.GetNewClosure())
 $btnClose.Add_Click({ $dialog.Close() }.GetNewClosure())
 
 $dialog.Add_ContentRendered({ & $loadRestorePoints }.GetNewClosure())
@@ -35223,6 +35336,7 @@ function global:Get-WmtRegistryDefaultValue {
 function global:Set-WmtRegistryDefaultValue {
     param([string]$Path, [string]$Value)
     if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    Assert-WmtRegistryWriteAllowed -Path $Path
     if (-not (Test-Path -LiteralPath $Path)) { throw "Registry key was not found: $Path" }
     $key = Get-Item -LiteralPath $Path -ErrorAction Stop
     $key.SetValue("", [string]$Value)
@@ -35665,6 +35779,7 @@ function Show-StartupRowDetails {
                         if ($entryType -eq "Registry") {
                             $runPath = if ([string]::IsNullOrWhiteSpace($rootRunPath)) { $itemPath } else { $rootRunPath }
                             if ([string]::IsNullOrWhiteSpace($runPath)) { throw "Registry path is missing." }
+                            Assert-WmtRegistryWriteAllowed -Path $runPath
                             if ([string]::IsNullOrWhiteSpace($newCommand)) { throw "Run command cannot be blank." }
                             if (-not (Test-Path -LiteralPath $runPath)) { New-Item -Path $runPath -Force -ErrorAction Stop | Out-Null }
                             Set-ItemProperty -Path $runPath -Name $newName -Value $newCommand -ErrorAction Stop
@@ -35717,6 +35832,7 @@ function Show-StartupRowDetails {
                     }
                     "Context Menu" {
                         if ([string]::IsNullOrWhiteSpace($ctxPath)) { throw "Registry key is missing." }
+                        Assert-WmtRegistryWriteAllowed -Path $ctxPath
                         $newDisplayName = ([string]$txtName.Text).Trim()
                         $newCommand = ([string]$txtCommand.Text).Trim()
                         if (-not (Test-Path -LiteralPath $ctxPath)) { throw "Registry key was not found." }
@@ -35738,6 +35854,7 @@ function Show-StartupRowDetails {
                         }
                     }
                     "Services" {
+                        if ($script:WmtIsPackaged) { throw "Changing service settings requires administrator rights and is unavailable in the Microsoft Store edition." }
                         if ([string]::IsNullOrWhiteSpace($serviceName)) { throw "Service name is missing." }
                         $newDisplayName = ([string]$txtDisplayName.Text).Trim()
                         $newStartType = [string]$cboStartupType.SelectedItem
@@ -35857,6 +35974,7 @@ function Set-StartupApprovedState {
         if ($RootPath -match "(?i)Roaming") { "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" }
         else { "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" }
     }
+    Assert-WmtRegistryWriteAllowed -Path $approvedPath
     if (-not (Test-Path -LiteralPath $approvedPath)) { New-Item -LiteralPath $approvedPath -Force -ErrorAction Stop | Out-Null }
     $stateByte = if ($Enable) { [byte]0x02 } else { [byte]0x03 }
     $payload = [byte[]](($stateByte, 0x00, 0x00, 0x00) + [BitConverter]::GetBytes([DateTime]::Now.ToFileTime()))
@@ -36417,6 +36535,11 @@ $invokeStartupApprovedAction = {
     param($SelectedRows, [bool]$Enable)
     $rows = @($SelectedRows)
     if ($rows.Count -eq 0) { return }
+    # All Users entries live under HKLM. A Store build cannot write them.
+    if ($script:WmtIsPackaged -and @($rows | Where-Object { [string]$_['Scope'] -like 'All Users*' }).Count -gt 0) {
+        Show-WmtStoreAdminUnavailable -Feature "Enabling or disabling machine-wide startup entries"
+        return
+    }
     $records = @($rows | ForEach-Object { [PSCustomObject]@{ Type=[string]$_['Type']; RootRunPath=[string]$_['RootRunPath']; ValueName=[string]$_['ValueName'] } })
     $arguments = [object[]]::new(2)
     $arguments[0] = $records
@@ -36450,6 +36573,12 @@ $invokeStartupApprovedAction = {
             else {
                 if ($entry.RootRunPath -match "(?i)Roaming") { "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" }
                 else { "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" }
+            }
+            # Defensive: never attempt a machine-wide write from a packaged
+            # build, even if a caller bypasses the UI guard above.
+            if ($approvedPath -match '^(?i)HKLM:') {
+                [void]$failures.Add("$($entry.RootRunPath): changing machine-wide startup entries requires administrator rights and is unavailable in the Microsoft Store edition.")
+                continue
             }
             $root = $null
             $subPath = $null
@@ -36489,6 +36618,7 @@ $invokeStartupApprovedAction = {
 
 $invokeServiceStartupAction = {
     param($SelectedRows, [string]$StartupType)
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing service startup types"; return }
     $rows = @($SelectedRows)
     if ($rows.Count -eq 0) { return }
     $names = [string[]]@($rows | ForEach-Object { [string]$_['Name'] } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -36521,6 +36651,23 @@ $invokeStartupRowDelete = {
     param($Tab, $SelectedRows, [ValidateSet('Windows','ContextMenu','Services')][string]$Kind)
     $rows = @($SelectedRows)
     if ($rows.Count -eq 0) { return }
+    if ($script:WmtIsPackaged) {
+        $machineSelected = ($Kind -in @('ContextMenu', 'Services'))
+        if (-not $machineSelected) {
+            foreach ($row in $rows) {
+                $rowScope = [string]$row['Scope']
+                $rowPath = [string]$row['ItemPath']
+                if ($rowScope -like 'All Users*' -or $rowPath -match '^(?i)HKLM:' -or $rowPath -match [regex]::Escape([string]$env:ProgramData)) {
+                    $machineSelected = $true
+                    break
+                }
+            }
+        }
+        if ($machineSelected) {
+            Show-WmtStoreAdminUnavailable -Feature "Deleting machine-wide startup entries, services, or context menu items"
+            return
+        }
+    }
     $records = @($rows | ForEach-Object {
         $selectedRow = $_
         $type = switch ($Kind) {
@@ -36678,6 +36825,7 @@ $btnTaskDelete.Add_Click({ & $fnInvokeStartupTaskSelection Delete }.GetNewClosur
 $btnCtxRefresh.Add_Click({ & $fnInvokeStartupTabLoad "Context Menu" $true }.GetNewClosure())
 $btnCtxDetails.Add_Click({ & $fnShowStartupRowDetails $ctxTab "Context Menu Details" }.GetNewClosure())
 $btnCtxEnable.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Enabling context menu entries"; return }
     $selected = @(Get-WmtDataGridSelectedRows $ctxTab.Grid)
     if ($selected.Count -eq 0) { return }
     $records = [string[]]@($selected | ForEach-Object { [string]$_['Path'] } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
@@ -36719,6 +36867,7 @@ $btnCtxEnable.Add_Click({
     }.GetNewClosure()
 }.GetNewClosure())
 $btnCtxDisable.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Disabling context menu entries"; return }
     $selected = @(Get-WmtDataGridSelectedRows $ctxTab.Grid)
     if ($selected.Count -eq 0) { return }
     $records = [string[]]@($selected | ForEach-Object { [string]$_['Path'] } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
@@ -36800,6 +36949,7 @@ $dialog.ShowDialog() | Out-Null
 function Set-Hags {
 param([bool]$Enable)
 
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing hardware-accelerated GPU scheduling"; return }
 if ($Enable) {
     Invoke-UiCommand {
         Set-WmtRegDword "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" "HwSchMode" 2
@@ -36905,8 +37055,23 @@ function Sync-WmtRegCacheAfterWrite {
 # Benefits: no provider path parsing, no glob expansion of literal subkey names like
 # '*' or '?', CreateSubKey builds the whole key chain in one call, and (Default)
 # values are written via SetValue("") without the "(Default)" provider pseudo-name.
+
+# The Microsoft Store build runs as a standard user. Fail machine-wide writes with
+# an actionable message instead of a raw "Requested registry access is not allowed"
+# error, and never attempt an elevation prompt.
+function Assert-WmtRegistryWriteAllowed {
+    param([string]$Path)
+    if (-not $script:WmtIsPackaged) { return }
+    $parts = Convert-WmtRegistryPath -Path $Path
+    if (-not $parts) { return }
+    if ($parts.Root -in @('HKLM', 'HKCR')) {
+        throw "This setting is stored system-wide in $($parts.Root) and cannot be changed by the Microsoft Store edition, which runs as a standard user. Install the portable build from GitHub to change system-wide settings."
+    }
+}
+
 function Set-WmtRegDword {
 param([string]$Path,[string]$Name,[int]$Value)
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { throw "Cannot write registry DWORD: invalid path '$Path'." }
 $baseKey = $null; $key = $null
@@ -36923,6 +37088,7 @@ Sync-WmtRegCacheAfterWrite -Path $Path -Name $Name -Default $Value
 
 function Set-WmtRegString {
 param([string]$Path,[string]$Name,[string]$Value)
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { throw "Cannot write registry string: invalid path '$Path'." }
 $baseKey = $null; $key = $null
@@ -36939,6 +37105,7 @@ Sync-WmtRegCacheAfterWrite -Path $Path -Name $Name -Default $Value
 
 function Set-WmtRegBinary {
 param([string]$Path,[string]$Name,[byte[]]$Value)
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { throw "Cannot write registry binary value: invalid path '$Path'." }
 $baseKey = $null; $key = $null
@@ -36959,6 +37126,7 @@ param(
     [string]$Name
 )
 
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { return }
 $baseKey = $null
@@ -36980,6 +37148,7 @@ function New-WmtRegKey {
 param([string]$Path)
 
 # Creates the key (and any missing parents). Literal subkey names only.
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { return }
 $baseKey = $null
@@ -36997,6 +37166,7 @@ finally {
 
 function Set-WmtRegDefaultValue {
 param([string]$Path,[AllowNull()][AllowEmptyString()][string]$Value)
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { throw "Cannot write registry default value: invalid path '$Path'." }
 $text = if ($null -eq $Value) { "" } else { $Value }
@@ -37016,6 +37186,7 @@ function Remove-WmtRegKeyTree {
 param([string]$Path)
 
 # Deletes a key and its whole subtree. Missing keys are ignored.
+Assert-WmtRegistryWriteAllowed -Path $Path
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { return }
 $baseKey = $null
@@ -37496,6 +37667,7 @@ return (ConvertTo-WmtPagefileConfiguration $config)
 
 function Set-WmtPagefileConfiguration {
 param([Parameter(Mandatory = $true)]$Configuration, [switch]$AutomaticDefault)
+if ($script:WmtIsPackaged) { throw "Changing the pagefile requires administrator rights and is unavailable in the Microsoft Store edition. Install the portable build from GitHub." }
 if ($AutomaticDefault) { $automatic = $true }
 else { $Configuration = ConvertTo-WmtPagefileConfiguration $Configuration; $automatic = $Configuration.AutomaticManagedPagefile }
 $computer = @(Get-CimInstance -ClassName Win32_ComputerSystem -Property AutomaticManagedPagefile -OperationTimeoutSec 5 -ErrorAction Stop)
@@ -37589,7 +37761,7 @@ if ($RefreshCache) {
 }
 if (-not $button) { return }
 if ($script:WmtPagefileUiState -and $script:WmtPagefileUiState.Busy) { $button.IsEnabled = $false; return }
-$button.IsEnabled = $true
+$button.IsEnabled = -not $script:WmtIsPackaged
 if ($Enabled -is [bool]) {
     # Blue = pagefile enabled (on), gray = pagefile disabled (off), like every other toggle.
     Update-WmtTweakToggle $button $Enabled 'Pagefile Enabled' 'Pagefile Disabled'
@@ -37608,6 +37780,10 @@ else {
 
 function Invoke-WmtPagefileButtonToggle {
 param([switch]$RefreshOnly)
+if (-not $RefreshOnly -and $script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "Changing the pagefile"
+    return
+}
 $button = Get-Ctrl 'btnTogglePagefile'
 if (-not $button) { return }
 if (-not $script:WmtPagefileUiState) { $script:WmtPagefileUiState = @{ Busy = $false; Generation = 0; LastRequestState = '' } }
@@ -38379,6 +38555,9 @@ catch { & $failed $_ }
     <Grid Name="grdTweaksContainer" Margin="0,0,-20,0">
     <ScrollViewer Name="pnlTweaks" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
+            <Border Name="brdStoreTweaksNotice" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Margin="20,20,20,0" Padding="14" Visibility="Collapsed">
+                <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" Text="Microsoft Store edition: user-level tweaks work normally. System-wide tweaks that write to HKLM or change Windows services require the portable build and will report an administrator-rights error."/>
+            </Border>
             <WrapPanel Name="pnlTweaksCards" Margin="20" ItemWidth="350">
 
                 <!-- AI &amp; COPILOT (NEW) -->
@@ -39063,6 +39242,7 @@ catch { & $failed $_ }
                         <StackPanel Margin="0,0,0,20">
                             <TextBlock Text="System Health" Style="{StaticResource SectionHeader}" Margin="0"/>
                         </StackPanel>
+                        <TextBlock Name="txtStoreHealthNotice" Text="The Microsoft Store edition cannot run SFC, DISM, or CHKDSK because those repairs require administrator rights. Install the portable build from GitHub to use the full repair toolset." TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,14" Visibility="Collapsed"/>
                         <TextBlock Text="WINDOWS REPAIR TOOLS" Style="{StaticResource SubHeader}"/>
                         <WrapPanel>
                             <Button Name="btnQuickFix" Content="Quick Fix" Style="{StaticResource WarningBtn}" ToolTip="One guided flow: SFC + DISM + Temp cleanup."/>
@@ -41073,6 +41253,18 @@ try {
 }
 catch {
     # Fail silently - don't let one button break the rest
+}
+
+# Store builds cannot write machine-wide state. Enforce the disabled state
+# here as well, because several handlers refresh their labels after loading
+# and would otherwise re-enable a gated button.
+if ($script:WmtIsPackaged -and $Button.Name -and ($script:WmtStoreAdminButtons -contains [string]$Button.Name)) {
+    try {
+        $Button.IsEnabled = $false
+        $Button.Opacity = 0.45
+        $Button.ToolTip = $script:WmtStoreAdminTooltip
+    }
+    catch {}
 }
 
 # Keep the paired twin button (the same tweak on the Tweaks page and the My
@@ -44245,6 +44437,7 @@ $btnToggleCEIP.Add_Click({
 $btnToggleNTFSLastAccess = Get-Ctrl "btnToggleNTFSLastAccess"
 if ($btnToggleNTFSLastAccess) {
 $btnToggleNTFSLastAccess.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing NTFS last-access behavior"; return }
         $currentlyDisabled = Get-WmtFsutilDisableLastAccessState
         $targetDisabled = if ($null -eq $currentlyDisabled) { $true } else { -not [bool]$currentlyDisabled }
         if ($targetDisabled) {
@@ -44262,6 +44455,7 @@ $btnToggleNTFSLastAccess.Add_Click({
 $btnToggleNTFS83 = Get-Ctrl "btnToggleNTFS83"
 if ($btnToggleNTFS83) {
 $btnToggleNTFS83.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing NTFS 8.3 name behavior"; return }
         $currentlyDisabled = Get-WmtFsutilDisable8dot3State
         $targetDisabled = if ($null -eq $currentlyDisabled) { $true } else { -not [bool]$currentlyDisabled }
         if ($targetDisabled) {
@@ -44714,6 +44908,7 @@ Invoke-WmtUiBackgroundCommand -Name "RestartExplorer" -Msg "Restarting Explorer.
 }
 
 Register-WmtTweakButton "btnPowerUserUEFI" {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restarting into UEFI/BIOS firmware settings"; return }
 Invoke-UiCommand {
     $confirm = Show-WmtMessageBox -Message ("Restart into UEFI/BIOS now? Save your work first.") -Title ("Confirm UEFI Restart") -Button ([System.Windows.MessageBoxButton]::OKCancel) -Image ([System.Windows.MessageBoxImage]::Warning)
     if ($confirm -eq [System.Windows.MessageBoxResult]::OK) {
@@ -44726,6 +44921,7 @@ Invoke-UiCommand {
 $btnPowerUserSigDriver = Get-Ctrl "btnPowerUserSigDriver"
 if ($btnPowerUserSigDriver) {
 $btnPowerUserSigDriver.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing driver signature enforcement"; return }
         $p = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceManager"
         Clear-WmtRegCache -PreserveUiSnapshot @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceManager")
         $currentlyOn = (((ConvertTo-Int (Get-WmtRegValue $p "AllowNonSignedDrivers" 0) 0) -eq 1))
@@ -45776,7 +45972,7 @@ $searchIndexDeferTimer.Add_Tick({
     Add-SearchIndexEntry "btnUtilWinRE"         "Check WinRE Status"              "btnTabUtils"
     Add-SearchIndexEntry "btnUtilRestoreMgr"    "System Restore Manager"          "btnTabUtils"
     Add-SearchIndexEntry "btnUtilStartupMgr"    "Startup Manager (4 Tabs)"        "btnTabUtils"
-    Add-SearchIndexEntry "btnUtilMas"           "MAS Activation"                  "btnTabUtils"
+    if (-not $script:WmtIsPackaged) { Add-SearchIndexEntry "btnUtilMas" "MAS Activation" "btnTabUtils" }
     Add-SearchIndexEntry "btnUpdateRepair"      "Reset Windows Update Components" "btnTabUtils"
     Add-SearchIndexEntry "btnUpdateServices"    "Restart Update Services"         "btnTabUtils"
     Add-SearchIndexEntry "btnDotNetEnable"      "Set .NET RollForward"            "btnTabUtils"
@@ -52853,8 +53049,11 @@ exit /b %WMT_EXIT%
                 # winget uninstall does not accept --accept-package-agreements.
                 # Keep source-agreement/interactivity flags common, and add the
                 # package-agreement flag only to commands that support it.
-                $baseFlags = "--accept-source-agreements --disable-interactivity"
-                $baseUserFlags = "--accept-source-agreements"
+                # Store MSIX runs as a standard user. Restrict WinGet to user-scope
+                # packages so a machine-scope installer cannot trigger UAC.
+                $storeScopeFlag = if ($script:WmtIsPackaged) { " --scope user" } else { "" }
+                $baseFlags = "--accept-source-agreements --disable-interactivity$storeScopeFlag"
+                $baseUserFlags = "--accept-source-agreements$storeScopeFlag"
                 $packageFlags = "$baseFlags --accept-package-agreements"
                 $packageUserFlags = "$baseUserFlags --accept-package-agreements"
                 if ($providerLogFilesEnabled) {
@@ -55847,6 +56046,7 @@ return @(
 }
 
 function Show-ProviderManager {
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Managing package providers"; return }
 # 1. Load Current Settings
 $settings = Get-WmtSettings
 if (-not $settings.EnabledProviders) {
@@ -64768,12 +64968,14 @@ $btnNetInfo.Add_Click({
     } -OnComplete $done | Out-Null
 })
 $btnFlushDNS.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Flushing the DNS cache"; return }
     $done = { param($results) Show-WmtMessageBox -Message ("DNS cache flushed.") -Title ("Flush DNS") -Button ([System.Windows.MessageBoxButton]::OK) -Image ([System.Windows.MessageBoxImage]::Information) | Out-Null }
     Invoke-WmtUiBackgroundCommand -Name "FlushDns" -Msg "Flushing DNS cache..." -Sb {
         Invoke-WmtCliText -FilePath "ipconfig" -Arguments "/flushdns"
     } -OnComplete $done | Out-Null
 })
 $btnResetWifi.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restarting Wi-Fi adapters"; return }
     $done = {
         param($results)
         $r = @($results | Where-Object { $_ -and $_.PSObject.Properties["Message"] } | Select-Object -Last 1)
@@ -64795,6 +64997,7 @@ $btnResetWifi.Add_Click({
 })
 
 $btnNetRepair.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Full Network Repair"; return }
     $msg = "Full Network Repair will:" +
     "`n- Release/Renew IP (connected DHCP adapters only)" +
     "`n- Flush DNS cache" +
@@ -64843,6 +65046,7 @@ $btnHostsUpdate.Add_Click({ Invoke-HostsUpdate })
 $btnHostsEdit.Add_Click({ Show-HostsEditor })
 $btnHostsBackup.Add_Click({ Invoke-UiCommand { $dest = Join-Path (Get-DataPath) ("hosts_bk_{0}.bak" -f (Get-Date -Format "yyyyMMdd_HHmmss")); Copy-Item "$env:windir\System32\drivers\etc\hosts" $dest; "Backup saved to $dest" } "Backing up hosts file..." })
 $btnHostsRestore.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restoring the Hosts file"; return }
     $o = [Microsoft.Win32.OpenFileDialog]::new()
     $o.Filter = "*.bak;*.txt|*.bak;*.txt"
     if ($o.ShowDialog() -eq $true) {
@@ -64857,6 +65061,7 @@ $btnHostsRestore.Add_Click({
 # --- FIREWALL ---
 # --- FIREWALL DOUBLE-CLICK MODIFY ---
 if ($lstFw) { $lstFw.Add_MouseDoubleClick({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Editing firewall rules"; return }
     $rule = $lstFw.SelectedItem
     if ($null -eq $rule) { return }
     Initialize-FirewallRuleDetails -Rule $rule -Synchronous
@@ -67102,6 +67307,9 @@ param(
     [Parameter(Mandatory = $true)][string]$DeviceId,
     [Parameter(Mandatory = $true)][string]$InfFullPath
 )
+if ($script:WmtIsPackaged) {
+    return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Driver installation is unavailable in the Microsoft Store edition because it requires administrator elevation." }
+}
 if ([string]::IsNullOrWhiteSpace($DeviceId) -or [string]::IsNullOrWhiteSpace($InfFullPath)) {
     return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "DeviceId and InfFullPath are required." }
 }
@@ -67136,6 +67344,7 @@ function Show-WmtPickCompatibleDriverDialog {
 # Every WPF event handler is wrapped in try/catch so a null dereference cannot
 # become an unhandled dispatcher exception.
 param($Row, [string]$PreselectInf = "", [string]$PreselectedDeviceId = "")
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Installing or changing drivers"; return }
 try {
     if (-not $Row) { return }
     $currentInf = [string]$Row.PublishedName
@@ -67574,6 +67783,7 @@ return $targets.ToArray()
 
 function Show-DriverEnableOnCompatibleDevice {
 param($Row)
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Installing or changing drivers"; return }
 try {
     $targets = @(Get-DriverCompatibleDeviceTargets -Row $Row)
     if ($targets.Count -eq 0) {
@@ -67885,6 +68095,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Inf,
     [Parameter(Mandatory = $true)]$Device
 )
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Enabling or disabling devices"; return $false }
 if (-not $Device -or [string]::IsNullOrWhiteSpace([string]$Device.DeviceId)) {
     Write-GuiLog "[Drivers] Device toggle skipped: the device has no instance ID."
     return $false
@@ -67996,6 +68207,7 @@ Write-GuiLog "[Drivers] Removed $removedCount package(s) from the cached list; $
 
 function Invoke-DriverPackageRemoval {
 param([object[]]$Rows, [bool]$AllowForce = $true)
+if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Removing driver packages"; return }
 $targets = @($Rows | Where-Object { $_ -and $_.PublishedName })
 if ($targets.Count -eq 0) { return }
 
@@ -68383,13 +68595,13 @@ $drvCtxMenu.Add_Opened({
     $miDrvDetails.IsEnabled = ($sel.Count -eq 1)
     $miDrvOpenInf.IsEnabled = ($sel.Count -eq 1)
     $miDrvDevices.IsEnabled = ($sel.Count -eq 1)
-    $miDrvPick.IsEnabled = ($sel.Count -eq 1 -and [string]$sel[0].Status -eq "In Use")
-    $miDrvEnable.IsEnabled = ($sel.Count -eq 1 -and [string]$sel[0].Status -in @("Old", "Unattached") -and $script:DriverUsageLoaded)
+    $miDrvPick.IsEnabled = ($sel.Count -eq 1 -and [string]$sel[0].Status -eq "In Use" -and -not $script:WmtIsPackaged)
+    $miDrvEnable.IsEnabled = ($sel.Count -eq 1 -and [string]$sel[0].Status -in @("Old", "Unattached") -and $script:DriverUsageLoaded -and -not $script:WmtIsPackaged)
     $miDrvCopyName.IsEnabled = ($sel.Count -ge 1)
     $miDrvCopyInf.IsEnabled = ($sel.Count -ge 1)
     $miDrvCopyTable.IsEnabled = ($sel.Count -ge 1)
     $miDrvCopyRows.IsEnabled = ($sel.Count -ge 1)
-    $miDrvRemove.IsEnabled = ($sel.Count -ge 1)
+    $miDrvRemove.IsEnabled = ($sel.Count -ge 1 -and -not $script:WmtIsPackaged)
     $miDrvVirusTotal.IsEnabled = ($sel.Count -eq 1)
     $miDrvCatalog.IsEnabled = ($sel.Count -eq 1)
     $miDrvGemini.IsEnabled = ($sel.Count -eq 1)
@@ -68473,6 +68685,10 @@ $drvCtxMenu.Add_Opened({
                     Write-GuiLog "ERROR: device toggle failed: $($_.Exception.Message)"
                 }
             })
+            if ($script:WmtIsPackaged) {
+                $tItem.IsEnabled = $false
+                $tItem.ToolTip = "Unavailable in the Microsoft Store edition because enabling or disabling a device requires administrator elevation."
+            }
             $drvCtxMenu.Items.Insert($tIdx, $tItem)
             $script:DrvToggleMenuItems.Add($tItem); $tIdx++
             $tShown++
@@ -68552,7 +68768,10 @@ $btnDrvClearSearch.Add_Click({
 if ($btnDrvReload) { $btnDrvReload.Add_Click({ Start-DriverListLoad -Force }) }
 
 # --- Cleanup ---
-if ($btnCleanDisk) { $btnCleanDisk.Add_Click({ Start-Process cleanmgr }) }
+if ($btnCleanDisk) { $btnCleanDisk.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Windows Disk Cleanup"; return }
+    Start-Process cleanmgr
+}) }
 if ($btnCleanTemp) { $btnCleanTemp.Add_Click({ Invoke-TempCleanup }) }
 if ($btnCleanShortcuts) { $btnCleanShortcuts.Add_Click({ Invoke-ShortcutFix }) }
 if ($btnCleanReg) { $btnCleanReg.Add_Click({ Invoke-RegistryTask -Action "DeepClean" }) }
@@ -68740,6 +68959,15 @@ function Get-WmtCompactTrackerPath {
             if (Test-Path -LiteralPath $cachedRoot -PathType Container) { return $script:WmtCompactTrackerPath }
         }
         catch {}
+    }
+
+    # The Store edition cannot create the secured ProgramData tracker used by
+    # the SYSTEM scheduled task. Manual compaction still works, so keep its
+    # tracker in the package's redirected per-user data directory instead.
+    if ($script:WmtIsPackaged) {
+        $path = Join-Path (Get-DataPath) "compact-tracker.json"
+        $script:WmtCompactTrackerPath = $path
+        return $path
     }
 
     # Automatic recompression can run as SYSTEM, so its configuration must not
@@ -73105,6 +73333,15 @@ if ($btnDotNetEnable) { $btnDotNetEnable.Add_Click({
 '@
     $dialog = New-WmtWindowFromFullXaml -Xaml $rollForwardXaml
     $dialog.Tag = $null
+    if ($script:WmtIsPackaged) {
+        $storeRollForwardNote = "Machine-wide .NET roll-forward requires administrator rights and is unavailable in the Microsoft Store edition. The SDK option writes a per-user global.json instead."
+        $rbRuntime = $dialog.FindName("rbRuntime")
+        $rbBoth = $dialog.FindName("rbBoth")
+        $rbSdk = $dialog.FindName("rbSdk")
+        if ($rbRuntime) { $rbRuntime.IsEnabled = $false; $rbRuntime.ToolTip = $storeRollForwardNote }
+        if ($rbBoth) { $rbBoth.IsEnabled = $false; $rbBoth.ToolTip = $storeRollForwardNote }
+        if ($rbSdk) { $rbSdk.IsChecked = $true; $rbSdk.ToolTip = "Sets a per-user SDK roll-forward policy in %USERPROFILE%\global.json." }
+    }
     $dialog.FindName("btnApply").Add_Click({
             $choice = if ([bool]$dialog.FindName("rbSdk").IsChecked) { "SDK" } elseif ([bool]$dialog.FindName("rbBoth").IsChecked) { "Both" } else { "Runtime" }
             $dialog.Tag = $choice
@@ -73827,6 +74064,7 @@ if ($btnNavDownloads) { $btnNavDownloads.Add_Click({ Show-DownloadStats }) }
 
 # --- PERFORMANCE TWEAKS WITH REVERT ---
 $btnPerfServicesManual.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing service startup types"; return }
     Invoke-WmtUiBackgroundCommand -Name "OptimizeServicesManual" -Msg "Optimizing services..." -Sb {
         Write-Output "Optimizing services to Manual..."
         $services = @('DiagTrack', 'dmwappushservice', 'MapsBroker', 'lfsvc', 'SharedAccess', 'WbioSrvc', 'WMPNetworkSvc', 'icssvc', 'WpnService', 'PcaSvc', 'SessionEnv', 'TermService', 'UmRdpService', 'RemoteRegistry', 'RemoteAccess', 'shpamsvc', 'TapiSrv', 'TabletInputService', 'lmhosts', 'SNMPTrap', 'WebClient', 'WerSvc', 'Wecsvc', 'SDRSVC', 'fdPHost', 'FDResPub', 'HomeGroupListener', 'HomeGroupProvider', 'upnphost', 'SSDPSRV', 'swprv', 'smphost', 'SysMain', 'TrkWks', 'WMPNetworkSvc', 'WMPNetworkSvc', 'iphlpsvc', 'MSiSCSI', 'WSearch', 'WinRM', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc')
@@ -73846,6 +74084,7 @@ $btnPerfServicesManual.Add_Click({
 })
 
 $btnPerfServicesRevert.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Restoring service startup types"; return }
     $done = {
         param($results)
         if ($btnToggleSuperfetch) {
@@ -73870,6 +74109,7 @@ $btnPerfServicesRevert.Add_Click({
 $btnToggleHibernate = Get-Ctrl "btnToggleHibernate"
 if ($btnToggleHibernate) {
 $btnToggleHibernate.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing hibernation"; return }
         Clear-WmtRegCache -PreserveUiSnapshot @("HKLM:\SYSTEM\CurrentControlSet\Control\Power")
         $h = (ConvertTo-Int (Get-WmtRegValue "HKLM:\SYSTEM\CurrentControlSet\Control\Power" "HibernateEnabled" 0) 0)
         $enabling = ($h -ne 1)
@@ -73895,6 +74135,7 @@ $btnToggleHibernate.Add_Click({
 }
 
 if ($btnToggleSuperfetch) { $btnToggleSuperfetch.Add_Click({
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing the SysMain (Superfetch) service"; return }
     $complete = {
         param($results)
         $state = @($results | Where-Object { $_ -and $null -ne $_.IsOn } | Select-Object -Last 1)[0]
@@ -74134,6 +74375,10 @@ if ($script:OptionalFeatureUnknownCache -and
 }
 }
 function Switch-WindowsFeature($FeatureName, $DisplayName) {
+if ($script:WmtIsPackaged) {
+    Show-WmtStoreAdminUnavailable -Feature "Changing Windows optional features"
+    return
+}
 $buttonName = [string]$script:OptionalFeaturesMap[$FeatureName]
 if (-not $buttonName -or -not $script:OptionalFeaturesReady -or
     -not $script:OptionalFeatureStateCache -or
@@ -74358,6 +74603,7 @@ function Invoke-WmtWindowsUpdatePreset {
         [Parameter(Mandatory = $true)][ValidateSet('Default', 'SecurityOnly', 'Disabled')][string]$PresetState
     )
 
+    if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing Windows Update policy"; return }
     $arguments = [object[]]::new(3)
     $arguments[0] = ConvertTo-Json -InputObject @($RegistryChanges) -Depth 4 -Compress
     $arguments[1] = $StartupType
@@ -74587,6 +74833,7 @@ $btnMouseSpeedFast.Add_Click({ Invoke-WmtMouseSpeedChange 15 "fast" })
 if ($btnMouseSettings) { $btnMouseSettings.Add_Click({ Start-Process "main.cpl" }) }
 if ($btnSearchIndexRebuild) {
 $btnSearchIndexRebuild.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Rebuilding the Windows Search index"; return }
         Invoke-WmtUiBackgroundCommand -Name "SearchIndexRebuild" -Msg "Rebuilding search index..." -Sb {
             $service = Get-Service -Name "WSearch" -ErrorAction Stop
             $wasRunning = ($service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
@@ -74965,6 +75212,7 @@ $btnToggleWebSearch.Add_Click({
 $btnToggleSearchIndex = Get-Ctrl "btnToggleSearchIndex"
 if ($btnToggleSearchIndex) {
 $btnToggleSearchIndex.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing the Windows Search service"; return }
         $complete = {
             param($results)
             $state = @($results | Where-Object { $_ -and $null -ne $_.IsOn } | Select-Object -Last 1)[0]
@@ -79075,6 +79323,7 @@ if ($btnLibraryClearSearch) {
 $btnToggleMemCompress = Get-Ctrl "btnToggleMemCompress"
 if ($btnToggleMemCompress) {
 $btnToggleMemCompress.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing memory compression"; return }
         $mma = Get-MMAgent
         if ($mma -and $null -ne $mma.MemoryCompression) {
             if ([bool]$mma.MemoryCompression) {
@@ -79091,6 +79340,7 @@ $btnToggleMemCompress.Add_Click({
 $btnToggleHags = Get-Ctrl "btnToggleHags"
 if ($btnToggleHags) {
 $btnToggleHags.Add_Click({
+        if ($script:WmtIsPackaged) { Show-WmtStoreAdminUnavailable -Feature "Changing hardware-accelerated GPU scheduling"; return }
         Clear-WmtRegCache -PreserveUiSnapshot @("HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers")
         $h = (ConvertTo-Int (Get-WmtRegValue "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" "HwSchMode" 0) 0)
         if ($h -eq 2) {
@@ -80202,6 +80452,26 @@ function Start-OptionalFeaturesBackgroundCheck {
 # One bulk feature query and (where available) one bulk capability query.
 # Neither the scan nor its retry ever executes OS queries on the WPF thread.
 if ($script:OptionalFeaturesReady -or $script:OptionalFeaturesCheckStarted) { return }
+if ($script:WmtIsPackaged) {
+    # DISM and the OptionalFeature cmdlets require an elevated token even for
+    # enumeration. Mark the inventory as unavailable instead of letting the
+    # page fail with a generic DISM elevation error and a Retry loop.
+    $script:OptionalFeaturesCheckStarted = $true
+    $script:OptionalFeaturesReady = $true
+    $script:OptionalFeatureStateCache = @{}
+    $script:OptionalFeatureProviderCache = @{}
+    $script:OptionalFeaturePendingCache = @{}
+    $script:OptionalFeatureUnknownCache = @{}
+    $script:OptionalFeatureUnavailableCache = @{}
+    $reason = "Windows feature inventory requires administrator rights and is unavailable in the Microsoft Store edition"
+    foreach ($featureButton in $script:OptionalFeaturesMap.Values) {
+        $script:OptionalFeatureUnavailableCache[[string]$featureButton] = $reason
+    }
+    Sync-WmtOptionalFeatureButtons
+    Sync-WmtTweakOverlayHide
+    Write-GuiLog "[Optional Features] $reason."
+    return
+}
 $script:OptionalFeaturesCheckStarted = $true
 $featureMap = $script:OptionalFeaturesMap
 $ps = $null
@@ -81733,6 +82003,32 @@ if ($script:WmtIsPackaged) {
     $storeNotice = Get-Ctrl "brdStoreModeNotice"
     if ($storeNotice) { $storeNotice.Visibility = [System.Windows.Visibility]::Visible }
 
+    $storeTweaksNotice = Get-Ctrl "brdStoreTweaksNotice"
+    if ($storeTweaksNotice) { $storeTweaksNotice.Visibility = [System.Windows.Visibility]::Visible }
+
+    $storeHealthNotice = Get-Ctrl "txtStoreHealthNotice"
+    if ($storeHealthNotice) { $storeHealthNotice.Visibility = [System.Windows.Visibility]::Visible }
+
+    $storeDotNetEnable = Get-Ctrl "btnDotNetEnable"
+    if ($storeDotNetEnable) {
+        $storeDotNetEnable.ToolTip = "Sets a per-user SDK roll-forward policy in %USERPROFILE%\global.json. Machine-wide runtime roll-forward requires the portable build."
+    }
+    $storeDotNetDisable = Get-Ctrl "btnDotNetDisable"
+    if ($storeDotNetDisable) {
+        $storeDotNetDisable.ToolTip = "Removes the per-user SDK roll-forward policy from %USERPROFILE%\global.json."
+    }
+
+    # Activation bypass tools and driver-signature bypass switches are not
+    # included in the Store edition. Hide them rather than shipping a disabled
+    # control that would fail Store policy review.
+    foreach ($storeHiddenButtonName in @("btnUtilMas", "btnPowerUserSigDriver")) {
+        $storeHiddenButton = Get-Ctrl $storeHiddenButtonName
+        if ($storeHiddenButton) {
+            $storeHiddenButton.Visibility = [System.Windows.Visibility]::Collapsed
+            $storeHiddenButton.IsEnabled = $false
+        }
+    }
+
     $storeStartButton = Get-Ctrl "btnStartWithWindows"
     if ($storeStartButton) {
         $storeStartButton.IsEnabled = $false
@@ -81742,22 +82038,12 @@ if ($script:WmtIsPackaged) {
     # Keep WinGet-driven updates enabled: WinGet can service per-user packages
     # without elevation and reports machine-scope failures itself. Disable only
     # controls that are inherently machine-wide and would otherwise fail.
-    foreach ($storeAdminButtonName in @(
-        "btnRestartElevated",
-        "btnBackupHKLM",
-        "btnUtilRestoreMgr",
-        "btnToggleTakeOwnership",
-        "btnTogglePsHere",
-        "btnQuickFix",
-        "btnSFC",
-        "btnDISMCheck",
-        "btnDISMRestore",
-        "btnCHKDSK"
-    )) {
+    foreach ($storeAdminButtonName in $script:WmtStoreAdminButtons) {
         $storeAdminButton = Get-Ctrl $storeAdminButtonName
         if ($storeAdminButton) {
             $storeAdminButton.IsEnabled = $false
-            $storeAdminButton.ToolTip = "Unavailable in the Microsoft Store edition because it requires administrator rights. Use the portable build from GitHub for this operation."
+            $storeAdminButton.Opacity = 0.45
+            $storeAdminButton.ToolTip = $script:WmtStoreAdminTooltip
         }
     }
 }

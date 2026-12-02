@@ -26,6 +26,38 @@ Admin-only actions are checked at runtime, not only hidden in the UI, so a
 button reached through search or automation still shows a clear permission
 message instead of failing halfway through.
 
+## Store edition feature availability
+
+The Store package is intentionally a **safe, standard-user edition**. It is not
+a drop-in replacement for the portable build: the repair features that make WMT
+useful on an administrator account cannot run inside an MSIX package without
+violating Store policy.
+
+| Page | Store MSIX | Portable build |
+| --- | --- | --- |
+| Updates | WinGet installs and updates user-scope packages; machine-scope installers may still fail | Full WinGet behavior |
+| Tweaks | Per-user (HKCU) tweaks, Explorer/UI changes, per-user context-menu entries | Also HKLM policies, services, pagefile, hibernation, HAGS, memory compression |
+| System Health | Explanation banner; SFC, DISM, CHKDSK, and Quick Fix are disabled | Full repair tools |
+| Network & DNS | IP config, route save/view, hosts backup, read-only diagnostics | DNS/DoH changes, flush, Wi-Fi reset, hosts editing, full repair |
+| Firewall | Search, reload, and read-only rule details | Add/edit/delete/export/import/reset |
+| Drivers | Search, reload, report, and read-only details | Install/remove/export/clean/toggle devices |
+| Cleanup | Temp files, shortcut repair, Xbox data, free-space report | Registry cleaner, Disk Cleanup, admin cleanup |
+| My Device | Hardware/OS information and safe shortcuts | Admin shortcuts (Disk Management, Diskpart, restore) |
+| Utilities | System report, compact compression, per-user Startup Manager, read-only Task Scheduler, per-user context menu, GPU reset, disk usage, .NET SDK roll-forward | WinRE, restore points, services, Windows Update repair, Gpedit, SSD trim, machine .NET policy |
+| Support | Settings, logs, links | Start with Windows, elevation helper |
+
+**Why the gap exists:** an MSIX full-trust app still runs at medium integrity.
+It cannot write HKLM/HKCR, change services, install drivers, reset the network
+stack, or run DISM/SFC against the online image without a UAC prompt. Microsoft
+Store policy rejects apps that require elevation for core functionality. Those
+controls are disabled in the packaged build and remain available in the
+portable GitHub build.
+
+The Store edition therefore focuses on **updates, per-user tweaks, user
+cleanup, reports, and read-only diagnostics**. If a customer needs SFC, DISM,
+DNS repair, firewall editing, or driver cleanup, point them to the portable
+build.
+
 ## Prerequisites
 
 - Windows 10 version 1809 (build 17763) or newer, x64.
@@ -83,6 +115,13 @@ Before submitting, replace the placeholder identity with the values from
 The manifest template lives in `MSIX\AppxManifest.xml`. You can also edit the
 `<Identity>` element directly. `Name` and `Publisher` **must** match Partner
 Center exactly or the submission is rejected.
+
+> **Store display name:** reserve and use **WMT Maintenance Tool**, not a name
+> beginning with "Windows". Microsoft's trademark guidance says third-party
+> app names should not begin with a Microsoft product or service name. The
+> package identity can still use the Partner Center-assigned name; only the
+> customer-facing display name needs the neutral form. The manifest template
+> already uses `WMT Maintenance Tool`.
 
 The package version is read from `$AppVersion` in `WMT-GUI.ps1` and converted
 to a four-part MSIX version (for example `1.2.3` becomes `1.2.3.0`). Increment
@@ -161,10 +200,28 @@ public distribution. The self-signed path is only for local testing.
 - **No elevated startup task.** The Start with Windows feature uses
   `RunLevel=Highest`; it is disabled in packaged mode.
 - **No machine-wide shell extensions.** The Take Ownership context menu
-  writes to HKCR and is disabled in packaged mode.
-- **WinGet stays available.** Per-user WinGet operations work without
-  elevation. WMT's own WinGet row is skipped in packaged mode so it cannot try
-  to replace the MSIX image.
+  writes to HKCR and is disabled in packaged mode. The custom context-menu
+  builder defaults to a non-elevating command in the Store build.
+- **No activation or driver-signature bypass code.** `Build-Msix.ps1` removes
+  the MAS activation helper, the driver-signature bypass handler and state
+  loader, and their UI/search references from the Store payload before
+  compiling. The build fails if any identifying string survives. Hiding the
+  buttons would not be enough because certification can inspect package
+  contents.
+- **No package-provider installer.** The Providers manager (Chocolatey, Scoop,
+  npm, pip, and similar remote installers) is disabled in packaged mode.
+  Scoop's elevated-install flag is removed from the Store payload.
+- **WinGet stays available, user scope only.** Per-user WinGet operations work
+  without elevation, and packaged-mode installs/upgrades pass `--scope user`.
+  WMT's own WinGet row is skipped in packaged mode so it cannot try to replace
+  the MSIX image.
+- **.NET policy is per-user only.** The Store build can write an SDK
+  roll-forward `global.json` in the user profile, but cannot set the
+  machine-wide `DOTNET_ROLL_FORWARD` environment variable. The runtime and
+  "Both" options are disabled in the packaged dialog.
+- **No elevation prompt in normal use.** Admin-only buttons are disabled and
+  their handlers repeat the packaged-mode guard, so search, automation, or a
+  stale shortcut cannot reach a UAC prompt.
 
 ## Troubleshooting
 
