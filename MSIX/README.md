@@ -1,13 +1,5 @@
 # Microsoft Store MSIX packaging
 
-This folder builds Windows Maintenance Tool as a full-trust MSIX package with
-`MakeAppx.exe`. The package is designed for Microsoft Partner Center / Store
-certification: it launches at medium integrity, never requests UAC elevation,
-does not self-update, and keeps all writable state in the user's LocalAppData.
-
-The portable GitHub release is unchanged and still embeds an administrator
-manifest (`PS2EXE\Build-Exe.ps1 -RequireAdmin`).
-
 ## Store edition feature availability
 
 > **Read this first:** the Store package is a **safe, standard-user edition**,
@@ -39,6 +31,16 @@ The Store edition therefore focuses on **updates, per-user tweaks, user
 cleanup, reports, and read-only diagnostics**. If a customer needs SFC, DISM,
 DNS repair, firewall editing, or driver cleanup, point them to the portable
 build.
+
+## What this package is
+
+This folder builds Windows Maintenance Tool as a full-trust MSIX package with
+`MakeAppx.exe`. The package is designed for Microsoft Partner Center / Store
+certification: it launches at medium integrity, never requests UAC elevation,
+does not self-update, and keeps all writable state in the user's LocalAppData.
+
+The portable GitHub release is unchanged and still embeds an administrator
+manifest (`PS2EXE\Build-Exe.ps1 -RequireAdmin`).
 
 ## What changed for the Store build
 
