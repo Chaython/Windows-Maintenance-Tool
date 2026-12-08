@@ -464,6 +464,7 @@ Quick Find is in the left sidebar above the navigation buttons (without an extra
 - [Pull Requests](https://github.com/ios12checker/Windows-Maintenance-Tool/pulls)
 - [Actions](https://github.com/ios12checker/Windows-Maintenance-Tool/actions)
 - [Commit history](https://github.com/ios12checker/Windows-Maintenance-Tool/commits/main)
+- [Wiki](https://github.com/Chaython/Windows-Maintenance-Tool/wiki)
 
 </details>
 
