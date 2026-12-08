@@ -4860,6 +4860,369 @@ if ($result.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($result.Csv)) 
 return $result
 }
 
+# ---------------------------------------------------------------------------
+# Epic Games Store install-state reconciliation
+#
+# Legendary records the build it installed in its own installed.json. When a
+# game is updated by the Epic Games Store instead, Legendary never learns
+# about it, so `list-installed --check-updates` keeps reporting the old build
+# as a pending update. The Epic launcher keeps its own installation records;
+# read them and reconcile so WMT reports the build that is really on disk.
+# ---------------------------------------------------------------------------
+
+function Get-WmtLegendaryInstalledRecords {
+param()
+
+$records = @{}
+
+$configRoots = [System.Collections.Generic.List[string]]::new()
+try { if (-not [string]::IsNullOrWhiteSpace($env:LEGENDARY_CONFIG_PATH)) { [void]$configRoots.Add(([string]$env:LEGENDARY_CONFIG_PATH).Trim()) } } catch {}
+try { if (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) { [void]$configRoots.Add((Join-Path ([string]$env:XDG_CONFIG_HOME) "legendary")) } } catch {}
+try { if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { [void]$configRoots.Add((Join-Path ([string]$env:USERPROFILE) ".config\legendary")); [void]$configRoots.Add((Join-Path ([string]$env:USERPROFILE) ".legendary")) } } catch {}
+try { if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { [void]$configRoots.Add((Join-Path ([string]$env:APPDATA) "heroic\legendaryConfig\legendary")) } } catch {}
+
+foreach ($configRoot in @($configRoots | Select-Object -Unique)) {
+    if ([string]::IsNullOrWhiteSpace([string]$configRoot)) { continue }
+    $installedFile = Join-Path ([string]$configRoot) "installed.json"
+    if (-not (Test-Path -LiteralPath $installedFile -PathType Leaf)) { continue }
+    try {
+        $installedJson = [System.IO.File]::ReadAllText($installedFile) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($installedProp in @($installedJson.PSObject.Properties)) {
+            $entry = $installedProp.Value
+            if (-not $entry) { continue }
+            $appName = ([string]$entry.app_name).Trim()
+            if ([string]::IsNullOrWhiteSpace($appName)) { $appName = ([string]$installedProp.Name).Trim() }
+            if ([string]::IsNullOrWhiteSpace($appName)) { continue }
+            $records[$appName.ToLowerInvariant()] = [PSCustomObject]@{
+                AppName     = $appName
+                EglGuid     = ([string]$entry.egl_guid).Trim()
+                InstallPath = ([string]$entry.install_path).Trim()
+                Version     = ([string]$entry.version).Trim()
+                Title       = ([string]$entry.title).Trim()
+            }
+        }
+    }
+    catch {}
+}
+
+# Several Epic apps can share one install folder (Fortnite and its sub-games
+# all live in the same directory), so a folder alone cannot identify one
+# game's build. Record how many apps use each folder so the folder-level
+# lookup can be skipped when it is ambiguous.
+$installPathCounts = @{}
+foreach ($record in @($records.Values)) {
+    $pathKey = ([string]$record.InstallPath).Trim().TrimEnd('\', '/').ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($pathKey)) { continue }
+    if ($installPathCounts.ContainsKey($pathKey)) { $installPathCounts[$pathKey] = [int]$installPathCounts[$pathKey] + 1 }
+    else { $installPathCounts[$pathKey] = 1 }
+}
+foreach ($record in @($records.Values)) {
+    $pathKey = ([string]$record.InstallPath).Trim().TrimEnd('\', '/').ToLowerInvariant()
+    $pathCount = 0
+    if (-not [string]::IsNullOrWhiteSpace($pathKey) -and $installPathCounts.ContainsKey($pathKey)) {
+        $pathCount = [int]$installPathCounts[$pathKey]
+    }
+    $record | Add-Member -MemberType NoteProperty -Name InstallPathAppCount -Value $pathCount -Force
+}
+
+return $records
+}
+
+function Get-WmtEpicEgsInstalledState {
+param()
+
+$state = [PSCustomObject]@{
+    ByGuid  = @{}
+    ByItem  = @{}
+    ByDir   = @{}
+    ByApp   = @{}
+    Sources = @()
+}
+
+# --- Epic Games Launcher v2 ------------------------------------------------
+# EGLv2 keeps an append-only installation log; the last record written for an
+# installation id is that installation's current state.
+$logDirectories = [System.Collections.Generic.List[string]]::new()
+try { if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { [void]$logDirectories.Add((Join-Path ([string]$env:LOCALAPPDATA) "com.epicgames.eglv2")) } } catch {}
+try { if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { [void]$logDirectories.Add((Join-Path ([string]$env:APPDATA) "com.epicgames.eglv2")) } } catch {}
+
+$latestRecords = @{}
+foreach ($logDirectory in @($logDirectories | Select-Object -Unique)) {
+    if ([string]::IsNullOrWhiteSpace([string]$logDirectory)) { continue }
+    $logPath = Join-Path ([string]$logDirectory) "installations.jsonl"
+    if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { continue }
+    $readAny = $false
+    try {
+        foreach ($line in [System.IO.File]::ReadAllLines($logPath)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $record = $null
+            try { $record = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if (-not $record) { continue }
+            $installationId = ([string]$record.installationId).Trim()
+            if ([string]::IsNullOrWhiteSpace($installationId)) { continue }
+            $latestRecords[$installationId] = $record
+            $readAny = $true
+        }
+    }
+    catch {}
+    if ($readAny) { $state.Sources = @($state.Sources) + "Epic Games Launcher v2 installation log ($logPath)" }
+}
+
+$directoryBest = @{}
+foreach ($installationId in @($latestRecords.Keys)) {
+    $record = $latestRecords[$installationId]
+    $deleted = $false
+    try { if ($record.PSObject.Properties["deleted"]) { $deleted = [bool]$record.deleted } } catch {}
+    if ($deleted) { continue }
+    $version = ([string]$record.version).Trim()
+    if ([string]::IsNullOrWhiteSpace($version)) { continue }
+    # An installation that is still in flight is not authoritative yet.
+    $complete = $true
+    try { if ($record.PSObject.Properties["complete"]) { $complete = [bool]$record.complete } } catch {}
+    if (-not $complete) { continue }
+
+    $state.ByGuid[$installationId.ToLowerInvariant()] = $version
+
+    $namespace = ([string]$record.namespace).Trim().ToLowerInvariant()
+    $itemId = ([string]$record.itemId).Trim().ToLowerInvariant()
+    if (-not [string]::IsNullOrWhiteSpace($namespace) -and -not [string]::IsNullOrWhiteSpace($itemId)) {
+        $state.ByItem["$namespace`:$itemId"] = $version
+    }
+
+    $installDirectory = ([string]$record.dir).Trim()
+    if ([string]::IsNullOrWhiteSpace($installDirectory)) { continue }
+    $directoryKey = $installDirectory.TrimEnd('\', '/').ToLowerInvariant()
+    $stamp = [datetime]::MinValue
+    try {
+        $writtenAt = ([string]$record.writtenAt).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($writtenAt)) {
+            $stamp = [datetime]::Parse(
+                $writtenAt,
+                [Globalization.CultureInfo]::InvariantCulture,
+                ([Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+            )
+        }
+    }
+    catch {}
+    # Component installs share the parent's folder, so a root installation is
+    # the better match for a folder-level lookup.
+    $isRoot = [string]::IsNullOrWhiteSpace(([string]$record.parentInstallationId).Trim())
+    $current = $directoryBest[$directoryKey]
+    if (-not $current -or
+        ($isRoot -and -not $current.Root) -or
+        ($isRoot -eq $current.Root -and $stamp -gt $current.Stamp)) {
+        $directoryBest[$directoryKey] = [PSCustomObject]@{ Version = $version; Root = $isRoot; Stamp = $stamp }
+    }
+}
+foreach ($directoryKey in @($directoryBest.Keys)) {
+    $state.ByDir[$directoryKey] = $directoryBest[$directoryKey].Version
+}
+
+# --- Epic Games Launcher v1 (legacy) --------------------------------------
+# The v1 launcher writes one JSON manifest per installation.
+$manifestDirectories = [System.Collections.Generic.List[string]]::new()
+try { if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { [void]$manifestDirectories.Add((Join-Path ([string]$env:ProgramData) "Epic\EpicGamesLauncher\Data\Manifests")) } } catch {}
+foreach ($manifestDirectory in @($manifestDirectories | Select-Object -Unique)) {
+    if ([string]::IsNullOrWhiteSpace([string]$manifestDirectory)) { continue }
+    if (-not (Test-Path -LiteralPath $manifestDirectory -PathType Container)) { continue }
+    $manifestCount = 0
+    try {
+        foreach ($manifestFile in @(Get-ChildItem -LiteralPath $manifestDirectory -Filter "*.item" -File -ErrorAction SilentlyContinue)) {
+            $manifest = $null
+            try { $manifest = [System.IO.File]::ReadAllText($manifestFile.FullName) | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if (-not $manifest) { continue }
+            $version = ([string]$manifest.AppVersionString).Trim()
+            if ([string]::IsNullOrWhiteSpace($version)) { continue }
+            $manifestCount++
+
+            $appName = ([string]$manifest.AppName).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($appName)) {
+                $state.ByApp[$appName.ToLowerInvariant()] = $version
+            }
+            $installLocation = ([string]$manifest.InstallLocation).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($installLocation)) {
+                $state.ByDir[$installLocation.TrimEnd('\', '/').ToLowerInvariant()] = $version
+            }
+            $namespace = ([string]$manifest.Namespace).Trim().ToLowerInvariant()
+            $catalogItemId = ([string]$manifest.CatalogItemId).Trim().ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($namespace) -and -not [string]::IsNullOrWhiteSpace($catalogItemId)) {
+                $state.ByItem["$namespace`:$catalogItemId"] = $version
+            }
+        }
+    }
+    catch {}
+    if ($manifestCount -gt 0) {
+        $state.Sources = @($state.Sources) + "Epic Games Launcher manifests ($manifestDirectory)"
+    }
+}
+
+return $state
+}
+
+function Get-WmtEpicVersionShape {
+param([string]$Version)
+
+$text = ([string]$Version).Trim()
+if ([string]::IsNullOrWhiteSpace($text)) { return "" }
+if ($text -match '(?i)\bRelease-') { return "release" }
+if ($text -match '^\d+(\.\d+)*$') { return "numeric" }
+if ($text -match '^[A-Za-z]') { return "token" }
+return "other"
+}
+
+function Get-WmtEpicVersionComponents {
+param([string]$Version)
+
+$text = ([string]$Version).Trim()
+if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+
+# Epic's release builds carry an explicit "Release-<version>[-CL-<n>]" tag.
+$release = [regex]::Match($text, '(?i)\bRelease-(\d+(?:\.\d+){1,5})(?:-CL-(\d+))?')
+if ($release.Success) {
+    $components = [System.Collections.Generic.List[int]]::new()
+    foreach ($part in @($release.Groups[1].Value -split '\.')) { [void]$components.Add([int]$part) }
+    $cl = [string]$release.Groups[2].Value
+    if (-not [string]::IsNullOrWhiteSpace($cl)) { [void]$components.Add([int]$cl) }
+    return ,$components.ToArray()
+}
+
+# Otherwise use the last dotted version token ("DBD_..._10.3.1.4").
+$last = $null
+foreach ($match in [regex]::Matches($text, '(?<!\d)(\d+(?:\.\d+){1,5})(?!\d)')) {
+    $parts = @()
+    foreach ($part in @($match.Groups[1].Value -split '\.')) { $parts += [int]$part }
+    $last = $parts
+}
+if ($last) { return ,$last }
+
+# Fall back to a plain build number ("7489").
+$lastInteger = $null
+foreach ($match in [regex]::Matches($text, '(?<!\d)(\d+)(?!\d)')) {
+    $lastInteger = @([int]$match.Groups[1].Value)
+}
+if ($lastInteger) { return ,$lastInteger }
+return $null
+}
+
+function Compare-WmtEpicVersion {
+param([string]$Left, [string]$Right)
+
+$leftText = ([string]$Left).Trim()
+$rightText = ([string]$Right).Trim()
+if ($leftText -eq $rightText) { return 0 }
+if ([string]::IsNullOrWhiteSpace($leftText) -or [string]::IsNullOrWhiteSpace($rightText)) { return $null }
+
+# Only compare versions that use the same notation; otherwise the numbers are
+# not comparable and the caller must keep its conservative answer.
+$leftShape = Get-WmtEpicVersionShape -Version $leftText
+$rightShape = Get-WmtEpicVersionShape -Version $rightText
+if ([string]::IsNullOrWhiteSpace($leftShape) -or $leftShape -ne $rightShape) { return $null }
+
+$leftComponents = Get-WmtEpicVersionComponents -Version $leftText
+$rightComponents = Get-WmtEpicVersionComponents -Version $rightText
+if (-not $leftComponents -or -not $rightComponents) { return $null }
+
+$count = [Math]::Max($leftComponents.Count, $rightComponents.Count)
+for ($index = 0; $index -lt $count; $index++) {
+    $leftValue = if ($index -lt $leftComponents.Count) { [int]$leftComponents[$index] } else { 0 }
+    $rightValue = if ($index -lt $rightComponents.Count) { [int]$rightComponents[$index] } else { 0 }
+    if ($leftValue -lt $rightValue) { return -1 }
+    if ($leftValue -gt $rightValue) { return 1 }
+}
+return 0
+}
+
+function Get-WmtLegendaryEgsInstalledVersion {
+param(
+    [string]$AppName,
+    [string]$EglGuid,
+    [string]$Namespace,
+    [string]$CatalogItemId,
+    [string]$InstallPath,
+    [bool]$AllowDirectoryMatch = $false,
+    $State
+)
+
+$result = [PSCustomObject]@{ Found = $false; Version = ""; Source = "" }
+if (-not $State) { return $result }
+
+$byGuid = $State.ByGuid
+$byItem = $State.ByItem
+$byDir = $State.ByDir
+$byApp = $State.ByApp
+
+$guidKey = ([string]$EglGuid).Trim().ToLowerInvariant()
+$appKey = ([string]$AppName).Trim().ToLowerInvariant()
+$namespaceKey = ([string]$Namespace).Trim().ToLowerInvariant()
+$itemKey = ([string]$CatalogItemId).Trim().ToLowerInvariant()
+$directoryKey = ([string]$InstallPath).Trim().TrimEnd('\', '/').ToLowerInvariant()
+
+$matches = @()
+if ($byGuid -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace($guidKey) -and $byGuid.Contains($guidKey)) {
+    $matches += [PSCustomObject]@{ Priority = 1; Version = [string]$byGuid[$guidKey]; Source = "Epic install id" }
+}
+if ($byApp -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace($appKey) -and $byApp.Contains($appKey)) {
+    $matches += [PSCustomObject]@{ Priority = 2; Version = [string]$byApp[$appKey]; Source = "Epic manifest" }
+}
+if ($byItem -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace($namespaceKey) -and -not [string]::IsNullOrWhiteSpace($itemKey)) {
+    $catalogKey = "$namespaceKey`:$itemKey"
+    if ($byItem.Contains($catalogKey)) {
+        $matches += [PSCustomObject]@{ Priority = 3; Version = [string]$byItem[$catalogKey]; Source = "Epic catalog item" }
+    }
+}
+if ($byDir -is [System.Collections.IDictionary] -and $AllowDirectoryMatch -and -not [string]::IsNullOrWhiteSpace($directoryKey) -and $byDir.Contains($directoryKey)) {
+    $matches += [PSCustomObject]@{ Priority = 4; Version = [string]$byDir[$directoryKey]; Source = "Epic install folder" }
+}
+
+if ($matches.Count -eq 0) { return $result }
+
+# Prefer the most specific match; fall back to the newest build when the same
+# source reports more than one version.
+$bestPriority = ($matches | Measure-Object -Property Priority -Minimum).Minimum
+$best = $null
+foreach ($match in @($matches | Where-Object { $_.Priority -eq $bestPriority })) {
+    if (-not $best) { $best = $match; continue }
+    $comparison = Compare-WmtEpicVersion -Left $match.Version -Right $best.Version
+    if ($comparison -eq 1) { $best = $match }
+}
+
+$result.Found = $true
+$result.Version = [string]$best.Version
+$result.Source = [string]$best.Source
+return $result
+}
+
+function Get-WmtLegendaryEffectiveInstalledVersion {
+param(
+    [string]$AppName,
+    [string]$InstalledVersion,
+    [string]$EglGuid,
+    [string]$Namespace,
+    [string]$CatalogItemId,
+    [string]$InstallPath,
+    [bool]$AllowDirectoryMatch = $false,
+    $State
+)
+
+$current = ([string]$InstalledVersion).Trim()
+if (-not $State) { return $current }
+
+$epicVersion = Get-WmtLegendaryEgsInstalledVersion `
+    -AppName $AppName `
+    -EglGuid $EglGuid `
+    -Namespace $Namespace `
+    -CatalogItemId $CatalogItemId `
+    -InstallPath $InstallPath `
+    -AllowDirectoryMatch:$AllowDirectoryMatch `
+    -State $State
+if (-not $epicVersion.Found) { return $current }
+
+if ([string]::IsNullOrWhiteSpace($current)) { return [string]$epicVersion.Version }
+$comparison = Compare-WmtEpicVersion -Left $epicVersion.Version -Right $current
+if ($comparison -eq 1) { return [string]$epicVersion.Version }
+return $current
+}
+
 function Set-WmtJsonCacheFile {
 param(
     [Parameter(Mandatory = $true)][string]$Path,
@@ -5647,7 +6010,7 @@ foreach ($helperBlock in @($script:MyDeviceCommonHelpers, $script:WmtSteamCommon
     }
 }
 
-foreach ($helperName in @("ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText", "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch", "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails", "Get-WmtLegendaryGameVersion", "Test-WmtLegendaryUeAsset", "Test-WmtLegendaryGameIsUe", "Invoke-WmtLegendaryLibraryJson", "Invoke-WmtLegendaryInstalledData", "Get-WmtGogInstalledMap", "Set-WmtJsonCacheFile", "Get-WmtCapabilityStateInfo", "Get-WmtOptionalFeatureStateInfo", "Test-WmtScoopVersionText", "Get-WmtScoopStatusTableColumns", "ConvertFrom-WmtScoopCurrentStatusRow", "ConvertFrom-WmtScoopStatusLine", "ConvertFrom-WmtScoopStatus", "New-WmtProviderScanStatus", "ConvertFrom-WmtPnpmOutdatedJson", "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess", "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath", "Get-WmtProviderActionPath", "Start-WmtProviderCommand", "Get-WmtProviderProcessFailureDetail")) {
+foreach ($helperName in @("ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText", "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch", "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails", "Get-WmtLegendaryGameVersion", "Test-WmtLegendaryUeAsset", "Test-WmtLegendaryGameIsUe", "Invoke-WmtLegendaryLibraryJson", "Invoke-WmtLegendaryInstalledData", "Get-WmtLegendaryInstalledRecords", "Get-WmtEpicEgsInstalledState", "Get-WmtEpicVersionShape", "Get-WmtEpicVersionComponents", "Compare-WmtEpicVersion", "Get-WmtLegendaryEgsInstalledVersion", "Get-WmtLegendaryEffectiveInstalledVersion", "Get-WmtGogInstalledMap", "Set-WmtJsonCacheFile", "Get-WmtCapabilityStateInfo", "Get-WmtOptionalFeatureStateInfo", "Test-WmtScoopVersionText", "Get-WmtScoopStatusTableColumns", "ConvertFrom-WmtScoopCurrentStatusRow", "ConvertFrom-WmtScoopStatusLine", "ConvertFrom-WmtScoopStatus", "New-WmtProviderScanStatus", "ConvertFrom-WmtPnpmOutdatedJson", "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess", "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath", "Get-WmtProviderActionPath", "Start-WmtProviderCommand", "Get-WmtProviderProcessFailureDetail")) {
     try {
         $helper = Get-Command $helperName -CommandType Function -ErrorAction SilentlyContinue
         if ($helper) { [void]$iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helperName, $helper.Definition)) }
@@ -55086,6 +55449,18 @@ try {
     }
     catch {}
 
+    # Legendary never refreshes its own install record when the Epic Games
+    # Store updates a game, so the record can be older than the build that is
+    # really installed. Reconcile it with the launcher's install state so the
+    # library reports the build that is on disk.
+    $epicState = $null
+    $legendaryRecords = @{}
+    try {
+        $epicState = Get-WmtEpicEgsInstalledState
+        $legendaryRecords = Get-WmtLegendaryInstalledRecords
+    }
+    catch {}
+
     $parsed = $false
 
     # Attempt 1: JSON parsing (legendary >= 0.20.x supports --json)
@@ -55104,6 +55479,39 @@ try {
                     $installedVer = if ($installedRecord) { [string]$installedRecord.Version } else { "" }
                     $latestVer = Get-WmtLegendaryGameVersion -Game $game
                     if ($isInstalled -and [string]::IsNullOrWhiteSpace($installedVer)) { $installedVer = $latestVer }
+                    if ($isInstalled -and $epicState) {
+                        $gameNamespace = ""
+                        $gameCatalogItemId = ""
+                        $eglGuid = ""
+                        $installPathCount = 0
+                        try {
+                            if ($game.PSObject.Properties["metadata"] -and $game.metadata) {
+                                $gameNamespace = [string]$game.metadata.namespace
+                                $gameCatalogItemId = [string]$game.metadata.id
+                            }
+                        }
+                        catch {}
+                        try {
+                            if ($legendaryRecords -is [System.Collections.IDictionary]) {
+                                $recordKey = $gameId.ToLowerInvariant()
+                                if ($legendaryRecords.Contains($recordKey)) {
+                                    $eglGuid = [string]$legendaryRecords[$recordKey].EglGuid
+                                    $installPathCount = [int]$legendaryRecords[$recordKey].InstallPathAppCount
+                                }
+                            }
+                        }
+                        catch {}
+                        $installedPath = if ($installedRecord) { [string]$installedRecord.InstallPath } else { "" }
+                        $installedVer = Get-WmtLegendaryEffectiveInstalledVersion `
+                            -AppName $gameId `
+                            -InstalledVersion $installedVer `
+                            -EglGuid $eglGuid `
+                            -Namespace $gameNamespace `
+                            -CatalogItemId $gameCatalogItemId `
+                            -InstallPath $installedPath `
+                            -AllowDirectoryMatch:($installPathCount -le 1) `
+                            -State $epicState
+                    }
                     # Tag UE/Fab assets (namespace 'ue', legendary's own skip
                     # marker). 'namespace' is not a top-level JSON key (it is a
                     # Python property there); it lives in asset_infos (per
@@ -55196,14 +55604,37 @@ try {
                 }
             }
             $installedRecord = if ([string]::IsNullOrWhiteSpace($app)) { $null } else { $installedByApp[$app.ToLowerInvariant()] }
+            $installedVer = if ($installedRecord) { [string]$installedRecord.Version } else { "" }
+            $installedPath = if ($installedRecord) { [string]$installedRecord.InstallPath } else { "" }
+            if ($installedRecord -and $epicState) {
+                $eglGuid = ""
+                $installPathCount = 0
+                try {
+                    if ($legendaryRecords -is [System.Collections.IDictionary]) {
+                        $recordKey = $app.ToLowerInvariant()
+                        if ($legendaryRecords.Contains($recordKey)) {
+                            $eglGuid = [string]$legendaryRecords[$recordKey].EglGuid
+                            $installPathCount = [int]$legendaryRecords[$recordKey].InstallPathAppCount
+                        }
+                    }
+                }
+                catch {}
+                $installedVer = Get-WmtLegendaryEffectiveInstalledVersion `
+                    -AppName $app `
+                    -InstalledVersion $installedVer `
+                    -EglGuid $eglGuid `
+                    -InstallPath $installedPath `
+                    -AllowDirectoryMatch:($installPathCount -le 1) `
+                    -State $epicState
+            }
             $result.Add([PSCustomObject]@{
                     Provider         = "legendary"
                     Title            = $title
                     Id               = $app
                     Version          = $ver
-                    InstalledVersion = if ($installedRecord) { [string]$installedRecord.Version } else { "" }
+                    InstalledVersion = $installedVer
                     IsInstalled      = ($null -ne $installedRecord)
-                    InstallPath      = if ($installedRecord) { [string]$installedRecord.InstallPath } else { "" }
+                    InstallPath      = $installedPath
                     Platform         = if ($installedRecord) { [string]$installedRecord.Platform } else { "" }
                     Source           = "legendary"
                     Kind             = "Library"
@@ -55225,12 +55656,34 @@ try {
             if ([string]::IsNullOrWhiteSpace($title)) { $title = $installedId }
             $latest = ([string]$installedRecord.AvailableVersion).Trim()
             if ([string]::IsNullOrWhiteSpace($latest)) { $latest = [string]$installedRecord.Version }
+            $installedVer = [string]$installedRecord.Version
+            if ($epicState) {
+                $eglGuid = ""
+                $installPathCount = 0
+                try {
+                    if ($legendaryRecords -is [System.Collections.IDictionary]) {
+                        $recordKey = $installedId.ToLowerInvariant()
+                        if ($legendaryRecords.Contains($recordKey)) {
+                            $eglGuid = [string]$legendaryRecords[$recordKey].EglGuid
+                            $installPathCount = [int]$legendaryRecords[$recordKey].InstallPathAppCount
+                        }
+                    }
+                }
+                catch {}
+                $installedVer = Get-WmtLegendaryEffectiveInstalledVersion `
+                    -AppName $installedId `
+                    -InstalledVersion $installedVer `
+                    -EglGuid $eglGuid `
+                    -InstallPath ([string]$installedRecord.InstallPath) `
+                    -AllowDirectoryMatch:($installPathCount -le 1) `
+                    -State $epicState
+            }
             $result.Add([PSCustomObject]@{
                     Provider         = "legendary"
                     Title            = $title
                     Id               = $installedId
                     Version          = $latest
-                    InstalledVersion = [string]$installedRecord.Version
+                    InstalledVersion = $installedVer
                     IsInstalled      = $true
                     InstallPath      = [string]$installedRecord.InstallPath
                     Platform         = [string]$installedRecord.Platform
@@ -61890,6 +62343,31 @@ $btnWingetScan.Add_Click({
                     $rows = @($out | ConvertFrom-Csv)
                     $installedCount = 0
                     $pendingCount = 0
+                    # Several Epic apps can share one install folder, so a folder
+                    # match only identifies a build when the folder is used by a
+                    # single game.
+                    $installPathCounts = @{}
+                    foreach ($pathRow in $rows) {
+                        if (-not $pathRow) { continue }
+                        $pathKey = (([string]$pathRow.'Install path').Trim()).TrimEnd('\', '/').ToLowerInvariant()
+                        if ([string]::IsNullOrWhiteSpace($pathKey)) { continue }
+                        if ($installPathCounts.ContainsKey($pathKey)) { $installPathCounts[$pathKey] = [int]$installPathCounts[$pathKey] + 1 }
+                        else { $installPathCounts[$pathKey] = 1 }
+                    }
+                    # Legendary never refreshes its own install record when the
+                    # Epic Games Store updates a game, so a stale record can
+                    # report an update the Epic launcher already installed.
+                    # Read the launcher's install state once and reconcile it
+                    # against every row before reporting a pending update.
+                    $epicState = $null
+                    $legendaryRecords = $null
+                    try {
+                        $epicState = Get-WmtEpicEgsInstalledState
+                        $legendaryRecords = Get-WmtLegendaryInstalledRecords
+                    }
+                    catch {
+                        Write-Output "LOG:Epic Games Store install state could not be read ($($_.Exception.Message)); Legendary update results are reported unchanged."
+                    }
                     foreach ($row in $rows) {
                         if (-not $row) { continue }
                         $appName = ([string]$row.'App name').Trim()
@@ -61915,6 +62393,35 @@ $btnWingetScan.Add_Click({
                         }
                         if (-not $hasUpdate) { continue }
                         if (Test-Ignored $title $appName) { continue }
+
+                        if ($epicState) {
+                            $eglGuid = ""
+                            try {
+                                if ($legendaryRecords -is [System.Collections.IDictionary]) {
+                                    $recordKey = $appName.ToLowerInvariant()
+                                    if ($legendaryRecords.Contains($recordKey)) {
+                                        $eglGuid = [string]$legendaryRecords[$recordKey].EglGuid
+                                    }
+                                }
+                            }
+                            catch {}
+                            $pathKey = $installPath.TrimEnd('\', '/').ToLowerInvariant()
+                            $allowDirectoryMatch = $false
+                            if (-not [string]::IsNullOrWhiteSpace($pathKey) -and $installPathCounts.ContainsKey($pathKey)) {
+                                $allowDirectoryMatch = ([int]$installPathCounts[$pathKey] -le 1)
+                            }
+                            $epicVersion = Get-WmtLegendaryEgsInstalledVersion -AppName $appName -EglGuid $eglGuid -InstallPath $installPath -AllowDirectoryMatch:$allowDirectoryMatch -State $epicState
+                            if ($epicVersion.Found) {
+                                $availableComparison = Compare-WmtEpicVersion -Left $epicVersion.Version -Right $availableVersion
+                                if ($availableComparison -eq 0 -or $availableComparison -eq 1) {
+                                    Write-Output "LOG:'$title' is already at $($epicVersion.Version) in the Epic Games Store; ignoring the stale Legendary update flag."
+                                    continue
+                                }
+                                $installedComparison = Compare-WmtEpicVersion -Left $epicVersion.Version -Right $installedVersion
+                                if ($installedComparison -eq 1) { $installedVersion = $epicVersion.Version }
+                            }
+                        }
+
                         $pendingCount++
                         $installedVersionInfo = ConvertFrom-LegendaryBuildVersion -RawVersion $installedVersion
                         $availableVersionInfo = ConvertFrom-LegendaryBuildVersion -RawVersion $availableVersion
@@ -63881,25 +64388,26 @@ $script:InvokeWingetSearch = {
                         # Legendary's local install database is the authoritative
                         # source; `list` output carries no install state. Read it
                         # directly so stale library caches cannot hide installs.
-                        $configRoots = @()
-                        try { if ($env:LEGENDARY_CONFIG_PATH) { $configRoots += $env:LEGENDARY_CONFIG_PATH } } catch {}
-                        try { if ($env:XDG_CONFIG_HOME) { $configRoots += (Join-Path $env:XDG_CONFIG_HOME "legendary") } } catch {}
-                        try { if ($env:USERPROFILE) { $configRoots += (Join-Path $env:USERPROFILE ".config\legendary"); $configRoots += (Join-Path $env:USERPROFILE ".legendary") } } catch {}
-                        try { if ($env:APPDATA) { $configRoots += (Join-Path $env:APPDATA "heroic\legendaryConfig\legendary") } } catch {}
-                        foreach ($configRoot in $configRoots) {
-                            $installedFile = Join-Path $configRoot "installed.json"
-                            if (-not (Test-Path -LiteralPath $installedFile -PathType Leaf)) { continue }
-                            try {
-                                $installedJson = [System.IO.File]::ReadAllText($installedFile) | ConvertFrom-Json -ErrorAction Stop
-                                foreach ($installedProp in @($installedJson.PSObject.Properties)) {
-                                    $entry = $installedProp.Value
-                                    $appName = ([string]$entry.app_name).Trim()
-                                    if ([string]::IsNullOrWhiteSpace($appName)) { $appName = [string]$installedProp.Name }
-                                    Add-WmtSearchInstalledEntry -Map $map -Id $appName -Version ([string]$entry.version)
-                                }
+                        # The Epic Games Store keeps its own install state, so
+                        # reconcile it here too: a game updated by the Epic
+                        # launcher must not keep its stale Legendary build.
+                        try {
+                            $legendaryRecords = Get-WmtLegendaryInstalledRecords
+                            $epicState = Get-WmtEpicEgsInstalledState
+                            foreach ($recordKey in @($legendaryRecords.Keys)) {
+                                $entry = $legendaryRecords[$recordKey]
+                                if (-not $entry) { continue }
+                                $version = Get-WmtLegendaryEffectiveInstalledVersion `
+                                    -AppName ([string]$entry.AppName) `
+                                    -InstalledVersion ([string]$entry.Version) `
+                                    -EglGuid ([string]$entry.EglGuid) `
+                                    -InstallPath ([string]$entry.InstallPath) `
+                                    -AllowDirectoryMatch:([int]$entry.InstallPathAppCount -le 1) `
+                                    -State $epicState
+                                Add-WmtSearchInstalledEntry -Map $map -Id ([string]$entry.AppName) -Version $version
                             }
-                            catch {}
                         }
+                        catch {}
                     }
                     "gogdl" {
                         # Tracker + GOG registry + Heroic library, so games
