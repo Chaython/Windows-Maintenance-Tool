@@ -1606,6 +1606,235 @@ jobs:
               try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
           }
 
+      - name: Test Legendary Epic Games Store update reconciliation
+        shell: powershell
+        run: |
+          # Legendary never refreshes its own install record when the Epic Games
+          # Store updates a game, so `list-installed --check-updates` keeps
+          # reporting a pending update for a build that the Epic launcher has
+          # already installed. WMT must reconcile the launcher's install state
+          # before it reports a pending Epic update.
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ('Parse failed: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+
+          function Get-WmtFunctionSource([string]$Name) {
+              $functionAst = $ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $Name
+                      }, $true) | Select-Object -First 1
+              if (-not $functionAst) { throw "Missing function $Name" }
+              return $functionAst.Extent.Text
+          }
+
+          function Get-WmtWorkerBlock([string]$Marker) {
+              $blocks = @($ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst]
+                      }, $true))
+              $matchedBlocks = @($blocks | Where-Object { $_.Extent.Text.Contains($Marker) } | Sort-Object { $_.Extent.Text.Length })
+              if ($matchedBlocks.Count -eq 0) { throw "Worker block for '$Marker' was not found." }
+              $text = $matchedBlocks[0].Extent.Text.Trim()
+              if ($text.StartsWith('{') -and $text.EndsWith('}')) { $text = $text.Substring(1, $text.Length - 2) }
+              return [scriptblock]::Create($text)
+          }
+
+          function Assert-True([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw $Message }
+          }
+
+          foreach ($name in @(
+                  'Get-WmtLegendaryInstalledRecords',
+                  'Get-WmtEpicEgsInstalledState',
+                  'Get-WmtEpicVersionShape',
+                  'Get-WmtEpicVersionComponents',
+                  'Compare-WmtEpicVersion',
+                  'Get-WmtLegendaryEgsInstalledVersion',
+                  'Get-WmtLegendaryEffectiveInstalledVersion',
+                  'New-WmtProviderScanStatus'
+              )) {
+              Invoke-Expression (Get-WmtFunctionSource $name)
+          }
+
+          # The pooled scan worker runs outside the main session, so every
+          # helper it needs must be registered for shared runspaces.
+          $initialStateFunction = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                  $candidate.Name -eq 'New-WmtRunspaceInitialState'
+              }, $true)
+          Assert-True ($null -ne $initialStateFunction) 'The shared runspace initial state builder is missing.'
+          foreach ($registeredHelper in @(
+                  'Get-WmtLegendaryInstalledRecords',
+                  'Get-WmtEpicEgsInstalledState',
+                  'Compare-WmtEpicVersion',
+                  'Get-WmtLegendaryEgsInstalledVersion',
+                  'Get-WmtLegendaryEffectiveInstalledVersion'
+              )) {
+              Assert-True ($initialStateFunction.Extent.Text -match [regex]::Escape($registeredHelper)) "The shared runspaces do not register $registeredHelper."
+          }
+
+          # Version comparison must order Epic build versions numerically and
+          # must refuse to compare values that use different notations.
+          Assert-True ((Compare-WmtEpicVersion -Left '++Epic+Release-2.00-CL-200-Windows' -Right '++Epic+Release-1.00-CL-100-Windows') -eq 1) 'The newer Epic release build was not ordered first.'
+          Assert-True ((Compare-WmtEpicVersion -Left '++Epic+Release-1.00-CL-100-Windows' -Right '++Epic+Release-2.00-CL-200-Windows') -eq -1) 'The older Epic release build was not ordered last.'
+          Assert-True ((Compare-WmtEpicVersion -Left '++Epic+Release-2.00-CL-200-Windows' -Right '++Epic+Release-2.00-CL-200-Windows') -eq 0) 'Equal Epic release builds did not compare equal.'
+          Assert-True ((Compare-WmtEpicVersion -Left 'DBD_Waffle_HF1_EGS_Shipping_Shelve_11_4015582+4028625_10.3.1.4' -Right 'DBD_Waffle_REL_EGS_Shipping_7_3993125_10.3.0.5') -eq 1) 'The newer Dotted Epic build was not ordered first.'
+          Assert-True ((Compare-WmtEpicVersion -Left '100' -Right '200') -eq -1) 'Plain Epic build numbers were not compared numerically.'
+          Assert-True ($null -eq (Compare-WmtEpicVersion -Left '++Epic+Release-2.00-CL-200-Windows' -Right '200')) 'Different Epic version notations were compared.'
+          Assert-True ($null -eq (Compare-WmtEpicVersion -Left 'not-a-version' -Right '200')) 'A non-numeric Epic build was compared.'
+
+          $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-legendary-egs-' + [Guid]::NewGuid().ToString('N'))
+          $fixtureLocalAppData = Join-Path $fixtureRoot 'localappdata'
+          $fixtureLegendaryConfig = Join-Path $fixtureRoot 'legendary'
+          $fixtureBinary = Join-Path $fixtureRoot 'bin'
+          [void][System.IO.Directory]::CreateDirectory((Join-Path $fixtureLocalAppData 'com.epicgames.eglv2'))
+          [void][System.IO.Directory]::CreateDirectory($fixtureLegendaryConfig)
+          [void][System.IO.Directory]::CreateDirectory($fixtureBinary)
+          $oldLocalAppData = $env:LOCALAPPDATA
+          $oldLegendaryConfig = $env:LEGENDARY_CONFIG_PATH
+          try {
+              # A fake Epic Games Launcher v2 installation log records the build
+              # that the Epic launcher installed for each game.
+              $logHeader = [ordered]@{ version = 1; writtenAt = '2026-01-01T00:00:00Z'; entries = 2 } | ConvertTo-Json -Compress
+              $updatedRecord = [ordered]@{
+                  installationId = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                  complete        = $true
+                  dir             = 'C:\Fixture\EpicUpdatedGame'
+                  platform        = 'Windows'
+                  namespace       = 'fn'
+                  itemId          = '11111111111111111111111111111111'
+                  version         = '++Epic+Release-2.00-CL-200-Windows'
+                  writtenAt       = '2026-01-02T00:00:00Z'
+              } | ConvertTo-Json -Compress
+              $pendingRecord = [ordered]@{
+                  installationId = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+                  complete        = $true
+                  dir             = 'C:\Fixture\EpicPendingGame'
+                  platform        = 'Windows'
+                  namespace       = 'fn'
+                  itemId          = '22222222222222222222222222222222'
+                  version         = '100'
+                  writtenAt       = '2026-01-02T00:00:00Z'
+              } | ConvertTo-Json -Compress
+              $logPath = Join-Path $fixtureLocalAppData 'com.epicgames.eglv2\installations.jsonl'
+              [System.IO.File]::WriteAllText(
+                  $logPath,
+                  (@($logHeader, $updatedRecord, $pendingRecord) -join "`r`n"),
+                  [System.Text.UTF8Encoding]::new($false)
+              )
+
+              # Legendary's own install database still holds the stale build.
+              $installedDatabase = [ordered]@{
+                  EpicUpdatedGame = [ordered]@{
+                      app_name     = 'EpicUpdatedGame'
+                      title        = 'Epic Updated Game'
+                      version      = '++Epic+Release-1.00-CL-100-Windows'
+                      install_path = 'C:\Fixture\EpicUpdatedGame'
+                      egl_guid     = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      platform     = 'Windows'
+                  }
+                  EpicPendingGame = [ordered]@{
+                      app_name     = 'EpicPendingGame'
+                      title        = 'Epic Pending Game'
+                      version      = '100'
+                      install_path = 'C:\Fixture\EpicPendingGame'
+                      egl_guid     = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+                      platform     = 'Windows'
+                  }
+                  EpicSharedGame = [ordered]@{
+                      app_name     = 'EpicSharedGame'
+                      title        = 'Epic Shared Game'
+                      version      = '++Epic+Release-1.00-CL-100-Windows'
+                      install_path = 'C:\Fixture\EpicUpdatedGame'
+                      platform     = 'Windows'
+                  }
+              } | ConvertTo-Json -Depth 4
+              [System.IO.File]::WriteAllText(
+                  (Join-Path $fixtureLegendaryConfig 'installed.json'),
+                  $installedDatabase,
+                  [System.Text.UTF8Encoding]::new($false)
+              )
+
+              $env:LOCALAPPDATA = $fixtureLocalAppData
+              $env:LEGENDARY_CONFIG_PATH = $fixtureLegendaryConfig
+
+              $state = Get-WmtEpicEgsInstalledState
+              Assert-True (@($state.Sources | Where-Object { $_ -match 'installation log' }).Count -eq 1) 'The Epic Games Launcher installation log was not read.'
+              $records = Get-WmtLegendaryInstalledRecords
+              Assert-True ($records.ContainsKey('epicupdatedgame')) 'The Legendary install database was not read.'
+
+              $resolved = Get-WmtLegendaryEgsInstalledVersion `
+                  -AppName 'EpicUpdatedGame' `
+                  -EglGuid ([string]$records['epicupdatedgame'].EglGuid) `
+                  -InstallPath ([string]$records['epicupdatedgame'].InstallPath) `
+                  -State $state
+              Assert-True ([bool]$resolved.Found) 'The Epic install id did not resolve the updated build.'
+              Assert-True ([string]$resolved.Version -eq '++Epic+Release-2.00-CL-200-Windows') 'The resolved Epic build is wrong.'
+
+              $effective = Get-WmtLegendaryEffectiveInstalledVersion `
+                  -AppName 'EpicUpdatedGame' `
+                  -InstalledVersion ([string]$records['epicupdatedgame'].Version) `
+                  -EglGuid ([string]$records['epicupdatedgame'].EglGuid) `
+                  -InstallPath ([string]$records['epicupdatedgame'].InstallPath) `
+                  -State $state
+              Assert-True ([string]$effective -eq '++Epic+Release-2.00-CL-200-Windows') 'The stale Legendary build was not reconciled with the Epic install state.'
+
+              # A fake legendary.exe reports both games as pending updates.
+              $fakeSourcePath = Join-Path $fixtureRoot 'FakeLegendary.cs'
+              $fakeExePath = Join-Path $fixtureBinary 'legendary.exe'
+              $fakeSourceLines = @(
+                  'using System;',
+                  'class FakeLegendary',
+                  '{',
+                  '    static int Main(string[] args)',
+                  '    {',
+                  '        Console.WriteLine("App name,App title,Installed version,Available version,Update available,Install size,Install path,Platform");',
+                  '        Console.WriteLine("EpicUpdatedGame,Epic Updated Game,++Epic+Release-1.00-CL-100-Windows,++Epic+Release-2.00-CL-200-Windows,True,100,C:\\Fixture\\EpicUpdatedGame,Windows");',
+                  '        Console.WriteLine("EpicPendingGame,Epic Pending Game,100,200,True,100,C:\\Fixture\\EpicPendingGame,Windows");',
+                  '        Console.WriteLine("EpicSharedGame,Epic Shared Game,++Epic+Release-1.00-CL-100-Windows,++Epic+Release-2.00-CL-200-Windows,True,100,C:\\Fixture\\EpicUpdatedGame,Windows");',
+                  '        return 0;',
+                  '    }',
+                  '}'
+              )
+              [System.IO.File]::WriteAllText($fakeSourcePath, ($fakeSourceLines -join "`r`n"), [System.Text.UTF8Encoding]::new($false))
+              $cscPath = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+              Assert-True (Test-Path -LiteralPath $cscPath -PathType Leaf) 'The .NET Framework C# compiler was not found.'
+              & $cscPath '/nologo' "/out:$fakeExePath" $fakeSourcePath
+              Assert-True ($LASTEXITCODE -eq 0) 'The fake legendary compiler failed.'
+
+              $worker = Get-WmtWorkerBlock 'Scanning Legendary Epic Games updates...'
+              $workerOutput = @(& $worker @() $fakeExePath)
+              $workerLogs = @($workerOutput | Where-Object { $_ -is [string] })
+              $workerRows = @($workerOutput | Where-Object {
+                      $_ -isnot [string] -and $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'legendary'
+                  })
+
+              $updatedRows = @($workerRows | Where-Object { [string]$_.Id -eq 'EpicUpdatedGame' })
+              Assert-True ($updatedRows.Count -eq 0) 'The Epic-updated game was still reported as a pending update.'
+              $pendingRows = @($workerRows | Where-Object { [string]$_.Id -eq 'EpicPendingGame' })
+              Assert-True ($pendingRows.Count -eq 1) 'The game with a real pending update was dropped.'
+              # A game that shares the updated game's install folder cannot be
+              # matched by folder, so its real pending update must survive.
+              $sharedRows = @($workerRows | Where-Object { [string]$_.Id -eq 'EpicSharedGame' })
+              Assert-True ($sharedRows.Count -eq 1) 'A game that shares an install folder lost its real pending update.'
+              Assert-True (@($workerLogs | Where-Object { $_ -match 'already at' }).Count -eq 1) 'The worker did not log the reconciled Epic Games Store build.'
+          }
+          finally {
+              $env:LOCALAPPDATA = $oldLocalAppData
+              $env:LEGENDARY_CONFIG_PATH = $oldLegendaryConfig
+              try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
+          Write-Host 'PASS: Epic Games Store install-state reconciliation and Legendary pending-update suppression.'
+
       - name: Test WinGet self-update EXE handoff
         shell: powershell
         run: |
