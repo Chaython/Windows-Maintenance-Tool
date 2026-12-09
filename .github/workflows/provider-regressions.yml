@@ -1926,6 +1926,14 @@ jobs:
           Assert-True ($workerText -match 'New-Item -ItemType HardLink -Path \$mainExePath') 'The WinGet worker cannot recreate the package EXE after the alias was moved aside.'
           Assert-True ($workerText -match 'New-Item -ItemType HardLink -Path \$aliasExePath') 'The WinGet worker cannot recreate the command alias after the package EXE was moved aside.'
 
+          # The compiled EXE is published only by Chaython's repository, and
+          # the long-path switches live in the sidecar config. Guard both so a
+          # future URL or asset-list edit cannot silently break self-update.
+          Assert-True ($source.Contains('repos/Chaython/Windows-Maintenance-Tool/releases/latest')) 'The compiled EXE updater does not query the repository that publishes EXE assets.'
+          Assert-True ($source.Contains('ConfigDownloadUrl')) 'The compiled EXE updater does not download the long-path config.'
+          Assert-True ($source.Contains('UseLegacyPathHandling=false')) 'The compiled EXE updater does not validate the long-path config switches.'
+          Assert-True ($source.Contains('$ResolvedExe')) 'The compiled EXE updater does not install the config beside the resolved EXE path.'
+
           $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-self-update-' + [Guid]::NewGuid().ToString('N'))
           $packageDir = Join-Path $fixtureRoot 'Chaython.WindowsMaintenanceTool_Microsoft.Winget.Source_fixture'
           $devDir = Join-Path $fixtureRoot 'dist'

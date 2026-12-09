@@ -16643,8 +16643,9 @@ $failed = {
     $msg = if ($errorRecord -and $errorRecord.Exception) { "Failed to fetch download stats: $($errorRecord.Exception.Message)" } else { "Failed to fetch download stats: $errorRecord" }
     Show-WmtMessageBox -Message $msg -Title "Latest Release Downloads" -Image Error | Out-Null
 }.GetNewClosure()
-Invoke-WmtUiBackgroundCommand -Name "ReleaseDownloadStats" -Msg "Fetching latest release download counts..." -SuppressResultLog -Sb {
-    $repo = "ios12checker/Windows-Maintenance-Tool"
+$statsRepo = if ($script:WmtIsCompiledExe) { "Chaython/Windows-Maintenance-Tool" } else { "ios12checker/Windows-Maintenance-Tool" }
+Invoke-WmtUiBackgroundCommand -Name "ReleaseDownloadStats" -Msg "Fetching latest release download counts..." -SuppressResultLog -ArgumentList @($statsRepo) -Sb {
+    param($repo)
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing -ErrorAction Stop
     if (-not $rel -or -not $rel.assets) { throw "No release data returned." }
     $total = ($rel.assets | Measure-Object download_count -Sum).Sum
@@ -16677,12 +16678,13 @@ $script:UpdateRunspace = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript
         }
         catch {}
 
-        $jobRes = @{ Status = "Failed"; RemoteVersion = "0.0"; RemoteHash = ""; RemoteLastModifiedUtc = ""; Content = ""; Error = ""; ExeDownloadUrl = ""; RemoteBytes = $null; ExeAssetName = ""; ExeSha256 = ""; ChecksumStatus = "None" }
+        $jobRes = @{ Status = "Failed"; RemoteVersion = "0.0"; RemoteHash = ""; RemoteLastModifiedUtc = ""; Content = ""; Error = ""; ExeDownloadUrl = ""; RemoteBytes = $null; ExeAssetName = ""; ExeSha256 = ""; ChecksumStatus = "None"; ConfigDownloadUrl = ""; ConfigAssetName = ""; ConfigSha256 = ""; ConfigChecksumStatus = "None" }
 
         try {
             if ($IsExe) {
-                # For EXE: Check GitHub releases API
-                $url = "https://api.github.com/repos/ios12checker/Windows-Maintenance-Tool/releases/latest"
+                # The compiled EXE is published only by the Chaython fork. The
+                # upstream repository publishes the script-only release assets.
+                $url = "https://api.github.com/repos/Chaython/Windows-Maintenance-Tool/releases/latest"
                 $req = Invoke-RestMethod -Uri $url -UseBasicParsing -TimeoutSec 10
 
                 if ($req -and $req.tag_name) {
@@ -16699,6 +16701,17 @@ $script:UpdateRunspace = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript
                             $jobRes.ExeDownloadUrl = $exeAsset.browser_download_url
                             $jobRes.ExeAssetName = [string]$exeAsset.name
 
+                            # The long-path switches live in <exe>.config, not in
+                            # the EXE, so the updater must install both files.
+                            $configAsset = $req.assets | Where-Object { $_.name -ieq ($exeAsset.name + '.config') } | Select-Object -First 1
+                            if (-not $configAsset) {
+                                $configAsset = $req.assets | Where-Object { $_.name -match '(?i)\.exe\.config$' } | Select-Object -First 1
+                            }
+                            if ($configAsset) {
+                                $jobRes.ConfigDownloadUrl = $configAsset.browser_download_url
+                                $jobRes.ConfigAssetName = [string]$configAsset.name
+                            }
+
                             # Safety: find a published SHA256 checksum asset for this EXE
                             # (<exe>.sha256, SHA256SUMS / checksums.txt / hashes.txt)
                             $ckAsset = $req.assets | Where-Object { $_.name -ieq ($exeAsset.name + '.sha256') } | Select-Object -First 1
@@ -16707,6 +16720,7 @@ $script:UpdateRunspace = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript
                             }
                             if ($ckAsset) {
                                 $jobRes.ChecksumStatus = "Found"
+                                if ($jobRes.ConfigDownloadUrl) { $jobRes.ConfigChecksumStatus = "Found" }
                                 try {
                                     $ckContent = (Invoke-WebRequest -Uri $ckAsset.browser_download_url -UseBasicParsing -TimeoutSec 10).Content
                                     if ($ckContent -isnot [string]) { $ckContent = [System.Text.Encoding]::UTF8.GetString([byte[]]$ckContent) }
@@ -16717,16 +16731,25 @@ $script:UpdateRunspace = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript
                                         $ckM = [regex]::Match($ckT, '^([0-9a-fA-F]{64})\s+\*?(.+)$')
                                         if ($ckM.Success) {
                                             $ckName = [IO.Path]::GetFileName($ckM.Groups[2].Value.Trim().Trim('*'))
-                                            if ($ckName -ieq [string]$exeAsset.name) { $jobRes.ExeSha256 = $ckM.Groups[1].Value.ToLowerInvariant(); break }
+                                            if ($ckName -ieq [string]$exeAsset.name) { $jobRes.ExeSha256 = $ckM.Groups[1].Value.ToLowerInvariant() }
+                                            elseif ($jobRes.ConfigAssetName -and $ckName -ieq $jobRes.ConfigAssetName) { $jobRes.ConfigSha256 = $ckM.Groups[1].Value.ToLowerInvariant() }
+                                            continue
                                         }
                                         $ckM = [regex]::Match($ckT, '^(.+?)\s*[:=]\s*([0-9a-fA-F]{64})$')
                                         if ($ckM.Success) {
                                             $ckName = [IO.Path]::GetFileName($ckM.Groups[1].Value.Trim().Trim('*'))
-                                            if ($ckName -ieq [string]$exeAsset.name) { $jobRes.ExeSha256 = $ckM.Groups[2].Value.ToLowerInvariant(); break }
+                                            if ($ckName -ieq [string]$exeAsset.name) { $jobRes.ExeSha256 = $ckM.Groups[2].Value.ToLowerInvariant() }
+                                            elseif ($jobRes.ConfigAssetName -and $ckName -ieq $jobRes.ConfigAssetName) { $jobRes.ConfigSha256 = $ckM.Groups[2].Value.ToLowerInvariant() }
                                         }
                                     }
+                                    if ($jobRes.ConfigDownloadUrl) {
+                                        $jobRes.ConfigChecksumStatus = if ($jobRes.ConfigSha256) { "Found" } else { "Missing" }
+                                    }
                                 }
-                                catch { $jobRes.ChecksumStatus = "Failed" }
+                                catch {
+                                    $jobRes.ChecksumStatus = "Failed"
+                                    if ($jobRes.ConfigDownloadUrl) { $jobRes.ConfigChecksumStatus = "Failed" }
+                                }
                             }
                         }
                     }
@@ -16875,6 +16898,11 @@ Register-WmtUiPollOperation -Name "SelfUpdateCheck" -IntervalMs 500 -TestComplet
                                 if ($jobResult.ChecksumStatus -eq "Found" -and $jobResult.ExeSha256) { $lb.AppendText("[UPDATE] Release publishes a SHA256 checksum - the download will be verified against it.`n") }
                                 elseif ($jobResult.ChecksumStatus -eq "Found") { $lb.AppendText("[UPDATE] Note: checksum file has no entry for this EXE - hash will be logged for manual verification.`n") }
                                 elseif ($jobResult.ChecksumStatus -eq "Failed") { $lb.AppendText("[UPDATE] Note: release checksum file could not be downloaded - hash will be logged for manual verification.`n") }
+                                if ($jobResult.ConfigDownloadUrl) {
+                                    if ($jobResult.ConfigSha256) { $lb.AppendText("[UPDATE] Release includes a long-path config covered by the checksum.`n") }
+                                    else { $lb.AppendText("[UPDATE] Release includes a long-path config; its contents will be validated.`n") }
+                                }
+                                else { $lb.AppendText("[UPDATE] Warning: release has no long-path config asset.`n") }
                                 $lb.ScrollToEnd()
                             }
 
@@ -16884,7 +16912,11 @@ Register-WmtUiPollOperation -Name "SelfUpdateCheck" -IntervalMs 500 -TestComplet
                                 $downloadUrl = [string]$jobResult.ExeDownloadUrl
                                 $expectedHash = [string]$jobResult.ExeSha256
                                 $checksumStatus = [string]$jobResult.ChecksumStatus
+                                $configDownloadUrl = [string]$jobResult.ConfigDownloadUrl
+                                $expectedConfigHash = [string]$jobResult.ConfigSha256
+                                $configChecksumStatus = [string]$jobResult.ConfigChecksumStatus
                                 $currentExe = [string]$script:WmtProcessPath
+                                $resolvedExe = [string]$script:WmtSelfUpdateExePath
                                 $updateWindow = $window
                                 $updateLogBox = $lb
                                 $allowFinalCloseState = Get-Variable -Name WmtAllowFinalClose -Scope Script
@@ -16925,10 +16957,15 @@ Register-WmtUiPollOperation -Name "SelfUpdateCheck" -IntervalMs 500 -TestComplet
                                         [string]$DownloadUrl,
                                         [string]$ExpectedHash,
                                         [string]$ChecksumStatus,
-                                        [string]$CurrentExe
+                                        [string]$CurrentExe,
+                                        [string]$ConfigDownloadUrl,
+                                        [string]$ExpectedConfigHash,
+                                        [string]$ConfigChecksumStatus,
+                                        [string]$ResolvedExe
                                     )
 
                                     $tempExe = $null
+                                    $tempConfig = $null
                                     $backupExe = $null
                                     $helperScript = $null
                                     $logLines = [System.Collections.Generic.List[string]]::new()
@@ -16962,12 +16999,55 @@ Register-WmtUiPollOperation -Name "SelfUpdateCheck" -IntervalMs 500 -TestComplet
                                             [void]$logLines.Add("Release publishes no SHA256 checksum file; downloaded hash is logged above.")
                                         }
 
+                                        $configHash = ""
+                                        if (-not [string]::IsNullOrWhiteSpace($ConfigDownloadUrl)) {
+                                            [void]$logLines.Add("Downloading long-path config from: $ConfigDownloadUrl")
+                                            $tempConfig = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT-GUI-Update-" + [System.Guid]::NewGuid().ToString("N") + ".exe.config")
+                                            Invoke-WebRequest -Uri $ConfigDownloadUrl -OutFile $tempConfig -TimeoutSec 30 | Out-Null
+                                            if (-not (Test-Path -LiteralPath $tempConfig -PathType Leaf)) { throw "Failed to download the long-path config." }
+                                            $configSize = (Get-Item -LiteralPath $tempConfig).Length
+                                            if ($configSize -lt 80 -or $configSize -gt 16KB) { throw "Downloaded long-path config has an unexpected size ($configSize bytes)." }
+
+                                            $configText = Get-Content -LiteralPath $tempConfig -Raw -ErrorAction Stop
+                                            if ($configText -notmatch 'Switch\.System\.IO\.UseLegacyPathHandling=false' -or
+                                                $configText -notmatch 'Switch\.System\.IO\.BlockLongPaths=false') {
+                                                throw "Downloaded config does not enable the .NET long-path switches."
+                                            }
+                                            try {
+                                                $configXml = New-Object System.Xml.XmlDocument
+                                                $configXml.LoadXml($configText)
+                                                if (-not $configXml.SelectSingleNode('/configuration/runtime/AppContextSwitchOverrides')) {
+                                                    throw "missing AppContextSwitchOverrides"
+                                                }
+                                            }
+                                            catch {
+                                                throw "Downloaded config is not valid long-path XML: $($_.Exception.Message)"
+                                            }
+
+                                            $configHash = (Get-FileHash -LiteralPath $tempConfig -Algorithm SHA256).Hash.ToLowerInvariant()
+                                            [void]$logLines.Add("Downloaded config SHA256: $configHash")
+                                            if (-not [string]::IsNullOrWhiteSpace($ExpectedConfigHash)) {
+                                                if ($configHash -ne $ExpectedConfigHash.ToLowerInvariant()) {
+                                                    throw "SHA256 MISMATCH for the downloaded config. Update aborted - nothing was replaced."
+                                                }
+                                                [void]$logLines.Add("Config SHA256 verified against the release checksum file.")
+                                            }
+                                            elseif ($ConfigChecksumStatus -eq "Missing") {
+                                                [void]$logLines.Add("Release checksum file has no config entry; config structure was validated.")
+                                            }
+                                        }
+                                        else {
+                                            [void]$logLines.Add("Release has no long-path config asset; the EXE will be updated without one.")
+                                        }
+
                                         $backupExe = "$CurrentExe.backup"
                                         $helperScript = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT-ExeUpdate-{0}.ps1" -f [guid]::NewGuid().ToString("N"))
                                         $helperContent = @'
-param([int]$ProcessId, [string]$DownloadedExe, [string]$CurrentExe, [string]$BackupExe, [string]$ExpectedHash)
+param([int]$ProcessId, [string]$DownloadedExe, [string]$CurrentExe, [string]$BackupExe, [string]$ExpectedHash, [string]$DownloadedConfig, [string]$ExpectedConfigHash, [string]$ResolvedExe)
 $ErrorActionPreference = 'Stop'
 $sameVolumeStaged = "$CurrentExe.update-$ProcessId.tmp"
+$configBackups = @{}
+$exeReplaced = $false
 try {
     $running = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($running) { $running.WaitForExit() }
@@ -16977,13 +17057,46 @@ try {
     $stagedHash = (Get-FileHash -LiteralPath $sameVolumeStaged -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($stagedHash -ne $ExpectedHash.ToLowerInvariant()) { throw 'Same-volume update staging failed SHA256 verification.' }
     Copy-Item -LiteralPath $CurrentExe -Destination $BackupExe -Force
+
+    $configTargets = @()
+    if (-not [string]::IsNullOrWhiteSpace($DownloadedConfig) -and (Test-Path -LiteralPath $DownloadedConfig -PathType Leaf)) {
+        foreach ($exePath in @($CurrentExe, $ResolvedExe)) {
+            if (-not [string]::IsNullOrWhiteSpace($exePath)) { $configTargets += ($exePath + '.config') }
+        }
+        $exeDirectory = Split-Path -Parent $CurrentExe
+        foreach ($name in @('WindowsMaintenanceTool.exe', 'wmt.exe')) {
+            $candidate = Join-Path $exeDirectory $name
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $configTargets += ($candidate + '.config') }
+        }
+        $configTargets = @($configTargets | Select-Object -Unique)
+    }
+    foreach ($target in $configTargets) {
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            $backup = "$target.update-backup-$ProcessId"
+            Copy-Item -LiteralPath $target -Destination $backup -Force
+            $configBackups[$target] = $backup
+        }
+    }
+
     try {
         Move-Item -LiteralPath $sameVolumeStaged -Destination $CurrentExe -Force
+        $exeReplaced = $true
         $installedHash = (Get-FileHash -LiteralPath $CurrentExe -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($installedHash -ne $ExpectedHash.ToLowerInvariant()) { throw 'Installed EXE failed SHA256 verification.' }
+        foreach ($target in $configTargets) {
+            Copy-Item -LiteralPath $DownloadedConfig -Destination $target -Force
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedConfigHash)) {
+                $installedConfigHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($installedConfigHash -ne $ExpectedConfigHash.ToLowerInvariant()) { throw "Installed config failed SHA256 verification: $target" }
+            }
+        }
     }
     catch {
-        Copy-Item -LiteralPath $BackupExe -Destination $CurrentExe -Force -ErrorAction SilentlyContinue
+        if ($exeReplaced) { Copy-Item -LiteralPath $BackupExe -Destination $CurrentExe -Force -ErrorAction SilentlyContinue }
+        foreach ($target in $configBackups.Keys) {
+            $backup = [string]$configBackups[$target]
+            if (Test-Path -LiteralPath $backup -PathType Leaf) { Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue }
+        }
         throw
     }
     Start-Process -FilePath $CurrentExe -WorkingDirectory (Split-Path -Parent $CurrentExe)
@@ -16994,6 +17107,8 @@ catch {
 finally {
     Remove-Item -LiteralPath $sameVolumeStaged -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $DownloadedExe -Force -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($DownloadedConfig)) { Remove-Item -LiteralPath $DownloadedConfig -Force -ErrorAction SilentlyContinue }
+    foreach ($backup in $configBackups.Values) { Remove-Item -LiteralPath ([string]$backup) -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 '@
@@ -17002,7 +17117,10 @@ finally {
                                         $quotedDownload = '"{0}"' -f $tempExe
                                         $quotedCurrent = '"{0}"' -f $CurrentExe
                                         $quotedBackup = '"{0}"' -f $backupExe
-                                        $helperArgs = '-NoProfile -ExecutionPolicy Bypass -File {0} {1} {2} {3} {4} {5}' -f $quotedHelper, $PID, $quotedDownload, $quotedCurrent, $quotedBackup, $downloadHash
+                                        $quotedConfig = if ([string]::IsNullOrWhiteSpace($tempConfig)) { '""' } else { '"{0}"' -f $tempConfig }
+                                        $quotedConfigHash = if ([string]::IsNullOrWhiteSpace($configHash)) { '""' } else { $configHash }
+                                        $quotedResolved = if ([string]::IsNullOrWhiteSpace($ResolvedExe)) { '""' } else { '"{0}"' -f $ResolvedExe }
+                                        $helperArgs = '-NoProfile -ExecutionPolicy Bypass -File {0} {1} {2} {3} {4} {5} {6} {7} {8}' -f $quotedHelper, $PID, $quotedDownload, $quotedCurrent, $quotedBackup, $downloadHash, $quotedConfig, $quotedConfigHash, $quotedResolved
                                         Start-Process -FilePath 'powershell.exe' -ArgumentList $helperArgs -WindowStyle Hidden -ErrorAction Stop
                                         [void]$logLines.Add("Verified update staged; replacement will run after WMT exits. Backup: $backupExe")
 
@@ -17016,12 +17134,15 @@ finally {
                                         if ($tempExe -and (Test-Path -LiteralPath $tempExe)) {
                                             Remove-Item -LiteralPath $tempExe -Force -ErrorAction SilentlyContinue
                                         }
+                                        if ($tempConfig -and (Test-Path -LiteralPath $tempConfig)) {
+                                            Remove-Item -LiteralPath $tempConfig -Force -ErrorAction SilentlyContinue
+                                        }
                                         if ($helperScript -and (Test-Path -LiteralPath $helperScript)) {
                                             Remove-Item -LiteralPath $helperScript -Force -ErrorAction SilentlyContinue
                                         }
                                         throw
                                     }
-                                } -ArgumentList @($downloadUrl, $expectedHash, $checksumStatus, $currentExe) -OnComplete $updateComplete -OnError $updateFailed | Out-Null
+                                } -ArgumentList @($downloadUrl, $expectedHash, $checksumStatus, $currentExe, $configDownloadUrl, $expectedConfigHash, $configChecksumStatus, $resolvedExe) -OnComplete $updateComplete -OnError $updateFailed | Out-Null
                             }
                             return
                         }
