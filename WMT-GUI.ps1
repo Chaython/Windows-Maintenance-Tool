@@ -6906,7 +6906,77 @@ return "The command returned no valid JSON (exit code $($Result.ExitCode))."
 # Fast UI-support work is isolated from long-running provider/network jobs so
 # page status queries cannot be starved by package scans or library refreshes.
 # ============================================================================
+# Helper functions that are copied into every pooled runspace. They are listed
+# once so the session state can be fingerprinted (see below) and rebuilt only
+# when one of them actually changes.
+$script:WmtRunspaceSharedHelperNames = @(
+    "ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText",
+    "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch",
+    "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails",
+    "Get-WmtLegendaryGameVersion", "Test-WmtLegendaryUeAsset",
+    "Test-WmtLegendaryGameIsUe", "Invoke-WmtLegendaryLibraryJson",
+    "Invoke-WmtLegendaryInstalledData", "Get-WmtLegendaryInstalledRecords",
+    "Get-WmtEpicEgsInstalledState", "Get-WmtEpicVersionShape",
+    "Get-WmtEpicVersionComponents", "Compare-WmtEpicVersion",
+    "Get-WmtLegendaryEgsInstalledVersion", "Get-WmtLegendaryEffectiveInstalledVersion",
+    "Get-WmtGogInstalledMap", "Set-WmtJsonCacheFile", "Get-WmtCapabilityStateInfo",
+    "Get-WmtOptionalFeatureStateInfo", "Test-WmtScoopVersionText",
+    "Get-WmtScoopStatusTableColumns", "ConvertFrom-WmtScoopCurrentStatusRow",
+    "ConvertFrom-WmtScoopStatusLine", "ConvertFrom-WmtScoopStatus",
+    "New-WmtProviderScanStatus", "ConvertFrom-WmtPnpmOutdatedJson",
+    "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess",
+    "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath",
+    "Get-WmtProviderActionPath", "Start-WmtProviderCommand",
+    "Get-WmtProviderProcessFailureDetail"
+)
+# Other feature tests create runspaces before the pagefile helpers are loaded.
+# Register only functions present in the calling session.
+$script:WmtRunspaceOptionalHelperNames = @(
+    'ConvertTo-WmtPagefileConfiguration', 'Get-WmtPagefileRegistryConfiguration',
+    'Get-WmtPagefileConfiguration', 'Get-WmtPagefileConfiguredState',
+    'Write-WmtPagefileBackup', 'Read-WmtPagefileBackup',
+    'Set-WmtPagefileConfiguration', 'Invoke-WmtPagefileToggle'
+)
+
+function Get-WmtRunspaceHelperSignature {
+# Fingerprint of every source that ends up in the shared InitialSessionState.
+# Building that state parses all helper blocks and creates one
+# SessionStateFunctionEntry per helper, which costs roughly 30MB of private
+# memory. The state is therefore cached and reused; this fingerprint is what
+# detects a helper that changed since the cached copy was built.
+$builder = New-Object System.Text.StringBuilder
+foreach ($helperBlock in @($script:MyDeviceCommonHelpers, $script:WmtSteamCommonHelpers, $script:WmtPypiCommonHelpers, $script:WmtWingetCommonHelpers)) {
+    if ([string]::IsNullOrWhiteSpace([string]$helperBlock)) { continue }
+    [void]$builder.Append([string]$helperBlock)
+}
+foreach ($helperName in @($script:WmtRunspaceSharedHelperNames) + @($script:WmtRunspaceOptionalHelperNames)) {
+    try {
+        $helper = Get-Command $helperName -CommandType Function -ErrorAction SilentlyContinue
+        if ($helper) { [void]$builder.Append([string]$helper.Definition) }
+    }
+    catch {}
+}
+try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($builder.ToString())
+        return [System.BitConverter]::ToString($sha.ComputeHash($bytes))
+    }
+    finally { $sha.Dispose() }
+}
+catch { return "" }
+}
+
 function New-WmtRunspaceInitialState {
+# Both pools and every pool reset used to build their own copy of the shared
+# session state. The copies are identical, so the state is built once and
+# reused; that saves one full parse/registration pass (~30MB of private
+# memory) for the second pool and for each later reset.
+$signature = Get-WmtRunspaceHelperSignature
+if ($script:WmtSharedRunspaceInitialState -and $script:WmtSharedRunspaceInitialStateSignature -eq $signature) {
+    return $script:WmtSharedRunspaceInitialState
+}
+
 $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
 
 # Register shared helper functions structurally. The previous regex stopped at
@@ -6955,7 +7025,7 @@ foreach ($helperBlock in @($script:MyDeviceCommonHelpers, $script:WmtSteamCommon
     }
 }
 
-foreach ($helperName in @("ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText", "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch", "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails", "Get-WmtLegendaryGameVersion", "Test-WmtLegendaryUeAsset", "Test-WmtLegendaryGameIsUe", "Invoke-WmtLegendaryLibraryJson", "Invoke-WmtLegendaryInstalledData", "Get-WmtLegendaryInstalledRecords", "Get-WmtEpicEgsInstalledState", "Get-WmtEpicVersionShape", "Get-WmtEpicVersionComponents", "Compare-WmtEpicVersion", "Get-WmtLegendaryEgsInstalledVersion", "Get-WmtLegendaryEffectiveInstalledVersion", "Get-WmtGogInstalledMap", "Set-WmtJsonCacheFile", "Get-WmtCapabilityStateInfo", "Get-WmtOptionalFeatureStateInfo", "Test-WmtScoopVersionText", "Get-WmtScoopStatusTableColumns", "ConvertFrom-WmtScoopCurrentStatusRow", "ConvertFrom-WmtScoopStatusLine", "ConvertFrom-WmtScoopStatus", "New-WmtProviderScanStatus", "ConvertFrom-WmtPnpmOutdatedJson", "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess", "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath", "Get-WmtProviderActionPath", "Start-WmtProviderCommand", "Get-WmtProviderProcessFailureDetail")) {
+foreach ($helperName in $script:WmtRunspaceSharedHelperNames) {
     try {
         $helper = Get-Command $helperName -CommandType Function -ErrorAction SilentlyContinue
         if ($helper) { [void]$iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helperName, $helper.Definition)) }
@@ -6964,12 +7034,14 @@ foreach ($helperName in @("ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess",
 }
 # Other feature tests create runspaces before the pagefile helpers are loaded.
 # Register only functions present in the calling session.
-foreach ($helperName in @('ConvertTo-WmtPagefileConfiguration', 'Get-WmtPagefileRegistryConfiguration', 'Get-WmtPagefileConfiguration', 'Get-WmtPagefileConfiguredState', 'Write-WmtPagefileBackup', 'Read-WmtPagefileBackup', 'Set-WmtPagefileConfiguration', 'Invoke-WmtPagefileToggle')) {
+foreach ($helperName in $script:WmtRunspaceOptionalHelperNames) {
     $helper = Get-Command $helperName -CommandType Function -ErrorAction SilentlyContinue
     if ($helper) {
         [void]$iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helperName, $helper.Definition))
     }
 }
+$script:WmtSharedRunspaceInitialState = $iss
+$script:WmtSharedRunspaceInitialStateSignature = $signature
 return $iss
 }
 
