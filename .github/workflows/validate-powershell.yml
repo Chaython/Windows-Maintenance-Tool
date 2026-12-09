@@ -2527,7 +2527,11 @@ jobs:
           $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
           $oldPnpmPath = $env:PATH
+          $oldPnpmCurrentDirectory = [Environment]::CurrentDirectory
           try {
+              [Environment]::CurrentDirectory = $pnpmFixtureDir
+              # The worker only scans a local project when a manifest exists.
+              '{"name":"wmt-pnpm-fixture","version":"1.0.0"}' | Set-Content -LiteralPath (Join-Path $pnpmFixtureDir 'package.json') -Encoding UTF8
               @'
           @echo off
           if "%~2"=="-g" (
@@ -2580,21 +2584,26 @@ jobs:
           }
           finally {
               $env:PATH = $oldPnpmPath
+              [Environment]::CurrentDirectory = $oldPnpmCurrentDirectory
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          # A missing local manifest is a successful empty local pnpm scan, not
-          # a provider failure. A real global failure must retain its stderr.
+          # A missing local manifest is detected before pnpm runs, so the worker
+          # does not create package.json. A real global failure must retain its
+          # stderr.
           $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
           $oldPnpmPath = $env:PATH
+          $oldPnpmCurrentDirectory = [Environment]::CurrentDirectory
           try {
+              [Environment]::CurrentDirectory = $pnpmFixtureDir
               @'
           @echo off
           if "%~2"=="-g" (
             echo ERROR simulated global failure 1>&2
             exit /b 1
           )
+          echo {} > package.json
           echo ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND No package.json was found. 1>&2
           exit /b 1
           '@ | Set-Content -LiteralPath (Join-Path $pnpmFixtureDir 'pnpm.cmd') -Encoding Ascii
@@ -2607,19 +2616,26 @@ jobs:
                   @($pnpmWorkerOutput | Where-Object { [string]$_ -match 'Pnpm local scan skipped: no package manifest' }).Count -ne 1) {
                   throw 'The pnpm worker did not distinguish a missing local manifest from a real global command failure.'
               }
+              if (Test-Path -LiteralPath (Join-Path $pnpmFixtureDir 'package.json')) {
+                  throw 'The pnpm worker ran pnpm without a manifest and created package.json.'
+              }
           }
           finally {
               $env:PATH = $oldPnpmPath
+              [Environment]::CurrentDirectory = $oldPnpmCurrentDirectory
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
           # pnpm 10 writes the missing-manifest marker to stdout instead of
-          # stderr (leaving stderr empty). Both local and global scans must skip
-          # rather than report a provider failure.
+          # stderr (leaving stderr empty). The local scan must be skipped before
+          # pnpm runs, and the global marker must also skip rather than report a
+          # provider failure.
           $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
           $oldPnpmPath = $env:PATH
+          $oldPnpmCurrentDirectory = [Environment]::CurrentDirectory
           try {
+              [Environment]::CurrentDirectory = $pnpmFixtureDir
               @'
           @echo off
           echo ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND No package.json was found.
@@ -2636,6 +2652,7 @@ jobs:
           }
           finally {
               $env:PATH = $oldPnpmPath
+              [Environment]::CurrentDirectory = $oldPnpmCurrentDirectory
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 

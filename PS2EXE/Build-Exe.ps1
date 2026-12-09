@@ -268,8 +268,8 @@ $minifiedInput = Remove-WmtCommentsFromScript -Path $resolvedInput
 $stagingOutput = Join-Path $outputDirectory (
     "{0}.build-{1}.exe" -f [System.IO.Path]::GetFileNameWithoutExtension($resolvedOutput), [System.Guid]::NewGuid().ToString("N")
 )
-# PS2EXE writes the -LongPaths configuration beside the staged EXE, so it must
-# be renamed along with the executable or the final EXE loses its config.
+# The build intentionally does not pass -LongPaths: PS2EXE turns that switch
+# into a sidecar <exe>.config, and the compiled EXE is shipped as one file.
 $stagingConfig = $stagingOutput + ".config"
 $resolvedConfig = $resolvedOutput + ".config"
 
@@ -283,7 +283,6 @@ try {
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "STA"
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "RequireAdmin"
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "DPIAware"
-    Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "LongPaths"
 
     Add-WmtPS2EXEValue -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "IconFile" -Value $resolvedIcon
     Add-WmtPS2EXEValue -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "Title" -Value "Windows Maintenance Tool"
@@ -309,6 +308,10 @@ try {
         throw "Build produced an empty EXE: $stagingOutput"
     }
 
+    if (Test-Path -LiteralPath $stagingConfig -PathType Leaf) {
+        throw "PS2EXE generated an unexpected config file: $stagingConfig"
+    }
+
     $stagedVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stagingOutput).FileVersion
     if ($stagedVersion -ne $fileVersion) {
         throw "Build produced file version '$stagedVersion'; expected '$fileVersion'."
@@ -324,18 +327,17 @@ try {
         Move-Item -LiteralPath $stagingOutput -Destination $resolvedOutput
     }
 
-    if (Test-Path -LiteralPath $stagingConfig -PathType Leaf) {
-        Move-Item -LiteralPath $stagingConfig -Destination $resolvedConfig -Force
+    # Remove a config left by an older build that still passed -LongPaths.
+    if (Test-Path -LiteralPath $resolvedConfig -PathType Leaf) {
+        Remove-Item -LiteralPath $resolvedConfig -Force
     }
 
-    # The Start Menu shortcut points at an icon file next to the EXE, because
-    # the shell cannot load an icon from a file with a Low mandatory integrity
-    # label and shows a blank document icon instead. The icon is therefore
-    # shipped next to the EXE so that it can be staged from there at startup.
-    $sidecarIcon = Join-Path $outputDirectory ([System.IO.Path]::GetFileName($resolvedIcon))
-    if (-not $sidecarIcon.Equals($resolvedIcon, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Copy-Item -LiteralPath $resolvedIcon -Destination $sidecarIcon -Force
-        Write-Host "Icon:   $sidecarIcon"
+    # Remove a WMT.ico sidecar left by an older build. The icon is embedded in
+    # the EXE and is not shipped next to it.
+    $resolvedSidecarIcon = Join-Path $outputDirectory ([System.IO.Path]::GetFileName($resolvedIcon))
+    if (-not $resolvedSidecarIcon.Equals($resolvedIcon, [System.StringComparison]::OrdinalIgnoreCase) -and
+        (Test-Path -LiteralPath $resolvedSidecarIcon -PathType Leaf)) {
+        Remove-Item -LiteralPath $resolvedSidecarIcon -Force
     }
 
     Write-Host "Built: $resolvedOutput"

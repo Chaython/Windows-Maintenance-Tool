@@ -47,7 +47,7 @@ VirusTotal maintains a broader vendor contact directory here: https://docs.virus
 
 **Rolling prerelease:** [Latest Main preview](https://github.com/Chaython/Windows-Maintenance-Tool/releases/tag/rolling) is built automatically on pushes to Main after the executable passes the build syntax check, SHA-256 hashing and GitHub/Sigstore provenance verification. The rolling tag and its download assets are replaced with the newest successful build; **the URL remains the same but the file bytes can change**. This channel is for testing, not package-manager distribution.
 
-Both newly published channels include WindowsMaintenanceTool.exe, WindowsMaintenanceTool.exe.sha256, WindowsMaintenanceTool.exe.sigstore.json, and WMT.ico. Keep WMT.ico next to the EXE so the Start Menu and taskbar shortcut can use the app's own icon. The rolling release notes identify the exact source commit and SHA-256. Download the EXE and bundle together, and use the documented attestation verification below. Neither channel is Authenticode-signed; verify downloads with the provenance steps below.
+Both newly published channels include WindowsMaintenanceTool.exe, WindowsMaintenanceTool.exe.sha256, WindowsMaintenanceTool.exe.sigstore.json, and WMT-GUI.ps1. The compiled EXE carries its icon in its own resources, so no WMT.ico sidecar is needed. The rolling release notes identify the exact source commit and SHA-256. Download the EXE and bundle together, and use the documented attestation verification below. Neither channel is Authenticode-signed; verify downloads with the provenance steps below.
 
 ## Verify release provenance (Sigstore / GitHub Attestations)
 

@@ -230,14 +230,12 @@ jobs:
           $notesPath = ".\dist\rolling-release-notes.md"
           $notes | Set-Content -LiteralPath $notesPath -Encoding utf8
 
-          # WMT.ico is the sidecar the app looks for next to the EXE. Without
-          # it the compiled build falls back to the EXE's embedded icon, which
-          # the shell cannot read from a folder marked Low integrity.
+          # The compiled EXE carries its icon in its own resources, so no
+          # WMT.ico sidecar is shipped beside it.
           $assets = @(
               ".\dist\WindowsMaintenanceTool.exe",
               ".\dist\WindowsMaintenanceTool.exe.sha256",
               ".\dist\WindowsMaintenanceTool.exe.sigstore.json",
-              ".\dist\WMT.ico",
               ".\WMT-GUI.ps1"
           )
 
@@ -255,9 +253,10 @@ jobs:
               "X-GitHub-Api-Version" = "2022-11-28"
               "User-Agent" = "Windows-Maintenance-Tool-rolling"
           }
+          $release = $null
           $releaseExists = $false
           try {
-              Invoke-RestMethod -Uri $releaseApi -Headers $headers -UseBasicParsing -TimeoutSec 15 | Out-Null
+              $release = Invoke-RestMethod -Uri $releaseApi -Headers $headers -UseBasicParsing -TimeoutSec 15
               $releaseExists = $true
           }
           catch {
@@ -267,6 +266,12 @@ jobs:
           }
 
           if ($releaseExists) {
+              # Rolling releases from older builds still carry a WMT.ico
+              # sidecar. Remove it now that the EXE embeds its own icon.
+              foreach ($asset in @($release.assets | Where-Object { $_.name -eq "WMT.ico" })) {
+                  & gh release delete-asset $tag $asset.name --yes --repo $env:GITHUB_REPOSITORY
+                  if ($LASTEXITCODE -ne 0) { throw "Failed to remove stale rolling asset $($asset.name)." }
+              }
               & gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
               if ($LASTEXITCODE -ne 0) { throw "Failed to replace rolling release assets." }
               & gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notesPath --prerelease --latest=false
@@ -294,14 +299,12 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          # WMT.ico is the sidecar the app looks for next to the EXE. Without
-          # it the compiled build falls back to the EXE's embedded icon, which
-          # the shell cannot read from a folder marked Low integrity.
+          # The compiled EXE carries its icon in its own resources, so no
+          # WMT.ico sidecar is shipped beside it.
           $assets = @(
               ".\dist\WindowsMaintenanceTool.exe",
               ".\dist\WindowsMaintenanceTool.exe.sha256",
               ".\dist\WindowsMaintenanceTool.exe.sigstore.json",
-              ".\dist\WMT.ico",
               ".\WMT-GUI.ps1"
           )
 

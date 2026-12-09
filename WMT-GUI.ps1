@@ -15586,30 +15586,22 @@ catch { return $false }
 function Get-WmtShortcutIconPath {
 param([string]$PreferredPath)
 
-$iconPath = $null
+$iconPath = $PreferredPath
 try {
-    # The tool's own icon wins over the host icon: the shortcut is what
-    # registers WMT with the shell, so the shortcut icon is what the taskbar
-    # shows for the window.
-    if (-not [string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
-        foreach ($relativePath in @("PS2EXE\WMT.ico", "WMT.ico")) {
-            $candidate = Join-Path $script:WmtRootPath $relativePath
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $iconPath = $candidate
-                break
-            }
+    # Script mode has no embedded icon, so use the repository icon when it is
+    # available. Compiled EXEs carry their icon in their own resources and do
+    # not need (or look for) a WMT.ico sidecar.
+    if (-not $script:WmtIsCompiledExe -and -not [string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
+        $candidate = Join-Path $script:WmtRootPath "PS2EXE\WMT.ico"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $iconPath = $candidate
         }
-    }
-    if (-not $iconPath -and -not [string]::IsNullOrWhiteSpace($script:WmtProcessPath) -and
-        -not [string]::IsNullOrWhiteSpace($PreferredPath) -and
-        $PreferredPath.Equals($script:WmtProcessPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-        # The compiled EXE carries the icon in its own resources.
-        $iconPath = $PreferredPath
     }
 }
 catch {}
 
 if (-not $iconPath) { return $PreferredPath }
+if ($iconPath -eq $PreferredPath) { return $iconPath }
 
 # The shell refuses to load an icon from a file that carries a Low mandatory
 # integrity level and falls back to a blank document icon. Files below a user
@@ -63290,7 +63282,7 @@ $btnWingetScan.Add_Click({
         })
     }
 
-    # H. PNPM WORKER (unchanged)
+    # H. PNPM WORKER
     if ("pnpm" -in $enabled) {
         [void](Start-WmtProviderScanWorker -ProviderName "pnpm" -WorkerFactory {
             $ps = New-WmtPooledPowerShell
@@ -63300,46 +63292,56 @@ $btnWingetScan.Add_Click({
                 $localEntry = $null
                 $globalEntry = $null
                 try {
-                    # Both checks are independent. Start them together while
-                    # keeping each command's own timeout budget.
-                    $localEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated --format json" -CaptureError
-                    $globalEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated -g --format json" -CaptureError
-
-                    $localResult = Complete-WmtProviderProcess -Entry $localEntry -TimeoutMs 35000 -KillTree
-                    if ($localResult.TimedOut) {
-                        Write-Output "LOG:Pnpm local scan timed out."
-                        Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan timed out.")
+                    # pnpm creates a package.json in the current directory when
+                    # it is missing. Only run the local scan when the directory
+                    # already has a manifest, so a compiled EXE never leaves a
+                    # package.json beside itself.
+                    $localManifest = Join-Path ([Environment]::CurrentDirectory) "package.json"
+                    if (Test-Path -LiteralPath $localManifest -PathType Leaf) {
+                        $localEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated --format json" -CaptureError
                     }
                     else {
-                        $json = ([string]$localResult.Out).Trim()
-                        # pnpm uses exit code 1 to report that outdated packages
-                        # exist. Current pnpm releases return an object keyed by
-                        # package name (and "{}" when there are no updates), while
-                        # older releases returned an array. Valid JSON is
-                        # authoritative in either shape.
-                        $parsed = ConvertFrom-WmtPnpmOutdatedJson -Output $json -IgnoreList $IgnoreList -Source "pnpm"
-                        # pnpm 10+ writes the missing-manifest error to stdout (older
-                        # builds used stderr), so check both streams. A missing local
-                        # package.json means there is no project to report updates for,
-                        # not that the provider failed.
-                        $localNoManifest = ($localResult.ExitCode -eq 1) -and
-                            (([string]$localResult.Out) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND' -or
-                             ([string]$localResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND')
-                        if ($localNoManifest -and -not $parsed.Valid) {
-                            Write-Output "LOG:Pnpm local scan skipped: no package manifest was found."
-                        }
-                        elseif (-not $parsed.Valid) {
-                            $detail = Get-WmtProviderProcessFailureDetail -Result $localResult
-                            Write-Output "LOG:Pnpm local scan failed: $detail"
-                            Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan failed: $detail")
+                        Write-Output "LOG:Pnpm local scan skipped: no package manifest was found."
+                    }
+                    $globalEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated -g --format json" -CaptureError
+
+                    if ($localEntry) {
+                        $localResult = Complete-WmtProviderProcess -Entry $localEntry -TimeoutMs 35000 -KillTree
+                        if ($localResult.TimedOut) {
+                            Write-Output "LOG:Pnpm local scan timed out."
+                            Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan timed out.")
                         }
                         else {
-                            foreach ($pkg in @($parsed.Rows)) {
-                                [PSCustomObject]@{Source = "pnpm"; Name = $pkg.Name; Id = $pkg.Id; Version = $pkg.Version; Available = $pkg.Available }
+                            $json = ([string]$localResult.Out).Trim()
+                            # pnpm uses exit code 1 to report that outdated packages
+                            # exist. Current pnpm releases return an object keyed by
+                            # package name (and "{}" when there are no updates), while
+                            # older releases returned an array. Valid JSON is
+                            # authoritative in either shape.
+                            $parsed = ConvertFrom-WmtPnpmOutdatedJson -Output $json -IgnoreList $IgnoreList -Source "pnpm"
+                            # pnpm 10+ writes the missing-manifest error to stdout (older
+                            # builds used stderr), so check both streams. A missing local
+                            # package.json means there is no project to report updates for,
+                            # not that the provider failed.
+                            $localNoManifest = ($localResult.ExitCode -eq 1) -and
+                                (([string]$localResult.Out) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND' -or
+                                 ([string]$localResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND')
+                            if ($localNoManifest -and -not $parsed.Valid) {
+                                Write-Output "LOG:Pnpm local scan skipped: no package manifest was found."
                             }
-                            if ($localResult.ExitCode -notin @(0, 1)) {
-                                Write-Output "LOG:Pnpm local scan exited with code $($localResult.ExitCode)."
-                                Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan exited with code $($localResult.ExitCode).")
+                            elseif (-not $parsed.Valid) {
+                                $detail = Get-WmtProviderProcessFailureDetail -Result $localResult
+                                Write-Output "LOG:Pnpm local scan failed: $detail"
+                                Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan failed: $detail")
+                            }
+                            else {
+                                foreach ($pkg in @($parsed.Rows)) {
+                                    [PSCustomObject]@{Source = "pnpm"; Name = $pkg.Name; Id = $pkg.Id; Version = $pkg.Version; Available = $pkg.Available }
+                                }
+                                if ($localResult.ExitCode -notin @(0, 1)) {
+                                    Write-Output "LOG:Pnpm local scan exited with code $($localResult.ExitCode)."
+                                    Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan exited with code $($localResult.ExitCode).")
+                                }
                             }
                         }
                     }
