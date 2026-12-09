@@ -14904,6 +14904,7 @@ $script:WmtNotificationAppId = $script:WmtAppUserModelId
 $script:WmtNativeToastReady = $false
 $script:WmtNativeToastUnavailable = $false
 $script:WmtNativeToastShortcutWarningShown = $false
+$script:WmtShellIconSupportReady = $false
 $script:WmtNotificationFallbackTimers = New-Object System.Collections.ArrayList
 $script:WmtTrayIcon = $null
 $script:WmtTrayIconImage = $null
@@ -15424,6 +15425,201 @@ finally {
 }
 $script:WmtApplication = $null
 
+function Initialize-WmtShellIconSupport {
+if ($script:WmtShellIconSupportReady) { return $true }
+try {
+    if (-not ([System.Management.Automation.PSTypeName]'WmtIconProbe').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class WmtIconProbe {
+[DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+private static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+[DllImport("user32.dll")]
+private static extern bool DestroyIcon(IntPtr hIcon);
+// Returns how many icons Windows can read from the file. A file the shell
+// cannot load returns 0, which is the case that ends up as a blank icon.
+public static int Count(string path) {
+IntPtr[] large = new IntPtr[1];
+IntPtr[] small = new IntPtr[1];
+uint count = ExtractIconEx(path, 0, large, small, 1);
+if (large[0] != IntPtr.Zero) DestroyIcon(large[0]);
+if (small[0] != IntPtr.Zero) DestroyIcon(small[0]);
+return (int)count;
+}
+}
+
+// Reads and writes the mandatory integrity label of a file. The shell loads
+// an icon only from a file that is not marked Low and falls back to a blank
+// document icon otherwise.
+public static class WmtIntegrityLabel {
+private const uint SE_FILE_OBJECT = 1;
+private const uint LABEL_SECURITY_INFORMATION = 0x10;
+private const byte SYSTEM_MANDATORY_LABEL_ACE_TYPE = 0x11;
+private const uint MediumLevelRid = 0x2000;
+
+[DllImport("advapi32.dll", CharSet=CharSet.Unicode, EntryPoint="GetNamedSecurityInfoW", SetLastError=true)]
+private static extern uint GetNamedSecurityInfo(string objectName, uint objectType, uint securityInfo, out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr securityDescriptor);
+
+[DllImport("advapi32.dll", CharSet=CharSet.Unicode, EntryPoint="SetNamedSecurityInfoW", SetLastError=true)]
+private static extern int SetNamedSecurityInfo(string objectName, uint objectType, uint securityInfo, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, IntPtr securityDescriptor);
+
+[DllImport("kernel32.dll", EntryPoint="LocalFree")]
+private static extern bool LocalFree(IntPtr handle);
+
+// Reads the integrity level out of the mandatory label ACE of the SACL:
+// ME, HI, LW, UN, SY or SE. An empty string means the file carries no
+// mandatory label of its own.
+private static string ReadLevel(IntPtr sacl) {
+if (sacl == IntPtr.Zero) return "";
+int aceCount = Marshal.ReadInt16(sacl, 4);
+int offset = 8;
+for (int i = 0; i < aceCount; i++) {
+byte aceType = Marshal.ReadByte(sacl, offset);
+int aceSize = Marshal.ReadInt16(sacl, offset + 2);
+if (aceSize <= 0) break;
+if (aceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) {
+    // The ACE body is the access mask followed by the SID.
+    int sid = offset + 8;
+    int subAuthorities = Marshal.ReadByte(sacl, sid + 1);
+    if (subAuthorities < 1) return "";
+    int rid = Marshal.ReadInt32(sacl, sid + 8 + (subAuthorities - 1) * 4);
+    if (rid == 0x0000) return "UN";
+    if (rid == 0x1000) return "LW";
+    if (rid == 0x2000) return "ME";
+    if (rid == 0x3000) return "HI";
+    if (rid == 0x4000) return "SY";
+    if (rid == 0x5000) return "SE";
+    return "";
+}
+offset += aceSize;
+}
+return "";
+}
+
+// Returns the integrity level of the file.
+public static string GetLevel(string path) {
+IntPtr owner, group, dacl, sacl, descriptor;
+uint code = GetNamedSecurityInfo(path, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, out owner, out group, out dacl, out sacl, out descriptor);
+if (code != 0 || descriptor == IntPtr.Zero) return "";
+try { return ReadLevel(sacl); }
+finally { LocalFree(descriptor); }
+}
+
+// Marks the file with the Medium mandatory integrity level, which is what
+// the shell needs before it loads an icon from it. The label ACE is built by
+// hand: the generic mapping of SetEntriesInAcl does not produce one, and
+// passing that result as the access control list drops the label instead of
+// setting it. The access control list of the file stays as it is.
+public static bool SetMedium(string path) {
+IntPtr acl = IntPtr.Zero;
+try {
+byte[] sid = new byte[12];
+sid[0] = 1;    // revision
+sid[1] = 1;    // one subauthority
+sid[7] = 16;   // identifier authority 16
+BitConverter.GetBytes((uint)MediumLevelRid).CopyTo(sid, 8);
+byte[] ace = new byte[8 + sid.Length];
+ace[0] = SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+ace[1] = 0;
+BitConverter.GetBytes((ushort)ace.Length).CopyTo(ace, 2);
+BitConverter.GetBytes((uint)0x1).CopyTo(ace, 4); // SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+sid.CopyTo(ace, 8);
+byte[] aclBytes = new byte[8 + ace.Length];
+aclBytes[0] = 2; // ACL_REVISION
+BitConverter.GetBytes((ushort)aclBytes.Length).CopyTo(aclBytes, 2);
+BitConverter.GetBytes((ushort)1).CopyTo(aclBytes, 4);
+ace.CopyTo(aclBytes, 8);
+acl = Marshal.AllocHGlobal(aclBytes.Length);
+Marshal.Copy(aclBytes, 0, acl, aclBytes.Length);
+return SetNamedSecurityInfo(path, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, acl, IntPtr.Zero) == 0;
+}
+catch { return false; }
+finally { if (acl != IntPtr.Zero) Marshal.FreeHGlobal(acl); }
+}
+}
+"@ -ErrorAction Stop
+    }
+    $script:WmtShellIconSupportReady = $true
+    return $true
+}
+catch { return $false }
+}
+
+function Test-WmtIconFileLoadable {
+param([string]$Path)
+
+if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+if (-not (Initialize-WmtShellIconSupport)) { return $false }
+try { return ([WmtIconProbe]::Count($Path) -ge 1) }
+catch { return $false }
+}
+
+function Ensure-WmtIconReadableByShell {
+param([string]$Path)
+
+if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+if (-not (Initialize-WmtShellIconSupport)) { return $false }
+try {
+    $level = [WmtIntegrityLabel]::GetLevel($Path)
+    if (-not $level -or $level -eq "ME" -or $level -eq "HI" -or $level -eq "SY" -or $level -eq "SE") {
+        return $true
+    }
+
+    if (-not [WmtIntegrityLabel]::SetMedium($Path)) {
+        try { Write-GuiLog "[Startup] The WMT icon could not be marked readable, so the shell shows a blank icon for it." } catch {}
+        return $false
+    }
+
+    $level = [WmtIntegrityLabel]::GetLevel($Path)
+    if ($level -ne "ME") {
+        try { Write-GuiLog "[Startup] The WMT icon still has the '$level' integrity level, so the shell shows a blank icon for it." } catch {}
+        return $false
+    }
+    return $true
+}
+catch { return $false }
+}
+
+function Get-WmtShortcutIconPath {
+param([string]$PreferredPath)
+
+$iconPath = $null
+try {
+    # The tool's own icon wins over the host icon: the shortcut is what
+    # registers WMT with the shell, so the shortcut icon is what the taskbar
+    # shows for the window.
+    if (-not [string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
+        foreach ($relativePath in @("PS2EXE\WMT.ico", "WMT.ico")) {
+            $candidate = Join-Path $script:WmtRootPath $relativePath
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $iconPath = $candidate
+                break
+            }
+        }
+    }
+    if (-not $iconPath -and -not [string]::IsNullOrWhiteSpace($script:WmtProcessPath) -and
+        -not [string]::IsNullOrWhiteSpace($PreferredPath) -and
+        $PreferredPath.Equals($script:WmtProcessPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        # The compiled EXE carries the icon in its own resources.
+        $iconPath = $PreferredPath
+    }
+}
+catch {}
+
+if (-not $iconPath) { return $PreferredPath }
+
+# The shell refuses to load an icon from a file that carries a Low mandatory
+# integrity level and falls back to a blank document icon. Files below a user
+# folder that was marked Low inherit that level, so the label of the app's own
+# icon is raised to Medium. The icon stays with the app and the app stays
+# portable: nothing is written outside the app folder.
+try { [void](Ensure-WmtIconReadableByShell -Path $iconPath) } catch {}
+
+return $iconPath
+}
+
 function Get-WmtNotificationLaunchInfo {
 $targetPath = $script:WmtProcessPath
 $arguments = ""
@@ -15442,18 +15638,15 @@ try {
             $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script:WmtScriptPath`""
         }
         $iconPath = $targetPath
-
-        # The shortcut registers WMT as a shell app, so its icon is what the
-        # taskbar shows for the window. It has to be the tool's own icon and
-        # not the PowerShell host icon, otherwise registering the app would
-        # replace the WMT icon with the powershell.exe one.
-        if (-not [string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
-            $wmtIconPath = Join-Path $script:WmtRootPath "PS2EXE\WMT.ico"
-            if (Test-Path -LiteralPath $wmtIconPath -PathType Leaf) {
-                $iconPath = $wmtIconPath
-            }
-        }
     }
+
+    # The shortcut registers WMT as a shell app, so its icon is what the
+    # taskbar shows for the window. It has to be the tool's own icon and not
+    # the PowerShell host icon, otherwise registering the app would replace
+    # the WMT icon with the powershell.exe one. The icon is staged outside the
+    # install folder because the shell refuses to load icons from files with a
+    # Low mandatory integrity label and shows a blank document icon instead.
+    $iconPath = Get-WmtShortcutIconPath -PreferredPath $iconPath
 
     if ([string]::IsNullOrWhiteSpace($workingDirectory) -and -not [string]::IsNullOrWhiteSpace($targetPath)) {
         $workingDirectory = Split-Path -Parent $targetPath
@@ -15607,6 +15800,16 @@ public static class DesktopToastShortcut {
         ref Guid riid,
         out IPropertyStore ppv);
 
+    [DllImport("Shell32.dll")]
+    private static extern void SHChangeNotify(uint eventId, uint flags, IntPtr item1, IntPtr item2);
+
+    private static void NotifyAssociationsChanged() {
+        // SHCNE_ASSOCCHANGED makes Explorer re-read the app registrations, so
+        // the taskbar picks up the new shortcut icon instead of the cached
+        // blank document icon it falls back to when the icon cannot be read.
+        try { SHChangeNotify(0x08000000u, 0x0000u, IntPtr.Zero, IntPtr.Zero); } catch {}
+    }
+
     private static bool TrySetAppId(IPropertyStore propStore, string appId, out string warning) {
         warning = null;
         if (propStore == null) {
@@ -15748,6 +15951,8 @@ public static class DesktopToastShortcut {
                 }
             }
         }
+
+        NotifyAssociationsChanged();
 
         return new ShortcutResult { ShortcutPath = shortcutPath, AppIdSet = appIdSet, Warning = warning };
     }
