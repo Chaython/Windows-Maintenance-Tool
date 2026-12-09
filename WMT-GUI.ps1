@@ -5705,17 +5705,37 @@ foreach ($userDir in @(Get-ChildItem -LiteralPath $userdataPath -Directory -Erro
 return $result.ToArray()
 }
 
+function Get-WmtSteamAppListSources {
+# Ordered app-id list mirrors. Every mirror that answers is merged into the
+# cache, because no single list is complete: the storefront lists know the
+# games and DLC that were later removed from the store and use the names the
+# store shows, while the product-info list knows games, DLC, tools, dedicated
+# servers and classic titles that never reached the storefront lists. The
+# storefront list is merged first so its names win where both lists know an
+# app. The last entry is a fallback and is only downloaded when both others
+# fail.
+return @(
+    [PSCustomObject]@{ Name = "jsnli"; Minimum = 150000; Fallback = $false; Urls = @(
+            "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/games_appid.json"
+            "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/dlc_appid.json"
+        ) }
+    [PSCustomObject]@{ Name = "NearlyTRex"; Minimum = 300000; Fallback = $false; Urls = @("https://raw.githubusercontent.com/NearlyTRex/SteamAppIDList/master/steamcmd_appid.json") }
+    [PSCustomObject]@{ Name = "steam-appdb"; Minimum = 300000; Fallback = $true; Urls = @("https://raw.githubusercontent.com/Austrum-lab/steam-appdb/master/data/all.json") }
+)
+}
+
 function Update-WmtSteamAppListCache {
 param(
     [Parameter(Mandatory = $true)][string]$CachePath,
     [int]$MinimumEntries = 50000
 )
 # Downloads the Steam app id list and stores it as a compact
-# "appid<TAB>name" TSV. Returns the number of entries written, or 0 when the
-# download failed - in that case the previous cache is left untouched.
+# "appid<TAB>name" TSV. Returns the number of entries written, or 0 when no
+# mirror could be used - in that case the previous cache is left untouched.
 $tempOut = "$CachePath.tmp"
 $tempFiles = New-Object System.Collections.Generic.List[string]
 $tempFiles.Add($tempOut)
+$groups = New-Object System.Collections.Generic.List[object]
 try {
     try {
         $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
@@ -5725,42 +5745,171 @@ try {
     }
     catch {}
 
-    $urls = @(
-        "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/games_appid.json"
-        "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/dlc_appid.json"
-    )
-    $downloaded = New-Object System.Collections.Generic.List[string]
-    try {
-        foreach ($url in $urls) {
-            $target = "$CachePath.$([Guid]::NewGuid().ToString('N')).tmp"
-            $tempFiles.Add($target)
-            Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop | Out-Null
-            $downloaded.Add($target)
+    $used = 0
+    foreach ($source in @(Get-WmtSteamAppListSources)) {
+        # The fallback mirror is only worth its bandwidth when the regular
+        # mirrors did not answer at all.
+        if ($source.Fallback -and $used -gt 0) { continue }
+
+        $downloaded = New-Object System.Collections.Generic.List[string]
+        $sourceReady = $true
+        try {
+            foreach ($url in @($source.Urls)) {
+                $target = "$CachePath.$([Guid]::NewGuid().ToString('N')).tmp"
+                $tempFiles.Add($target)
+                Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop | Out-Null
+                $downloaded.Add($target)
+            }
+        }
+        catch {
+            $sourceReady = $false
+        }
+
+        if ($sourceReady -and $downloaded.Count -gt 0) {
+            $groupFile = "$CachePath.$([Guid]::NewGuid().ToString('N')).tsv"
+            $tempFiles.Add($groupFile)
+            $writer = New-Object System.IO.StreamWriter($groupFile, $false, [System.Text.UTF8Encoding]::new($false))
+            $count = 0
+            try {
+                foreach ($file in $downloaded) { $count += [WmtSteamAppList]::AppendJsonFileToTsv($file, $writer) }
+            }
+            finally { $writer.Dispose() }
+
+            if ($count -ge $source.Minimum) {
+                [void]$groups.Add([PSCustomObject]@{ File = $groupFile; Count = $count })
+                $used++
+            }
+            else {
+                # A truncated or unexpected file: ignore this mirror.
+                try { if (Test-Path -LiteralPath $groupFile) { Remove-Item -LiteralPath $groupFile -Force -ErrorAction SilentlyContinue } } catch {}
+            }
+        }
+
+        foreach ($file in $downloaded) { try { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } } catch {} }
+    }
+
+    if ($groups.Count -gt 0) {
+        # Merge the mirrors in order. The first row for an app id wins, so the
+        # product-info names take precedence over the storefront names.
+        $total = 0
+        $outStream = [System.IO.File]::Create($tempOut)
+        try {
+            foreach ($group in $groups) {
+                $inStream = [System.IO.File]::OpenRead($group.File)
+                try { $inStream.CopyTo($outStream) }
+                finally { $inStream.Dispose() }
+                $total += [int]$group.Count
+            }
+        }
+        finally { $outStream.Dispose() }
+
+        if ($total -ge $MinimumEntries) {
+            Move-Item -LiteralPath $tempOut -Destination $CachePath -Force
+            return $total
         }
     }
-    catch {
-        foreach ($file in $downloaded) { try { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } } catch {} }
-        return 0
-    }
-
-    $count = 0
-    $writer = New-Object System.IO.StreamWriter($tempOut, $false, [System.Text.UTF8Encoding]::new($false))
-    try {
-        foreach ($file in $downloaded) { $count += [WmtSteamAppList]::AppendJsonFileToTsv($file, $writer) }
-    }
-    finally { $writer.Dispose() }
-
-    if ($count -ge $MinimumEntries) {
-        Move-Item -LiteralPath $tempOut -Destination $CachePath -Force
-        return $count
-    }
-    return 0
 }
 catch {}
 finally {
     foreach ($file in $tempFiles) { try { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } } catch {} }
 }
 return 0
+}
+
+function Get-WmtSteamStoreAppNames {
+param(
+    [string[]]$AppIds,
+    [string]$CachePath,
+    [int]$MaxRequests = 40
+)
+# Resolves app ids that the bulk app-id list does not contain (delisted
+# games, betas and other titles that never reach the storefront lists) by
+# asking the Steam store API. Every answer - including "not found" - is
+# cached on disk, so an app is only looked up once. MaxRequests 0 reads the
+# cache without touching the network.
+$names = @{}
+if (-not $AppIds -or @($AppIds).Count -eq 0) { return $names }
+
+$cachedNames = @{}
+$cachedMisses = @{}
+try {
+    if ($CachePath -and (Test-Path -LiteralPath $CachePath -PathType Leaf)) {
+        $raw = Get-Content -LiteralPath $CachePath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $state = $raw | ConvertFrom-Json -ErrorAction Stop
+            if ($state.PSObject.Properties["Names"]) {
+                foreach ($prop in @($state.PSObject.Properties["Names"].Value.PSObject.Properties)) { $cachedNames[[string]$prop.Name] = [string]$prop.Value }
+            }
+            if ($state.PSObject.Properties["Misses"]) {
+                foreach ($prop in @($state.PSObject.Properties["Misses"].Value.PSObject.Properties)) { $cachedMisses[[string]$prop.Name] = [string]$prop.Value }
+            }
+        }
+    }
+}
+catch {}
+
+$pending = New-Object System.Collections.Generic.List[string]
+foreach ($id in @($AppIds)) {
+    $key = [string]$id
+    if ([string]::IsNullOrWhiteSpace($key)) { continue }
+    # Steam app ids are numeric. Anything else is a malformed list (a string
+    # cast of an array joins its items with spaces) and must never be sent
+    # to the store API or written to the cache.
+    if ($key -notmatch '^\d{1,12}$') { continue }
+    if ($cachedNames.ContainsKey($key)) { $names[$key] = $cachedNames[$key]; continue }
+    if ($cachedMisses.ContainsKey($key)) {
+        $retry = $true
+        try {
+            $missTime = [datetime]::Parse($cachedMisses[$key], [System.Globalization.CultureInfo]::InvariantCulture)
+            if (((Get-Date) - $missTime).TotalDays -lt 30) { $retry = $false }
+        }
+        catch {}
+        if (-not $retry) { continue }
+    }
+    if (-not $pending.Contains($key)) { $pending.Add($key) }
+}
+
+if ($MaxRequests -gt 0 -and $pending.Count -gt 0) {
+    $requests = 0
+    foreach ($key in $pending) {
+        if ($requests -ge $MaxRequests) { break }
+        $requests++
+        $name = ""
+        try {
+            $url = "https://store.steampowered.com/api/appdetails?appids=$key&filters=basic"
+            $response = Invoke-RestMethod -Uri $url -TimeoutSec 25 -Headers @{ "User-Agent" = "Mozilla/5.0" } -ErrorAction Stop
+            if ($response) {
+                $entry = $response.PSObject.Properties[$key]
+                if ($entry -and $entry.Value -and $entry.Value.success) { $name = [string]$entry.Value.data.name }
+            }
+        }
+        catch {}
+        if (-not [string]::IsNullOrWhiteSpace($name)) {
+            $cachedNames[$key] = $name
+            $names[$key] = $name
+        }
+        else {
+            $cachedMisses[$key] = (Get-Date).ToString("o")
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    try {
+        if ($CachePath) {
+            $payload = [PSCustomObject]@{ Updated = (Get-Date).ToString("o"); Names = $cachedNames; Misses = $cachedMisses }
+            if (Get-Command Set-WmtJsonCacheFile -ErrorAction SilentlyContinue) {
+                Set-WmtJsonCacheFile -Path $CachePath -InputObject $payload -Depth 4
+            }
+            else {
+                $json = $payload | ConvertTo-Json -Depth 4
+                if ($null -eq $json) { $json = "{}" }
+                [System.IO.File]::WriteAllText($CachePath, [string]$json, [System.Text.UTF8Encoding]::new($true))
+            }
+        }
+    }
+    catch {}
+}
+return $names
 }
 '@
 
@@ -6087,6 +6236,12 @@ if (-not [string]::IsNullOrWhiteSpace($SteamCacheFile) -and (Test-Path -LiteralP
         if (((Get-Date) - $cacheInfo.LastWriteTime).TotalHours -lt $MaxAgeHours) {
             $parsedOwnership = [System.IO.File]::ReadAllText($SteamCacheFile) | ConvertFrom-Json -ErrorAction Stop
             $steamOwnership = @($parsedOwnership)
+            # Older cache files wrapped the rows in a {"value": [...]} envelope.
+            # Without unwrapping them the seed would be empty and every Steam
+            # app would look unowned.
+            if ($steamOwnership.Count -eq 1 -and $steamOwnership[0] -and $steamOwnership[0].PSObject.Properties["value"]) {
+                $steamOwnership = @($steamOwnership[0].value)
+            }
         }
     }
     catch {}
@@ -56024,6 +56179,22 @@ try {
         }
     }
     catch {}
+
+    # Apps that are missing from the bulk list are resolved from the store
+    # API results cached by the background library refresh. This path only
+    # reads the cache - it never blocks the UI on a network call.
+    try {
+        $missingIds = @($ownedAppIds | Where-Object { -not $appNames.ContainsKey([string]$_) })
+        if ($missingIds.Count -gt 0) {
+            $nameCacheFile = Join-Path (Get-DataPath) "steam_appnames.json"
+            $storeNames = Get-WmtSteamStoreAppNames -AppIds $missingIds -CachePath $nameCacheFile -MaxRequests 0
+            foreach ($key in @($storeNames.Keys)) {
+                if (-not $appNames.ContainsKey($key)) { $appNames[$key] = $storeNames[$key] }
+            }
+        }
+    }
+    catch {}
+
     # Step 4: Combine owned + installed into result.
     # Installed manifests are always merged in, even when localconfig.vdf
     # lists other apps: a game can be installed without appearing in the
@@ -56155,11 +56326,13 @@ try {
     $steamFile = Join-Path $dataPath "steam_library.json"
     $steamAppFile = Join-Path $dataPath "steam_applist.tsv"
     $steamLegacyAppFile = Join-Path $dataPath "steam_applist.json"
+    $steamNameFile = Join-Path $dataPath "steam_appnames.json"
     if (Test-Path -LiteralPath $legFile) { Remove-Item -LiteralPath $legFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $gogFile) { Remove-Item -LiteralPath $gogFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $steamFile) { Remove-Item -LiteralPath $steamFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $steamAppFile) { Remove-Item -LiteralPath $steamAppFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $steamLegacyAppFile) { Remove-Item -LiteralPath $steamLegacyAppFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $steamNameFile) { Remove-Item -LiteralPath $steamNameFile -Force -ErrorAction SilentlyContinue }
 }
 catch {}
 }
@@ -82088,13 +82261,17 @@ try {
                         }
 
                         # Resolve names for ALL apps using a GitHub-hosted Steam app
-                        # ID list. It is cached as a compact "appid<TAB>name" TSV
-                        # with a 7-day expiry. The TSV is scanned for only the
-                        # owned app ids, so the full entry list is never
-                        # materialised.
+                        # ID list. The primary mirror is built from Steam's
+                        # anonymous product-info protocol, so it also contains
+                        # DLC, tools, dedicated servers and delisted titles that
+                        # the storefront-only lists omit. It is cached as a
+                        # compact "appid<TAB>name" TSV with a 7-day expiry. The
+                        # TSV is scanned for only the owned app ids, so the
+                        # ~400k entry list is never materialised.
                         $appNames = @{}
                         $appListFile = $SteamAppListFile
                         $legacyJsonFile = [System.IO.Path]::ChangeExtension($appListFile, '.json')
+                        $steamNameCacheFile = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($appListFile), "steam_appnames.json")
 
                         # Check if we need to download the app list.
                         $needAppList = $true
@@ -82136,6 +82313,26 @@ try {
                             }
                         }
                         catch {}
+
+                        # Apps that are missing from the bulk list (delisted
+                        # titles, betas and other entries that never reach the
+                        # storefront lists) are resolved through the Steam store
+                        # API. The answers are cached on disk, so this only runs
+                        # once per app.
+                        try {
+                            $missingIds = @($ownedIds | Where-Object { -not $appNames.ContainsKey([string]$_) })
+                            if ($missingIds.Count -gt 0) {
+                                $storeNames = Get-WmtSteamStoreAppNames -AppIds $missingIds -CachePath $steamNameCacheFile -MaxRequests 40
+                                foreach ($key in @($storeNames.Keys)) {
+                                    if (-not $appNames.ContainsKey($key)) { $appNames[$key] = $storeNames[$key] }
+                                }
+                                if ($storeNames.Count -gt 0) {
+                                    Write-Output "LOG:Resolved $($storeNames.Count) app name(s) through the Steam store API."
+                                }
+                            }
+                        }
+                        catch {}
+
                         # Build result. Installed manifests are always merged in,
                         # even when localconfig.vdf lists other apps: a game can
                         # be installed without appearing in the "apps" list
