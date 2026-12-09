@@ -287,6 +287,24 @@ namespace WmtTaskbarWindowAppId {
             }
             finally { PropVariantClear(ref value); }
         }
+        public static int SetWindowDisplayName(IntPtr hwnd, string displayName) {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore store;
+            int hr = SHGetPropertyStoreForWindow(hwnd, ref iid, out store);
+            if (hr < 0 || store == null) return hr;
+            PropertyKey key = new PropertyKey();
+            key.FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+            key.PropertyId = 2; // PKEY_AppUserModel_DisplayName
+            PropVariant value = new PropVariant();
+            value.Type = 31; // VT_LPWSTR
+            value.Pointer = Marshal.StringToCoTaskMemUni(displayName);
+            try {
+                hr = store.SetValue(ref key, ref value);
+                if (hr < 0) return hr;
+                return store.Commit();
+            }
+            finally { PropVariantClear(ref value); }
+        }
         public static int EnsureTaskbarButton(IntPtr hwnd) {
             Guid clsid = new Guid("56FDF344-FD6D-11d0-958A-006097C9A090");
             Guid iid = new Guid("56FDF342-FD6D-11d0-958A-006097C9A090");
@@ -80899,6 +80917,13 @@ try {
     if ($mainHwnd -ne [IntPtr]::Zero) {
         $taskbarIdentityHr = [WmtTaskbarWindowAppId.Native]::SetWindowAppUserModelId($mainHwnd, $script:WmtTaskbarAppUserModelId)
         if ($taskbarIdentityHr -lt 0) { Write-GuiLog ("[Startup] Could not set the taskbar window identity (HRESULT 0x{0:X8})." -f $taskbarIdentityHr) }
+        # The AppUserModelID above is not registered as a shell app, so the shell
+        # cannot resolve a friendly name for it and Windows surfaces the host
+        # image instead ("Windows PowerShell" in Task Manager) rather than this
+        # window's title. Give the window its own display name so the shell (and
+        # Task Manager) can label it correctly.
+        $displayNameHr = [WmtTaskbarWindowAppId.Native]::SetWindowDisplayName($mainHwnd, "Windows Maintenance Tool v$AppVersion")
+        if ($displayNameHr -lt 0) { Write-GuiLog ("[Startup] Could not set the window display name (HRESULT 0x{0:X8})." -f $displayNameHr) }
         if (-not $launchMinimized) {
             $taskbarButtonHr = [WmtTaskbarWindowAppId.Native]::EnsureTaskbarButton($mainHwnd)
             if ($taskbarButtonHr -lt 0) { Write-GuiLog ("[Startup] Could not register the taskbar button (HRESULT 0x{0:X8})." -f $taskbarButtonHr) }
