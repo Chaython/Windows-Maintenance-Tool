@@ -328,6 +328,16 @@ try {
         Move-Item -LiteralPath $stagingConfig -Destination $resolvedConfig -Force
     }
 
+    # The Start Menu shortcut points at an icon file next to the EXE, because
+    # the shell cannot load an icon from a file with a Low mandatory integrity
+    # label and shows a blank document icon instead. The icon is therefore
+    # shipped next to the EXE so that it can be staged from there at startup.
+    $sidecarIcon = Join-Path $outputDirectory ([System.IO.Path]::GetFileName($resolvedIcon))
+    if (-not $sidecarIcon.Equals($resolvedIcon, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $resolvedIcon -Destination $sidecarIcon -Force
+        Write-Host "Icon:   $sidecarIcon"
+    }
+
     Write-Host "Built: $resolvedOutput"
 }
 finally {
