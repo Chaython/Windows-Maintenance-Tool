@@ -14108,6 +14108,47 @@ try {
 } catch {}
 }
 
+function Invoke-WmtGcTrim {
+# Compact the large-object heap, force a full collection, then empty the
+# working set. Used by the idle visible-mode maintenance path, where dropping
+# reloadable caches alone does not shrink the process: in a long-lived UI
+# process the CLR otherwise never collects generation 2 without memory
+# pressure, so transient scan/update allocations (e.g. library JSON parses)
+# pin the working set at its high-water mark until the tray trim runs.
+try {
+    [System.Runtime.GCSettings]::LargeObjectHeapCompactionMode = [System.Runtime.GCLargeObjectHeapCompactionMode]::CompactOnce
+}
+catch {}
+try {
+    [System.GC]::Collect([System.GC]::MaxGeneration, [System.GCCollectionMode]::Forced, $true, $true)
+}
+catch {
+    [System.GC]::Collect()
+}
+[System.GC]::WaitForPendingFinalizers()
+[System.GC]::Collect()
+
+try {
+    if (-not ("WmtMemoryNative" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WmtMemoryNative {
+[DllImport("psapi.dll")]
+public static extern bool EmptyWorkingSet(IntPtr hProcess);
+}
+"@ -ErrorAction Stop
+    }
+    $trimProcess = $null
+    try {
+        $trimProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+        [void][WmtMemoryNative]::EmptyWorkingSet($trimProcess.Handle)
+    }
+    finally { try { if ($trimProcess) { $trimProcess.Dispose() } } catch {} }
+}
+catch {}
+}
+
 function Invoke-WmtMemoryTrim {
 param([string]$Reason = "manual")
 
@@ -14127,10 +14168,13 @@ try {
     # these remain reloadable from the on-disk caches on the next Cleaner visit.
     Clear-WmtCleanerRuleMemoryCaches
 
-    # Release game library caches (can be 30-80MB)
-    $script:LegendaryLibraryCache = $null
+    # Release game library caches (can be 30-80MB). NOTE: the live variables
+    # are the Wmt-prefixed ones populated by the library cache builder;
+    # SteamLibraryCache/LegendaryLibraryCache (no prefix) are never assigned
+    # data anywhere, so nulling those released nothing.
+    $script:WmtLegendaryLibraryCache = $null
     $script:WmtGogLibraryCache = $null
-    $script:SteamLibraryCache = $null
+    $script:WmtSteamLibraryCache = $null
 
     # Release firewall detail cache (can grow to 10-30MB)
     $script:FirewallDetailCache = $null
@@ -59278,10 +59322,16 @@ $script:WmtPeriodicMemoryTrimTimer.Add_Tick({
             Invoke-WmtMemoryTrim -Reason "tray-periodic"
         }
         elseif (-not $scanBusy) {
-            # Keep normal visible-mode maintenance lightweight. Forced full GC/finalizer
-            # cycles on this DispatcherTimer pause the WPF UI and routinely evict useful
-            # caches that are immediately rebuilt. Only drop reloadable caches when the
-            # process is genuinely large; let the CLR collect them naturally.
+            # Keep normal visible-mode maintenance lightweight, but do not rely on
+            # the CLR collecting generation 2 on its own: in this long-lived UI
+            # process there is no memory pressure to trigger it, so transient
+            # scan/update allocations (library JSON parses, provider result
+            # graphs) pin the working set at its high-water mark -- observed up
+            # to ~2GB after update cycles -- until the tray trim runs. Only when
+            # the process is genuinely large and completely idle do we drop the
+            # reloadable caches AND collect, so the memory actually comes back
+            # without hiding to the tray. Rooted objects survive the collection;
+            # dropped caches reload lazily on next use.
             Optimize-WmtLogMemory -MaxLines $script:WmtMaxLogLines
             $proc = $null
             try {
@@ -59289,12 +59339,13 @@ $script:WmtPeriodicMemoryTrimTimer.Add_Tick({
                 $proc.Refresh()
                 if ($proc.WorkingSet64 -ge 512MB) {
                     Clear-WmtCleanerRuleMemoryCaches
-                    $script:LegendaryLibraryCache = $null
+                    $script:WmtLegendaryLibraryCache = $null
                     $script:WmtGogLibraryCache = $null
-                    $script:SteamLibraryCache = $null
+                    $script:WmtSteamLibraryCache = $null
                     $script:FirewallDetailCache = $null
+                    Invoke-WmtGcTrim
                     if ($script:WmtDebug) {
-                        Write-GuiLog ("[Memory] Released reloadable caches at {0:N0} MB working set; CLR collection remains automatic." -f ($proc.WorkingSet64 / 1MB))
+                        Write-GuiLog ("[Memory] Released reloadable caches and collected at {0:N0} MB working set." -f ($proc.WorkingSet64 / 1MB))
                     }
                 }
             }
