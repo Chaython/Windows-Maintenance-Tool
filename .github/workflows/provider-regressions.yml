@@ -354,7 +354,13 @@ jobs:
                   $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
                   $candidate.Name -eq 'New-WmtRunspaceInitialState'
               }, $true)
-          Assert-True ($initialStateFunction -and $initialStateFunction.Extent.Text -match 'New-WmtSteamOwnershipSeed') 'The Steam ownership seed builder is not registered for pooled runspaces.'
+          $sharedHelperNames = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $candidate.Left.Extent.Text -eq '$script:WmtRunspaceSharedHelperNames'
+              }, $true)
+          Assert-True ($initialStateFunction -and $initialStateFunction.Extent.Text -match 'WmtRunspaceSharedHelperNames') 'The shared runspace builder does not consume the shared helper list.'
+          Assert-True ($sharedHelperNames -and $sharedHelperNames.Extent.Text -match 'New-WmtSteamOwnershipSeed') 'The Steam ownership seed builder is not registered for pooled runspaces.'
 
           # The scan log must be guarded by the prepared ownership-enabled flag,
           # so a normal scan with duplicate hiding off writes no Steam ownership
@@ -1671,6 +1677,13 @@ jobs:
                   $candidate.Name -eq 'New-WmtRunspaceInitialState'
               }, $true)
           Assert-True ($null -ne $initialStateFunction) 'The shared runspace initial state builder is missing.'
+          Assert-True ($initialStateFunction.Extent.Text -match 'WmtRunspaceSharedHelperNames') 'The shared runspace builder does not consume the shared helper list.'
+          $sharedHelperNames = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $candidate.Left.Extent.Text -eq '$script:WmtRunspaceSharedHelperNames'
+              }, $true)
+          Assert-True ($null -ne $sharedHelperNames) 'The shared runspace helper list is missing.'
           foreach ($registeredHelper in @(
                   'Get-WmtLegendaryInstalledRecords',
                   'Get-WmtEpicEgsInstalledState',
@@ -1678,7 +1691,7 @@ jobs:
                   'Get-WmtLegendaryEgsInstalledVersion',
                   'Get-WmtLegendaryEffectiveInstalledVersion'
               )) {
-              Assert-True ($initialStateFunction.Extent.Text -match [regex]::Escape($registeredHelper)) "The shared runspaces do not register $registeredHelper."
+              Assert-True ($sharedHelperNames.Extent.Text -match [regex]::Escape($registeredHelper)) "The shared runspaces do not register $registeredHelper."
           }
 
           # Version comparison must order Epic build versions numerically and

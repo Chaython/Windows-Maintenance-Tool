@@ -4435,11 +4435,38 @@ jobs:
           foreach ($name in @('Invoke-WmtLegendaryLibraryJson', 'Invoke-WmtLegendaryInstalledData',
                   'Get-WmtLegendaryCachedLibrary', 'Merge-WmtLegendaryCachedDetails',
                   'Get-WmtLegendaryGameVersion', 'Test-WmtLegendaryUeAsset', 'Test-WmtLegendaryGameIsUe',
-                  'Set-WmtJsonCacheFile', 'New-WmtRunspaceInitialState', 'Start-WmtLibraryCacheBuilder', 'Get-WmtLibraryItemInstallDir')) {
+                  'Set-WmtJsonCacheFile', 'Get-WmtRunspaceHelperSignature', 'New-WmtRunspaceInitialState',
+                  'Start-WmtLibraryCacheBuilder', 'Get-WmtLibraryItemInstallDir')) {
               $fn = $ast.Find({ param($n)
                   $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
               }, $true)
               if ($fn) { Invoke-Expression $fn.Extent.Text }
+          }
+          # The PyPI cache-path helpers live in the shared PyPI helper block,
+          # not as top-level functions; load it the same way the GUI does.
+          # The scheduler calls these helpers from the main session, so guard
+          # that the block is actually loaded there and not only in runspaces.
+          $pypiLoader = $ast.Find({ param($n)
+              $n -is [System.Management.Automation.Language.CommandAst] -and
+              $n.Extent.Text -eq 'Invoke-Expression $script:WmtPypiCommonHelpers'
+          }, $true)
+          if (-not $pypiLoader) { throw 'The PyPI helper block is not loaded into the main session.' }
+          $pypiHelpers = $ast.Find({ param($n)
+              $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+              $n.Left.Extent.Text -eq '$script:WmtPypiCommonHelpers'
+          }, $true)
+          if (-not $pypiHelpers) { throw 'Missing $script:WmtPypiCommonHelpers' }
+          Invoke-Expression $pypiHelpers.Extent.Text
+          Invoke-Expression $script:WmtPypiCommonHelpers
+          # New-WmtRunspaceInitialState reads these lists to register the shared
+          # helpers, so load their declarations before any pooled worker starts.
+          foreach ($listName in @('$script:WmtRunspaceSharedHelperNames', '$script:WmtRunspaceOptionalHelperNames')) {
+              $listAst = $ast.Find({ param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $n.Left.Extent.Text -eq $listName
+              }, $true)
+              if (-not $listAst) { throw "Missing $listName" }
+              Invoke-Expression $listAst.Extent.Text
           }
           $builder = $ast.Find({ param($n)
               $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-WmtLibraryCacheBuilder'
@@ -4620,7 +4647,7 @@ jobs:
               function Unregister-WmtUiPollOperation { param($Name) }
               function Start-WmtLibraryScan { param([switch]$Silent) }
               function Register-WmtUiPollOperation {
-                  param($Name, $IntervalMs, $TestComplete, $OnComplete)
+                  param($Name, $IntervalMs, $TimeoutMs, $TestComplete, $OnComplete, $OnTimeout)
                   $script:testOnComplete = $OnComplete
               }
               function New-WmtPooledPowerShell {
@@ -4678,12 +4705,20 @@ jobs:
           $ast = [System.Management.Automation.Language.Parser]::ParseFile(
               (Join-Path $repoRoot 'WMT-GUI.ps1'), [ref]$tokens, [ref]$parseErrors)
           if ($parseErrors.Count) { throw ($parseErrors.Message -join '; ') }
-          foreach ($name in @('Get-WmtGogInstalledMap', 'New-WmtRunspaceInitialState', 'Test-WmtLegendaryUeAsset')) {
+          foreach ($name in @('Get-WmtGogInstalledMap', 'Get-WmtRunspaceHelperSignature', 'New-WmtRunspaceInitialState', 'Test-WmtLegendaryUeAsset')) {
               $fn = $ast.Find({ param($n)
                   $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
               }, $true)
               if (-not $fn) { throw "Missing helper: $name" }
               Invoke-Expression $fn.Extent.Text
+          }
+          foreach ($listName in @('$script:WmtRunspaceSharedHelperNames', '$script:WmtRunspaceOptionalHelperNames')) {
+              $listAst = $ast.Find({ param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $n.Left.Extent.Text -eq $listName
+              }, $true)
+              if (-not $listAst) { throw "Missing $listName" }
+              Invoke-Expression $listAst.Extent.Text
           }
 
           # Background workers must be able to resolve the GOG helper themselves.
@@ -5963,6 +5998,28 @@ jobs:
           if (-not $initFn) {
               throw "New-WmtRunspaceInitialState was not found."
           }
+
+          # The shared helper names and the state fingerprint live outside the
+          # builder now. Load them so the real implementation can register the
+          # helper functions this smoke test exercises.
+          foreach ($listName in @('$script:WmtRunspaceSharedHelperNames', '$script:WmtRunspaceOptionalHelperNames')) {
+              $listAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left.Extent.Text -eq $listName
+                  }, $true)
+              if (-not $listAst) { throw "Missing shared runspace helper list: $listName" }
+              Invoke-Expression $listAst.Extent.Text
+          }
+          $signatureFn = $ast.Find({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                  $node.Name -eq "Get-WmtRunspaceHelperSignature"
+              }, $true)
+          if (-not $signatureFn) {
+              throw "Get-WmtRunspaceHelperSignature was not found."
+          }
+          Invoke-Expression $signatureFn.Extent.Text
 
           # Pull the Steam helper here-string without executing the GUI application.
           $marker = '$script:WmtSteamCommonHelpers = @' + [char]39

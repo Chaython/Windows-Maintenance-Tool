@@ -6553,6 +6553,7 @@ function ConvertFrom-WmtWingetTableRow {
 
 Invoke-Expression $script:WmtSteamCommonHelpers
 Invoke-Expression $script:WmtWingetCommonHelpers
+Invoke-Expression $script:WmtPypiCommonHelpers
 
 # Installed GOG games and their version. Sources:
 #  - WMT's own gogdl install tracker (games WMT installed)
