@@ -61231,21 +61231,41 @@ $btnWingetScan.Add_Click({
                 Write-Output "LOG:Scanning Ruby Gems..."
                 $p = $null
                 try {
-                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c gem outdated")
-                    $pInfo.RedirectStandardOutput = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
+                    # Resolve gem directly instead of shelling a bare name through
+                    # cmd (same malformed-PATH fragility as the cargo worker).
+                    # Batch shims still need cmd, but get the full path so no
+                    # PATH search happens at all.
+                    $gemCmd = Get-Command gem -ErrorAction SilentlyContinue
+                    if (-not $gemCmd) {
+                        Write-Output "LOG:Gem was not found on PATH."
+                        Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message "gem was not found on PATH.")
+                        return
+                    }
+                    if ($gemCmd.Source -match '\.(bat|cmd)$') {
+                        $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", ('/c "' + $gemCmd.Source + '" outdated'))
+                    }
+                    else {
+                        $pInfo = New-Object System.Diagnostics.ProcessStartInfo($gemCmd.Source, "outdated")
+                    }
+                    $pInfo.RedirectStandardOutput = $true; $pInfo.RedirectStandardError = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
+                    $errTask = $p.StandardError.ReadToEndAsync()
                     if (-not $p.WaitForExit(30000)) {
                         try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
                         Write-Output "LOG:Gem scan timed out."
                         Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message "Gem scan timed out.")
                         return
                     }
-                    $out = $outTask.GetAwaiter().GetResult()
+                    try { [void]$p.WaitForExit() } catch {}
+                    $out = ""; $err = ""
+                    try { $out = $outTask.GetAwaiter().GetResult() } catch {}
+                    try { $err = $errTask.GetAwaiter().GetResult() } catch {}
                     if ($p.ExitCode -ne 0) {
-                        Write-Output "LOG:Gem scan exited with code $($p.ExitCode)."
-                        Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message "Gem scan exited with code $($p.ExitCode).")
+                        $detail = if ([string]::IsNullOrWhiteSpace($err)) { "exit code $($p.ExitCode)" } else { $err.Trim() }
+                        Write-Output "LOG:Gem scan failed: $detail"
+                        Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message $detail)
                         return
                     }
                     $lines = $out -split "`r`n"
@@ -61276,21 +61296,38 @@ $btnWingetScan.Add_Click({
                 Write-Output "LOG:Scanning Cargo..."
                 $p = $null
                 try {
-                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c cargo install --list")
-                    $pInfo.RedirectStandardOutput = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
+                    # Resolve cargo.exe directly instead of shelling through cmd:
+                    # cmd's PATH search breaks on malformed PATH entries (e.g. a
+                    # stray quote), which made an installed cargo look like a
+                    # scan failure ("exited with code 1") with no diagnostics.
+                    # Direct full-path launch matches the pip/dotnet workers and
+                    # agrees with the PowerShell-based availability probe.
+                    $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+                    if (-not $cargoCmd) {
+                        Write-Output "LOG:Cargo was not found on PATH."
+                        Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message "cargo was not found on PATH.")
+                        return
+                    }
+                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo($cargoCmd.Source, "install --list")
+                    $pInfo.RedirectStandardOutput = $true; $pInfo.RedirectStandardError = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
+                    $errTask = $p.StandardError.ReadToEndAsync()
                     if (-not $p.WaitForExit(30000)) {
                         try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
                         Write-Output "LOG:Cargo scan timed out."
                         Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message "Cargo scan timed out.")
                         return
                     }
-                    $out = $outTask.GetAwaiter().GetResult()
+                    try { [void]$p.WaitForExit() } catch {}
+                    $out = ""; $err = ""
+                    try { $out = $outTask.GetAwaiter().GetResult() } catch {}
+                    try { $err = $errTask.GetAwaiter().GetResult() } catch {}
                     if ($p.ExitCode -ne 0) {
-                        Write-Output "LOG:Cargo scan exited with code $($p.ExitCode)."
-                        Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message "Cargo scan exited with code $($p.ExitCode).")
+                        $detail = if ([string]::IsNullOrWhiteSpace($err)) { "exit code $($p.ExitCode)" } else { $err.Trim() }
+                        Write-Output "LOG:Cargo scan failed: $detail"
+                        Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message $detail)
                         return
                     }
                     $lines = $out -split "`r`n"
