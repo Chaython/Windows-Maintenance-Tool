@@ -230,10 +230,14 @@ jobs:
           $notesPath = ".\dist\rolling-release-notes.md"
           $notes | Set-Content -LiteralPath $notesPath -Encoding utf8
 
+          # WMT.ico is the sidecar the app looks for next to the EXE. Without
+          # it the compiled build falls back to the EXE's embedded icon, which
+          # the shell cannot read from a folder marked Low integrity.
           $assets = @(
               ".\dist\WindowsMaintenanceTool.exe",
               ".\dist\WindowsMaintenanceTool.exe.sha256",
               ".\dist\WindowsMaintenanceTool.exe.sigstore.json",
+              ".\dist\WMT.ico",
               ".\WMT-GUI.ps1"
           )
 
@@ -290,10 +294,14 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
+          # WMT.ico is the sidecar the app looks for next to the EXE. Without
+          # it the compiled build falls back to the EXE's embedded icon, which
+          # the shell cannot read from a folder marked Low integrity.
           $assets = @(
               ".\dist\WindowsMaintenanceTool.exe",
               ".\dist\WindowsMaintenanceTool.exe.sha256",
               ".\dist\WindowsMaintenanceTool.exe.sigstore.json",
+              ".\dist\WMT.ico",
               ".\WMT-GUI.ps1"
           )
 
