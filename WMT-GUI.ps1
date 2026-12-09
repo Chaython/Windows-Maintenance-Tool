@@ -321,7 +321,7 @@ namespace WmtTaskbarWindowAppId {
 }
 
 # --- COMPILED JSON READERS ---
-# Two helpers live in one assembly because Add-Type compiles every snippet
+# Three helpers live in one assembly because Add-Type compiles every snippet
 # into its own assembly, and a type in one assembly cannot reference a type
 # in another one.
 #
@@ -335,13 +335,22 @@ namespace WmtTaskbarWindowAppId {
 #    streams the JSON and picks out the "appid"/"name" pairs without building
 #    a DOM, and the on-disk cache is a compact "appid<TAB>name" TSV that can
 #    be filtered to the handful of owned app ids the caller actually needs.
+#  * WmtPypiIndex - the PyPI simple index is a 47MB JSON document listing
+#    ~960k project names. Parsing it with ConvertFrom-Json built an object
+#    graph that peaked at 1.5GB of working set, and writing the cache with
+#    ConvertTo-Json pushed the process past 3GB. The index was then re-parsed
+#    on every search, which cost another ~185MB and a second per query. These
+#    helpers stream the document into a plain one-name-per-line file and
+#    search that file without ever building an object graph.
 if (-not (([System.Management.Automation.PSTypeName]'WmtJsonCharScanner').Type -and
-            ([System.Management.Automation.PSTypeName]'WmtSteamAppList').Type)) {
+            ([System.Management.Automation.PSTypeName]'WmtSteamAppList').Type -and
+            ([System.Management.Automation.PSTypeName]'WmtPypiIndex').Type)) {
 try {
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 
 public sealed class WmtJsonCharScanner
@@ -663,10 +672,274 @@ public static class WmtSteamAppList
     }
 }
 
+// --- PYPI PACKAGE INDEX READER ---
+public static class WmtPypiIndex
+{
+    private const int NameMaxChars = 512;
+
+    // Streams the PyPI simple index ({"projects":[{"name":"..."}]}) and writes
+    // every project name to the writer, one per line. The response may be
+    // gzip encoded, which is detected from the magic bytes.
+    public static int ExtractNamesFromIndex(Stream input, TextWriter names)
+    {
+        if (input == null || names == null) return 0;
+        Stream source = null;
+        try
+        {
+            source = WrapStream(input);
+            using (var reader = new StreamReader(source, Encoding.UTF8))
+            {
+                return ExtractNames(reader, names, false);
+            }
+        }
+        catch { return 0; }
+        finally
+        {
+            // The caller keeps ownership of the response stream.
+            if (source != null) { try { source.Dispose(); } catch {} }
+        }
+    }
+
+    // Same, but reading the document from a file.
+    public static int ExtractNamesFromIndexFile(string jsonPath, TextWriter names)
+    {
+        if (string.IsNullOrEmpty(jsonPath) || names == null) return 0;
+        try
+        {
+            using (var reader = new StreamReader(jsonPath, Encoding.UTF8))
+            {
+                return ExtractNames(reader, names, false);
+            }
+        }
+        catch { return 0; }
+    }
+
+    // Reads the legacy cache format, a plain JSON array of names, and writes
+    // it in the line-based format.
+    public static int ExtractNamesFromLegacyJson(string jsonPath, TextWriter names)
+    {
+        if (string.IsNullOrEmpty(jsonPath) || names == null) return 0;
+        try
+        {
+            using (var reader = new StreamReader(jsonPath, Encoding.UTF8))
+            {
+                return ExtractNames(reader, names, true);
+            }
+        }
+        catch { return 0; }
+    }
+
+    // Case-insensitive substring search over the line-based index. Returns at
+    // most maxResults names.
+    public static List<string> SearchNames(string path, string needle, int maxResults)
+    {
+        var results = new List<string>();
+        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(needle)) return results;
+        if (maxResults <= 0) return results;
+        try
+        {
+            using (var sr = new StreamReader(path, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.Length == 0) continue;
+                    if (line.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        results.Add(line);
+                        if (results.Count >= maxResults) break;
+                    }
+                }
+            }
+        }
+        catch { }
+        return results;
+    }
+
+    // Counts the names in the line-based index.
+    public static int CountNames(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return 0;
+        int count = 0;
+        try
+        {
+            using (var sr = new StreamReader(path, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.Length > 0) count++;
+                }
+            }
+        }
+        catch { }
+        return count;
+    }
+
+    // Scans for JSON strings. A string that is followed by ':' is a key, every
+    // other string is a value. In the index document only a "name" key inside
+    // the project array carries a package name; the "meta" object at the top
+    // of the document has no business contributing one. In the legacy array
+    // every string is a name.
+    private static int ExtractNames(TextReader reader, TextWriter names, bool legacyArray)
+    {
+        int count = 0;
+        var scanner = new WmtJsonCharScanner(reader);
+        bool pendingNameKey = false;
+        // Stack of open containers (true = array). A "name" key only belongs
+        // to a package when the object that holds it is an element of an
+        // array - the project list. The "meta" object at the top of the
+        // document is not, so its "name" key is ignored.
+        var containers = new List<bool>();
+
+        int c = scanner.Read();
+        while (c >= 0)
+        {
+            if (c == '"')
+            {
+                string text = scanner.ReadString(NameMaxChars);
+                if (scanner.LastStringTruncated) text = "";
+                int next = scanner.SkipWhitespace();
+                if (next == ':')
+                {
+                    bool parentIsArray = (containers.Count >= 2) && containers[containers.Count - 2];
+                    pendingNameKey = (!legacyArray && text == "name" && parentIsArray);
+                    c = scanner.Read();
+                    continue;
+                }
+                // A string value.
+                if (next >= 0) scanner.Unread(next);
+                if ((pendingNameKey || legacyArray) && IsValidName(text))
+                {
+                    names.Write(text);
+                    names.Write('\n');
+                    count++;
+                }
+                pendingNameKey = false;
+            }
+            else if (c == '{' || c == '[')
+            {
+                containers.Add(c == '[');
+                pendingNameKey = false;
+            }
+            else if (c == '}' || c == ']')
+            {
+                if (containers.Count > 0) { containers.RemoveAt(containers.Count - 1); }
+                pendingNameKey = false;
+            }
+            else if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            {
+                // Whitespace between a key and its value keeps the key alive.
+            }
+            else
+            {
+                // Any other token ends the pending key/value pair.
+                pendingNameKey = false;
+            }
+            c = scanner.Read();
+        }
+        return count;
+    }
+
+    // PyPI project names only ever use letters, digits, dots, dashes and
+    // underscores. Anything else is metadata that slipped through.
+    private static bool IsValidName(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return false;
+        if (value.Length > NameMaxChars) return false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                      || c == '.' || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    // Detects a gzip response and wraps it in a decompressor. The first two
+    // bytes are pushed back so the magic number is still part of the stream.
+    private static Stream WrapStream(Stream input)
+    {
+        int b0 = input.ReadByte();
+        int b1 = input.ReadByte();
+        var prefix = new byte[2];
+        int prefixLength = 0;
+        if (b0 >= 0) { prefix[0] = (byte)b0; prefixLength = 1; }
+        if (b1 >= 0) { prefix[1] = (byte)b1; prefixLength = 2; }
+        Stream head = new PrefixStream(input, prefix, prefixLength);
+        if (prefixLength == 2 && prefix[0] == 0x1f && prefix[1] == 0x8b)
+        {
+            return new GZipStream(head, CompressionMode.Decompress);
+        }
+        return head;
+    }
+
+    // Replays a small prefix before the rest of the stream. The original
+    // stream is left open when this wrapper is disposed.
+    private sealed class PrefixStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly byte[] _prefix;
+        private readonly int _prefixLength;
+        private int _pos;
+
+        public PrefixStream(Stream inner, byte[] prefix, int prefixLength)
+        {
+            _inner = inner;
+            _prefix = prefix;
+            _prefixLength = prefixLength;
+        }
+
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position
+        {
+            get { throw new NotSupportedException(); }
+            set { throw new NotSupportedException(); }
+        }
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count <= 0) return 0;
+            int total = 0;
+            if (_pos < _prefixLength)
+            {
+                int n = Math.Min(count, _prefixLength - _pos);
+                Buffer.BlockCopy(_prefix, _pos, buffer, offset, n);
+                _pos += n;
+                total = n;
+                if (total == count) return total;
+                offset += n;
+                count -= n;
+            }
+            // The number of bytes handed to the caller has to cover the
+            // replayed prefix as well, otherwise the caller's view of the
+            // buffer is shifted by the prefix length.
+            int read = _inner.Read(buffer, offset, count);
+            return total + read;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+        protected override void Dispose(bool disposing)
+        {
+            // The response stream belongs to the caller and stays open.
+            base.Dispose(disposing);
+        }
+    }
+}
 '@ -ErrorAction Stop
 }
 catch { try { Write-Verbose "JSON readers unavailable: $($_.Exception.Message)" } catch {} }
 }
+
 # --- IGNORED UPDATE NAME ACCELERATOR ---
 # The ignored-update list is read on every settings load, written on every
 # ignore/un-ignore action, and rendered again in the Manage Ignored dialog.
@@ -5913,6 +6186,185 @@ return $names
 }
 '@
 
+# Shared PyPI index helpers. The PyPI simple index is a 47MB JSON document
+# listing ~960k project names. Parsing it with ConvertFrom-Json cost 1.5GB of
+# working set, ConvertTo-Json pushed the process past 3GB, and the cache was
+# re-parsed on every search. These helpers stream the document into a plain
+# one-name-per-line file and search that file without an object graph.
+$script:WmtPypiCommonHelpers = @'
+function Get-WmtPypiIndexCacheFile {
+    param([string]$DataPath)
+    if ([string]::IsNullOrWhiteSpace($DataPath)) { return "" }
+    return (Join-Path $DataPath "pypi_index.txt")
+}
+
+function Get-WmtPypiLegacyIndexCacheFile {
+    param([string]$DataPath)
+    if ([string]::IsNullOrWhiteSpace($DataPath)) { return "" }
+    return (Join-Path $DataPath "pypi_index.json")
+}
+
+function Convert-WmtPypiLegacyIndex {
+    # Converts the legacy JSON cache into the line-based format.
+    param([string]$LegacyPath, [string]$TextPath)
+    if ([string]::IsNullOrWhiteSpace($LegacyPath) -or [string]::IsNullOrWhiteSpace($TextPath)) { return 0 }
+    if (-not (Test-Path -LiteralPath $LegacyPath -PathType Leaf)) { return 0 }
+    $tmp = "$TextPath.tmp"
+    $writer = $null
+    try {
+        $writer = New-Object System.IO.StreamWriter($tmp, $false, [System.Text.UTF8Encoding]::new($false))
+        $count = [WmtPypiIndex]::ExtractNamesFromLegacyJson($LegacyPath, $writer)
+        $writer.Flush()
+        $writer.Dispose()
+        $writer = $null
+        if ($count -le 0) {
+            try { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } catch {}
+            return 0
+        }
+        Move-Item -LiteralPath $tmp -Destination $TextPath -Force
+        try { Remove-Item -LiteralPath $LegacyPath -Force -ErrorAction SilentlyContinue } catch {}
+        return $count
+    }
+    catch {
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } } catch {}
+        return 0
+    }
+    finally {
+        try { if ($writer) { $writer.Dispose() } } catch {}
+    }
+}
+
+function Update-WmtPypiIndexCache {
+    # Downloads the PyPI simple index and stores it as one name per line.
+    # Returns the number of packages, or 0 when the download failed (the
+    # previous cache is then left untouched).
+    param(
+        [string]$CachePath,
+        [int]$TimeoutSeconds = 180
+    )
+    if ([string]::IsNullOrWhiteSpace($CachePath)) { return 0 }
+    $request = $null
+    $response = $null
+    $stream = $null
+    $writer = $null
+    $tmp = "$CachePath.tmp"
+    try {
+        try {
+            $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
+            if ([int]$wmtTlsProtocols -ne 0) {
+                [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
+            }
+        }
+        catch {}
+        $request = [System.Net.HttpWebRequest]::Create("https://pypi.org/simple/")
+        $request.Method = "GET"
+        $request.UserAgent = "Windows-Maintenance-Tool"
+        $request.Timeout = $TimeoutSeconds * 1000
+        $request.ReadWriteTimeout = $TimeoutSeconds * 1000
+        # "Accept" is a restricted header on HttpWebRequest and has to be set
+        # through its property.
+        $request.Accept = "application/vnd.pypi.simple.v1+json"
+        $request.Headers.Add("Accept-Encoding", "gzip")
+        $response = $request.GetResponse()
+        $stream = $response.GetResponseStream()
+        $writer = New-Object System.IO.StreamWriter($tmp, $false, [System.Text.UTF8Encoding]::new($false))
+        $count = [WmtPypiIndex]::ExtractNamesFromIndex($stream, $writer)
+        $writer.Flush()
+        $writer.Dispose()
+        $writer = $null
+        if ($count -le 0) {
+            try { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } catch {}
+            return 0
+        }
+        Move-Item -LiteralPath $tmp -Destination $CachePath -Force
+        $legacy = [System.IO.Path]::ChangeExtension($CachePath, ".json")
+        try { Remove-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue } catch {}
+        return $count
+    }
+    catch {
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } } catch {}
+        return 0
+    }
+    finally {
+        try { if ($writer) { $writer.Dispose() } } catch {}
+        try { if ($stream) { $stream.Dispose() } } catch {}
+        try { if ($response) { $response.Close() } } catch {}
+    }
+}
+
+function Refresh-WmtPypiIndexCache {
+    # Brings the PyPI package-name index up to date. A fresh cache is left
+    # alone, a fresh legacy JSON cache is converted, and anything else is
+    # downloaded again.
+    param(
+        [string]$CachePath,
+        [string]$LegacyPath = "",
+        [int]$MaxAgeHours = 24
+    )
+    $result = [PSCustomObject]@{ Success = $false; Count = 0; Message = "" }
+    if ([string]::IsNullOrWhiteSpace($CachePath)) {
+        $result.Message = "No PyPI index cache path was supplied."
+        return $result
+    }
+    try {
+        if (Test-Path -LiteralPath $CachePath -PathType Leaf) {
+            $age = (Get-Date) - (Get-Item -LiteralPath $CachePath).LastWriteTime
+            if ($age.TotalHours -lt $MaxAgeHours) {
+                $result.Success = $true
+                $result.Count = [WmtPypiIndex]::CountNames($CachePath)
+                $result.Message = "PyPI index is current ($($result.Count) packages)."
+                return $result
+            }
+        }
+    }
+    catch {}
+    if (-not [string]::IsNullOrWhiteSpace($LegacyPath) -and (Test-Path -LiteralPath $LegacyPath -PathType Leaf)) {
+        try {
+            $age = (Get-Date) - (Get-Item -LiteralPath $LegacyPath).LastWriteTime
+            if ($age.TotalHours -lt $MaxAgeHours) {
+                $count = Convert-WmtPypiLegacyIndex -LegacyPath $LegacyPath -TextPath $CachePath
+                if ($count -gt 0) {
+                    $result.Success = $true
+                    $result.Count = $count
+                    $result.Message = "PyPI index converted to the compact format: $count packages."
+                    return $result
+                }
+            }
+        }
+        catch {}
+    }
+    $count = Update-WmtPypiIndexCache -CachePath $CachePath
+    if ($count -gt 0) {
+        $result.Success = $true
+        $result.Count = $count
+        $result.Message = "PyPI index cached: $count packages."
+        return $result
+    }
+    $result.Message = "PyPI index refresh returned no packages; keeping the existing cache."
+    return $result
+}
+
+function Get-WmtPypiSearchResults {
+    # Case-insensitive substring search over the cached package names.
+    param(
+        [string]$CachePath,
+        [string]$Query,
+        [int]$MaxResults = 100
+    )
+    $results = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($CachePath) -or [string]::IsNullOrWhiteSpace($Query)) { return $results.ToArray() }
+    if (-not (Test-Path -LiteralPath $CachePath -PathType Leaf)) { return $results.ToArray() }
+    try {
+        foreach ($name in [WmtPypiIndex]::SearchNames($CachePath, $Query, $MaxResults)) {
+            $text = [string]$name
+            if (-not [string]::IsNullOrWhiteSpace($text)) { $results.Add($text) }
+        }
+    }
+    catch {}
+    return $results.ToArray()
+}
+'@
+
 # Shared winget table parsing helpers. winget renders fixed-width tables whose
 # columns are separated by padding rather than tabs. When stdout is redirected,
 # a column can be padded with just one space (or a long Name pushes every later
@@ -6461,7 +6913,7 @@ $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefau
 # the first line-level closing brace inside nested try/catch/foreach blocks,
 # truncating helpers such as Get-WmtSteamInstallRoots. The registration errors
 # were then swallowed, so pooled workers started without the Steam helpers.
-foreach ($helperBlock in @($script:MyDeviceCommonHelpers, $script:WmtSteamCommonHelpers, $script:WmtWingetCommonHelpers)) {
+foreach ($helperBlock in @($script:MyDeviceCommonHelpers, $script:WmtSteamCommonHelpers, $script:WmtPypiCommonHelpers, $script:WmtWingetCommonHelpers)) {
     if ([string]::IsNullOrWhiteSpace([string]$helperBlock)) { continue }
     try {
         $tokens = $null
@@ -64132,15 +64584,22 @@ $script:InvokeWingetSearch = {
     # cache is missing or stale. The search runspace reads from the cache.
     # PyPI Simple API: https://pypi.org/simple/ with Accept header
     # application/vnd.pypi.simple.v1+json returns a JSON index of all
-    # package names. We cache this locally and fuzzy-search it.
-    $pypiIndexFile = Join-Path $dataPath "pypi_index.json"
+    # package names. We cache this locally and fuzzy-search it. The index is
+    # stored as one name per line: parsing the 47MB document with
+    # ConvertFrom-Json cost 1.5GB of working set and had to be repeated for
+    # every single search.
+    $pypiIndexFile = Get-WmtPypiIndexCacheFile -DataPath $dataPath
+    $pypiLegacyFile = Get-WmtPypiLegacyIndexCacheFile -DataPath $dataPath
     if ("pip" -in $enabled) {
         $needPypiIndex = $false
-        $fileExists = (Test-Path -LiteralPath $pypiIndexFile -PathType Leaf)
+        $existing = @()
+        if (Test-Path -LiteralPath $pypiIndexFile -PathType Leaf) { $existing += $pypiIndexFile }
+        if (Test-Path -LiteralPath $pypiLegacyFile -PathType Leaf) { $existing += $pypiLegacyFile }
+        $fileExists = ($existing.Count -gt 0)
         $isStale = $false
-        if ($fileExists) {
+        foreach ($pypiCandidate in $existing) {
             try {
-                $age = (Get-Date) - (Get-Item -LiteralPath $pypiIndexFile).LastWriteTime
+                $age = (Get-Date) - (Get-Item -LiteralPath $pypiCandidate).LastWriteTime
                 if ($age.TotalHours -ge 24) { $isStale = $true }
             }
             catch {}
@@ -64150,36 +64609,15 @@ $script:InvokeWingetSearch = {
             Write-GuiLog "Fetching PyPI package index in background..."
             $pypiPs = New-WmtPooledPowerShell
             [void]$pypiPs.AddScript({
-                    param($CacheFile)
+                    param($CacheFile, $LegacyFile)
                     try {
-                        try {
-                            $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
-                            if ([int]$wmtTlsProtocols -ne 0) {
-                                [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
-                            }
-                        }
-                        catch {}
-                        $headers = @{
-                            "Accept"     = "application/vnd.pypi.simple.v1+json"
-                            "User-Agent" = "Windows-Maintenance-Tool"
-                        }
-                        $resp = Invoke-RestMethod -Uri "https://pypi.org/simple/" -Headers $headers -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-                        if ($resp -and $resp.projects) {
-                            # Extract just the package names to keep the cache small.
-                            $names = @($resp.projects | ForEach-Object { [string]$_.name } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-                            if ($names.Count -gt 0 -or -not (Test-Path -LiteralPath $CacheFile -PathType Leaf)) {
-                                Set-WmtJsonCacheFile -Path $CacheFile -InputObject $names -Depth 1
-                                Write-Output "LOG:PyPI index cached: $($names.Count) packages."
-                            }
-                            else {
-                                Write-Output "LOG:PyPI index refresh returned no packages; keeping the existing cache."
-                            }
-                        }
+                        $result = Refresh-WmtPypiIndexCache -CachePath $CacheFile -LegacyPath $LegacyFile -MaxAgeHours 24
+                        Write-Output "LOG:$($result.Message)"
                     }
                     catch {
                         Write-Output "LOG:PyPI index fetch failed: $($_.Exception.Message)"
                     }
-                }).AddArgument($pypiIndexFile)
+                }).AddArgument($pypiIndexFile).AddArgument($pypiLegacyFile)
             try { [void](Start-WmtDetachedPowerShell -PowerShell $pypiPs -Name "PyPI index refresh" -LogOutput) } catch { Write-GuiLog "PyPI index refresh failed to start: $($_.Exception.Message)" }
         }
     }
@@ -65066,26 +65504,29 @@ $script:InvokeWingetSearch = {
             $script:provCount = 0
             Log "Searching PyPI (cached index)..."
             try {
-                if ($PypiIndexFile -and (Test-Path -LiteralPath $PypiIndexFile -PathType Leaf)) {
-                    $indexText = [System.IO.File]::ReadAllText($PypiIndexFile)
-                    $index = $indexText | ConvertFrom-Json -ErrorAction Stop
-                    if ($index) {
-                        $needle = $Query.ToLowerInvariant()
-                        $count = 0
-                        foreach ($pkgName in @($index)) {
-                            $name = [string]$pkgName
-                            if ([string]::IsNullOrWhiteSpace($name)) { continue }
-                            if ($name.ToLowerInvariant().Contains($needle)) {
-                                New-WmtPackageSearchResult -Source "pip" -Name $name -Id $name -RemoteVersion "-"
-                        $script:provCount++
-                                $count++
-                                if ($count -ge 100) { break }
-                            }
+                if ($PypiIndexFile) {
+                    if (-not (Test-Path -LiteralPath $PypiIndexFile -PathType Leaf)) {
+                        # A cache from an older WMT version is a JSON file.
+                        # Converting it takes a fraction of a second and keeps
+                        # the first search after an upgrade working.
+                        $legacy = [System.IO.Path]::ChangeExtension($PypiIndexFile, ".json")
+                        if (Test-Path -LiteralPath $legacy -PathType Leaf) {
+                            try { [void](Convert-WmtPypiLegacyIndex -LegacyPath $legacy -TextPath $PypiIndexFile) } catch {}
                         }
                     }
-                }
-                else {
-                    Log "PyPI index cache not found. It is fetched in the background on first search."
+                    if (Test-Path -LiteralPath $PypiIndexFile -PathType Leaf) {
+                        # The index is a plain one-name-per-line file. It is
+                        # streamed instead of being parsed into an object
+                        # graph, so a search costs a few milliseconds and no
+                        # measurable memory.
+                        foreach ($name in @(Get-WmtPypiSearchResults -CachePath $PypiIndexFile -Query $Query -MaxResults 100)) {
+                            New-WmtPackageSearchResult -Source "pip" -Name $name -Id $name -RemoteVersion "-"
+                            $script:provCount++
+                        }
+                    }
+                    else {
+                        Log "PyPI index cache not found. It is fetched in the background on first search."
+                    }
                 }
             }
             catch { Log "Pip search skipped: $($_.Exception.Message)" }
@@ -81783,8 +82224,11 @@ try {
         $needGog = [bool]$Force -or (-not $fileExists) -or $isStale
     }
 
-    # Also check PyPI index cache if pip is enabled + search on.
-    $pypiFile = Join-Path $dataPath "pypi_index.json"
+    # Also check PyPI index cache if pip is enabled + search on. The compact
+    # index stores one package name per line; the legacy JSON cache is still
+    # recognized so it can be converted instead of downloaded again.
+    $pypiFile = Get-WmtPypiIndexCacheFile -DataPath $dataPath
+    $pypiLegacyFile = Get-WmtPypiLegacyIndexCacheFile -DataPath $dataPath
     $needPypi = $false
     if ("pip" -in $enabled) {
         $t = $null
@@ -81801,11 +82245,14 @@ try {
             }
         }
         if ($searchOn) {
-            $fileExists = (Test-Path -LiteralPath $pypiFile -PathType Leaf)
+            $existing = @()
+            if (Test-Path -LiteralPath $pypiFile -PathType Leaf) { $existing += $pypiFile }
+            if (Test-Path -LiteralPath $pypiLegacyFile -PathType Leaf) { $existing += $pypiLegacyFile }
+            $fileExists = ($existing.Count -gt 0)
             $isStale = $false
-            if ($fileExists) {
+            foreach ($pypiCandidate in $existing) {
                 try {
-                    $age = (Get-Date) - (Get-Item -LiteralPath $pypiFile).LastWriteTime
+                    $age = (Get-Date) - (Get-Item -LiteralPath $pypiCandidate).LastWriteTime
                     if ($age.TotalHours -ge 24) { $isStale = $true }
                 }
                 catch {}
@@ -82205,42 +82652,16 @@ try {
             if ($DoPypi) {
                 try {
                     Write-Output "LOG:Fetching PyPI package index..."
-                    try {
-                        $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
-                        if ([int]$wmtTlsProtocols -ne 0) {
-                            [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
-                        }
-                    }
-                    catch {}
-                    $headers = @{
-                        "Accept"     = "application/vnd.pypi.simple.v1+json"
-                        "User-Agent" = "Windows-Maintenance-Tool"
-                    }
-                    $resp = Invoke-RestMethod -Uri "https://pypi.org/simple/" -Headers $headers -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-                    if ($resp -and $resp.projects) {
-                        $names = @($resp.projects | ForEach-Object { [string]$_.name } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-                        if ($names.Count -gt 0 -or -not (Test-Path -LiteralPath $PypiCacheFile -PathType Leaf)) {
-                            Set-WmtJsonCacheFile -Path $PypiCacheFile -InputObject $names -Depth 1
-                            Write-Output "LOG:PyPI index cached: $($names.Count) packages."
-                        }
-                        else {
-                            Write-Output "LOG:PyPI index refresh returned no packages; keeping the existing cache."
-                        }
-                    }
+                    # The index is streamed into a one-name-per-line file. The
+                    # old code parsed the 47MB document with Invoke-RestMethod,
+                    # which peaked at 1.5GB of working set and left the pooled
+                    # runspace holding more than 1GB afterwards.
+                    $legacy = [System.IO.Path]::ChangeExtension($PypiCacheFile, ".json")
+                    $pypiResult = Refresh-WmtPypiIndexCache -CachePath $PypiCacheFile -LegacyPath $legacy -MaxAgeHours 24
+                    Write-Output "LOG:$($pypiResult.Message)"
                 }
                 catch {
                     Write-Output "LOG:PyPI index fetch failed: $($_.Exception.Message)"
-                }
-                finally {
-                    # This runs in a reusable pooled runspace. Clear the parsed
-                    # response and derived names so the session state cannot
-                    # retain hundreds of thousands of project objects after
-                    # the one-time cache refresh completes.
-                    $resp = $null
-                    $names = $null
-                    $headers = $null
-                    $wmtTlsProtocols = $null
-                    try { [System.GC]::Collect() } catch {}
                 }
             }
             # --- Fetch Steam library (inline, self-contained) ---
