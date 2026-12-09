@@ -15442,6 +15442,17 @@ try {
             $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script:WmtScriptPath`""
         }
         $iconPath = $targetPath
+
+        # The shortcut registers WMT as a shell app, so its icon is what the
+        # taskbar shows for the window. It has to be the tool's own icon and
+        # not the PowerShell host icon, otherwise registering the app would
+        # replace the WMT icon with the powershell.exe one.
+        if (-not [string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
+            $wmtIconPath = Join-Path $script:WmtRootPath "PS2EXE\WMT.ico"
+            if (Test-Path -LiteralPath $wmtIconPath -PathType Leaf) {
+                $iconPath = $wmtIconPath
+            }
+        }
     }
 
     if ([string]::IsNullOrWhiteSpace($workingDirectory) -and -not [string]::IsNullOrWhiteSpace($targetPath)) {
