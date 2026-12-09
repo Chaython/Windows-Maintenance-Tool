@@ -224,7 +224,14 @@ public class TokenManipulator {
 }
 '@
 }
-$script:WmtTaskbarAppUserModelId = "ios12checker.WindowsMaintenanceTool"
+# One AppUserModelID for the process, the window, the Start Menu shortcut and
+# the toast notifications. The shell can only resolve a friendly name for a
+# process whose AppUserModelID it knows, and for a script host the only way to
+# register that ID is a Start Menu shortcut carrying the same one. An
+# unregistered ID makes Task Manager label the process with the host image
+# name ("Windows PowerShell") whenever the WMT window is not in the foreground.
+$script:WmtAppUserModelId = "ios12checker.WindowsMaintenanceTool"
+$script:WmtTaskbarAppUserModelId = $script:WmtAppUserModelId
 if (-not ([System.Management.Automation.PSTypeName]'WmtTaskbarAppId.Native').Type) {
     Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
@@ -244,7 +251,7 @@ using System.Runtime.InteropServices;
 namespace WmtTaskbarWindowAppId {
     [StructLayout(LayoutKind.Sequential)]
     public struct PropertyKey { public Guid FormatId; public uint PropertyId; }
-    [StructLayout(LayoutKind.Explicit, Size=16)]
+    [StructLayout(LayoutKind.Explicit, Size=24)]
     public struct PropVariant { [FieldOffset(0)] public ushort Type; [FieldOffset(8)] public IntPtr Pointer; }
     [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IPropertyStore {
@@ -14889,7 +14896,11 @@ else {
 Save-WmtSettings -Settings $settings
 }
 
-$script:WmtNotificationAppId = "Chaython.WindowsMaintenanceTool"
+# The toast notifications use the same AppUserModelID as the process and the
+# window: the shell only accepts a toast from an ID that is registered through
+# a shortcut, and one identity keeps the taskbar button, the Start Menu entry
+# and the notifications pointing at the same app.
+$script:WmtNotificationAppId = $script:WmtAppUserModelId
 $script:WmtNativeToastReady = $false
 $script:WmtNativeToastUnavailable = $false
 $script:WmtNativeToastShortcutWarningShown = $false
@@ -15451,19 +15462,25 @@ function Initialize-WmtNativeToastSupport {
 if ($script:WmtNativeToastReady) { return $true }
 if ($script:WmtNativeToastUnavailable) { return $false }
 
+# The toast API is optional, but the Start Menu shortcut is not: it is what
+# registers the AppUserModelID with the shell. Check the toast API without
+# bailing out early so the shortcut is still written when toasts are missing.
+$toastApiAvailable = $true
 try {
-    if (-not $IsWindows -and $PSVersionTable.PSEdition -eq "Core") { return $false }
+    if (-not $IsWindows -and $PSVersionTable.PSEdition -eq "Core") { $toastApiAvailable = $false }
 }
 catch {}
 
-try {
-    [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
-    [void][Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
-    [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
-}
-catch {
-    Write-GuiLog "Native toast API is unavailable: $($_.Exception.Message)"
-    return $false
+if ($toastApiAvailable) {
+    try {
+        [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        [void][Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+    }
+    catch {
+        $toastApiAvailable = $false
+        Write-GuiLog "Native toast API is unavailable: $($_.Exception.Message)"
+    }
 }
 
 try {
@@ -15518,7 +15535,10 @@ public interface IPersistFile {
 
 [ComImport]
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-[Guid("00000138-0000-0000-C000-000000000046")]
+// IID_IPropertyStore. This must not be IID_IPropertyBag (00000138-...):
+// a shell link does not implement IPropertyBag, so the cast below threw
+// "Specified cast is not valid" and the AppUserModelID was never written.
+[Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
 public interface IPropertyStore {
     void GetCount(out uint cProps);
     void GetAt(uint iProp, out PROPERTYKEY pkey);
@@ -15534,13 +15554,15 @@ public struct PROPERTYKEY {
     public PROPERTYKEY(Guid fmtid, uint pid) { this.fmtid = fmtid; this.pid = pid; }
 }
 
-[StructLayout(LayoutKind.Sequential, Pack = 4)]
+// The native PROPVARIANT is 24 bytes on x64 (the union holds a DECIMAL).
+// Declaring it smaller lets the shell write past the end of the buffer.
+[StructLayout(LayoutKind.Explicit, Size=24)]
 public struct PROPVARIANT {
-    public ushort vt;
-    public ushort wReserved1;
-    public ushort wReserved2;
-    public ushort wReserved3;
-    public IntPtr p;
+    [FieldOffset(0)] public ushort vt;
+    [FieldOffset(2)] public ushort wReserved1;
+    [FieldOffset(4)] public ushort wReserved2;
+    [FieldOffset(6)] public ushort wReserved3;
+    [FieldOffset(8)] public IntPtr p;
 
     public static PROPVARIANT FromString(string value) {
         PROPVARIANT pv = new PROPVARIANT();
@@ -15597,6 +15619,30 @@ public static class DesktopToastShortcut {
         }
     }
 
+    private static bool TryGetAppId(IPropertyStore propStore, string expectedAppId, out string readBack) {
+        readBack = null;
+        if (propStore == null) {
+            return false;
+        }
+
+        PROPERTYKEY appUserModelId = new PROPERTYKEY(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
+        PROPVARIANT pv = new PROPVARIANT();
+        try {
+            propStore.GetValue(ref appUserModelId, out pv);
+            if (pv.vt != 31 || pv.p == IntPtr.Zero) {
+                return false;
+            }
+            readBack = Marshal.PtrToStringUni(pv.p);
+            return String.Equals(readBack, expectedAppId, StringComparison.Ordinal);
+        }
+        catch {
+            return false;
+        }
+        finally {
+            pv.Clear();
+        }
+    }
+
     public static ShortcutResult EnsureShortcut(string shortcutName, string appId, string targetPath, string arguments, string workingDirectory, string iconPath) {
         string programsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs");
         Directory.CreateDirectory(programsPath);
@@ -15604,28 +15650,45 @@ public static class DesktopToastShortcut {
         bool appIdSet = false;
         string warning = null;
 
-        object shellLinkObject = new CShellLink();
-        IShellLinkW link = (IShellLinkW)shellLinkObject;
-        link.SetPath(targetPath);
-        if (!String.IsNullOrEmpty(arguments)) { link.SetArguments(arguments); }
-        if (!String.IsNullOrEmpty(workingDirectory)) { link.SetWorkingDirectory(workingDirectory); }
-        if (!String.IsNullOrEmpty(iconPath)) { link.SetIconLocation(iconPath, 0); }
-        link.SetDescription("Windows Maintenance Tool");
-
+        object shellLinkObject = null;
         try {
-            appIdSet = TrySetAppId((IPropertyStore)shellLinkObject, appId, out warning);
+            shellLinkObject = new CShellLink();
+            IShellLinkW link = (IShellLinkW)shellLinkObject;
+            link.SetPath(targetPath);
+            if (!String.IsNullOrEmpty(arguments)) { link.SetArguments(arguments); }
+            if (!String.IsNullOrEmpty(workingDirectory)) { link.SetWorkingDirectory(workingDirectory); }
+            if (!String.IsNullOrEmpty(iconPath)) { link.SetIconLocation(iconPath, 0); }
+            link.SetDescription("Windows Maintenance Tool");
+
+            // The AppUserModelID has to be written through IID_IPropertyStore.
+            // Querying IID_IPropertyBag (the old GUID) throws on the cast and
+            // silently leaves the shortcut without an ID, which makes the shell
+            // treat WMT as an unregistered app and label it "Windows PowerShell".
+            try {
+                appIdSet = TrySetAppId((IPropertyStore)shellLinkObject, appId, out warning);
+            }
+            catch (Exception ex) {
+                warning = ex.Message;
+            }
+
+            IPersistFile file = (IPersistFile)shellLinkObject;
+            file.Save(shortcutPath, true);
         }
         catch (Exception ex) {
             warning = ex.Message;
         }
-
-        IPersistFile file = (IPersistFile)shellLinkObject;
-        file.Save(shortcutPath, true);
+        finally {
+            // Release the shell link: IPersistFile keeps the .lnk open, and a
+            // locked shortcut cannot be rewritten by the next WMT start.
+            if (shellLinkObject != null) {
+                try { Marshal.ReleaseComObject(shellLinkObject); } catch {}
+            }
+        }
 
         if (!appIdSet) {
+            IPropertyStore shortcutFileStore = null;
             try {
-                Guid propertyStoreGuid = new Guid("00000138-0000-0000-C000-000000000046");
-                IPropertyStore shortcutFileStore;
+                Guid propertyStoreGuid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
                 SHGetPropertyStoreFromParsingName(shortcutPath, IntPtr.Zero, GPS_READWRITE, ref propertyStoreGuid, out shortcutFileStore);
                 string secondaryWarning;
                 if (TrySetAppId(shortcutFileStore, appId, out secondaryWarning)) {
@@ -15638,6 +15701,40 @@ public static class DesktopToastShortcut {
             }
             catch (Exception ex) {
                 warning = ex.Message;
+            }
+            finally {
+                // The property store keeps the .lnk open; release it so the
+                // next WMT start can rewrite the shortcut.
+                if (shortcutFileStore != null) {
+                    try { Marshal.ReleaseComObject(shortcutFileStore); } catch {}
+                }
+            }
+        }
+
+        if (appIdSet) {
+            // Read the ID back. A shortcut that saved without it would be
+            // registered under an auto-generated ID, and the shell would label
+            // WMT with the host image name again.
+            IPropertyStore readStore = null;
+            try {
+                Guid readGuid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+                // Opened read-only on purpose: a read/write property store keeps
+                // the .lnk locked and the next WMT start could not rewrite it.
+                SHGetPropertyStoreFromParsingName(shortcutPath, IntPtr.Zero, 0x00000000, ref readGuid, out readStore);
+                string readBack;
+                if (!TryGetAppId(readStore, appId, out readBack)) {
+                    appIdSet = false;
+                    warning = "The Start Menu shortcut did not keep the AppUserModelID.";
+                }
+            }
+            catch (Exception ex) {
+                appIdSet = false;
+                warning = ex.Message;
+            }
+            finally {
+                if (readStore != null) {
+                    try { Marshal.ReleaseComObject(readStore); } catch {}
+                }
             }
         }
 
@@ -15655,18 +15752,38 @@ public static class DesktopToastShortcut {
         return $false
     }
 
-    $shortcutResult = [WmtNotifications.DesktopToastShortcut]::EnsureShortcut(
-        "Windows Maintenance Tool",
-        $script:WmtNotificationAppId,
-        $launch.TargetPath,
-        $launch.Arguments,
-        $launch.WorkingDirectory,
-        $launch.IconPath
-    )
+    # A WMT instance that is still shutting down can hold the shortcut file
+    # open, so the write is retried for a moment before giving up.
+    $shortcutResult = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            $shortcutResult = [WmtNotifications.DesktopToastShortcut]::EnsureShortcut(
+                "Windows Maintenance Tool",
+                $script:WmtAppUserModelId,
+                $launch.TargetPath,
+                $launch.Arguments,
+                $launch.WorkingDirectory,
+                $launch.IconPath
+            )
+        }
+        catch { $shortcutResult = $null }
 
-    if (-not $shortcutResult.AppIdSet) {
+        if ($shortcutResult -and $shortcutResult.AppIdSet) { break }
+        if ($attempt -lt 5) { Start-Sleep -Milliseconds 500 }
+    }
+
+    if (-not ($shortcutResult -and $shortcutResult.AppIdSet)) {
         # Non-fatal on some Windows/PowerShell COM combinations. The tray balloon path
         # still produces a native Windows notification, so keep startup logs clean.
+        # The missing shortcut does mean the shell cannot resolve WMT's
+        # AppUserModelID and may label the process "Windows PowerShell".
+        $detail = if ($shortcutResult -and $shortcutResult.Warning) { $shortcutResult.Warning } else { "the shortcut could not be written" }
+        try { Write-GuiLog "[Startup] The WMT shortcut could not be registered ($detail). Task Manager may label WMT as 'Windows PowerShell'." } catch {}
+        $script:WmtNativeToastUnavailable = $true
+        return $false
+    }
+
+    if (-not $toastApiAvailable) {
         $script:WmtNativeToastUnavailable = $true
         return $false
     }
@@ -82145,9 +82262,10 @@ $script:preloadDeferTimer.Start()
 [System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
     [System.Windows.Threading.DispatcherPriority]::Background,
     [Action] {
-        if (Get-WmtUpdateNotificationsEnabled -Settings $settings) {
-            [void](Initialize-WmtNativeToastSupport)
-        }
+        # The Start Menu shortcut that carries WMT's AppUserModelID is what
+        # lets the shell label the process, so it is registered even when
+        # update notifications are turned off. The call is idempotent.
+        [void](Initialize-WmtNativeToastSupport)
         if (-not (Get-WmtDisableBackgroundJobs -Settings $settings)) {
             if (-not (Get-WmtUpdateScansDisabled -Settings $settings)) {
                 Start-WmtUpdateAutoScanTimer -ResetNextRun
