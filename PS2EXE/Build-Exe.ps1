@@ -268,8 +268,9 @@ $minifiedInput = Remove-WmtCommentsFromScript -Path $resolvedInput
 $stagingOutput = Join-Path $outputDirectory (
     "{0}.build-{1}.exe" -f [System.IO.Path]::GetFileNameWithoutExtension($resolvedOutput), [System.Guid]::NewGuid().ToString("N")
 )
-# The build intentionally does not pass -LongPaths: PS2EXE turns that switch
-# into a sidecar <exe>.config, and the compiled EXE is shipped as one file.
+# PS2EXE writes the .NET long-path switches to <exe>.config. The manifest
+# alone is not enough for .NET Framework to accept paths over 260, so the
+# config must stay beside the EXE and ship with releases.
 $stagingConfig = $stagingOutput + ".config"
 $resolvedConfig = $resolvedOutput + ".config"
 
@@ -283,6 +284,7 @@ try {
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "STA"
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "RequireAdmin"
     Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "DPIAware"
+    Add-WmtPS2EXESwitch -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "LongPaths"
 
     Add-WmtPS2EXEValue -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "IconFile" -Value $resolvedIcon
     Add-WmtPS2EXEValue -Arguments $invokeArguments -AvailableParameters $availableParameters -Name "Title" -Value "Windows Maintenance Tool"
@@ -308,8 +310,14 @@ try {
         throw "Build produced an empty EXE: $stagingOutput"
     }
 
-    if (Test-Path -LiteralPath $stagingConfig -PathType Leaf) {
-        throw "PS2EXE generated an unexpected config file: $stagingConfig"
+    if (-not (Test-Path -LiteralPath $stagingConfig -PathType Leaf)) {
+        throw "PS2EXE did not generate the long-path config file: $stagingConfig"
+    }
+
+    $stagingConfigText = Get-Content -LiteralPath $stagingConfig -Raw
+    if ($stagingConfigText -notmatch 'Switch\.System\.IO\.UseLegacyPathHandling=false' -or
+        $stagingConfigText -notmatch 'Switch\.System\.IO\.BlockLongPaths=false') {
+        throw "PS2EXE generated a config without the long-path AppContext switches: $stagingConfig"
     }
 
     $stagedVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stagingOutput).FileVersion
@@ -327,10 +335,9 @@ try {
         Move-Item -LiteralPath $stagingOutput -Destination $resolvedOutput
     }
 
-    # Remove a config left by an older build that still passed -LongPaths.
-    if (Test-Path -LiteralPath $resolvedConfig -PathType Leaf) {
-        Remove-Item -LiteralPath $resolvedConfig -Force
-    }
+    # Install the config produced for this build. Move-Item -Force replaces a
+    # config left by an older build instead of leaving the two out of sync.
+    Move-Item -LiteralPath $stagingConfig -Destination $resolvedConfig -Force
 
     # Remove a WMT.ico sidecar left by an older build. The icon is embedded in
     # the EXE and is not shipped next to it.

@@ -145,6 +145,10 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
               throw "Expected build output was not created: $exe"
           }
+          $config = ".\\dist\\WindowsMaintenanceTool.exe.config"
+          if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
+              throw "Expected long-path config was not created: $config"
+          }
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  WindowsMaintenanceTool.exe" | Set-Content -LiteralPath ".\\dist\\WindowsMaintenanceTool.exe.sha256" -Encoding ascii
           "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -223,6 +227,7 @@ jobs:
           Build run: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
 
           The EXE, SHA-256 checksum and Sigstore provenance bundle are all from this build.
+          Keep WindowsMaintenanceTool.exe.config beside the EXE; it enables paths longer than 260 characters.
           Verify: gh attestation verify .\WindowsMaintenanceTool.exe --repo $env:GITHUB_REPOSITORY --bundle .\WindowsMaintenanceTool.exe.sigstore.json --source-digest $env:GITHUB_SHA
 
           This rolling preview is not Authenticode-signed and is not submitted to WinGet or Chocolatey.
@@ -230,10 +235,11 @@ jobs:
           $notesPath = ".\dist\rolling-release-notes.md"
           $notes | Set-Content -LiteralPath $notesPath -Encoding utf8
 
-          # The compiled EXE carries its icon in its own resources, so no
-          # WMT.ico sidecar is shipped beside it.
+          # The compiled EXE embeds its icon. The .config carries the .NET
+          # long-path switches and must stay beside the EXE.
           $assets = @(
               ".\dist\WindowsMaintenanceTool.exe",
+              ".\dist\WindowsMaintenanceTool.exe.config",
               ".\dist\WindowsMaintenanceTool.exe.sha256",
               ".\dist\WindowsMaintenanceTool.exe.sigstore.json",
               ".\WMT-GUI.ps1"
@@ -299,10 +305,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          # The compiled EXE carries its icon in its own resources, so no
-          # WMT.ico sidecar is shipped beside it.
+          # The compiled EXE embeds its icon. The .config carries the .NET
+          # long-path switches and must stay beside the EXE.
           $assets = @(
               ".\dist\WindowsMaintenanceTool.exe",
+              ".\dist\WindowsMaintenanceTool.exe.config",
               ".\dist\WindowsMaintenanceTool.exe.sha256",
               ".\dist\WindowsMaintenanceTool.exe.sigstore.json",
               ".\WMT-GUI.ps1"
@@ -348,7 +355,7 @@ jobs:
               "--target", $env:GITHUB_SHA,
               "--title", "Windows Maintenance Tool $env:RELEASE_TAG",
               "--generate-notes",
-              "--notes", "This release is not Authenticode-signed. Verify its provenance with the instructions at https://github.com/$env:GITHUB_REPOSITORY#verify-release-provenance-sigstore--github-attestations"
+              "--notes", "This release is not Authenticode-signed. Keep WindowsMaintenanceTool.exe.config beside the EXE; it enables long-path support. Verify its provenance with the instructions at https://github.com/$env:GITHUB_REPOSITORY#verify-release-provenance-sigstore--github-attestations"
           )
           if ($env:PRERELEASE -eq "true") {
               $args += "--prerelease"
