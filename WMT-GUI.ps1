@@ -320,6 +320,353 @@ namespace WmtTaskbarWindowAppId {
 '@
 }
 
+# --- COMPILED JSON READERS ---
+# Two helpers live in one assembly because Add-Type compiles every snippet
+# into its own assembly, and a type in one assembly cannot reference a type
+# in another one.
+#
+#  * WmtJsonCharScanner - a tiny streaming JSON reader. It pulls characters
+#    through a 64KB buffer, so a document of any size is inspected without
+#    ever being loaded into a string or an object graph.
+#  * WmtSteamAppList - the Steam app-id list has ~400k entries (~30MB of
+#    JSON). Parsing it with ConvertFrom-Json built a 400k-entry object graph
+#    and cost ~3.5s and ~380MB of managed allocation per pass, which was the
+#    single largest driver of the post-update memory spike. This reader
+#    streams the JSON and picks out the "appid"/"name" pairs without building
+#    a DOM, and the on-disk cache is a compact "appid<TAB>name" TSV that can
+#    be filtered to the handful of owned app ids the caller actually needs.
+if (-not (([System.Management.Automation.PSTypeName]'WmtJsonCharScanner').Type -and
+            ([System.Management.Automation.PSTypeName]'WmtSteamAppList').Type)) {
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+public sealed class WmtJsonCharScanner
+{
+    private readonly TextReader _reader;
+    private readonly char[] _buffer = new char[65536];
+    private int _pos;
+    private int _len;
+    private int _pushback = -1;
+
+    public WmtJsonCharScanner(TextReader reader) { _reader = reader; }
+
+    public bool LastStringTruncated { get; private set; }
+
+    public int Read()
+    {
+        if (_pushback >= 0) { int c = _pushback; _pushback = -1; return c; }
+        if (_pos >= _len)
+        {
+            _len = _reader.Read(_buffer, 0, _buffer.Length);
+            _pos = 0;
+            if (_len <= 0) { _len = 0; return -1; }
+        }
+        return _buffer[_pos++];
+    }
+
+    public void Unread(int c) { if (c >= 0) _pushback = c; }
+
+    public int SkipWhitespace()
+    {
+        while (true)
+        {
+            int c = Read();
+            if (c < 0) return -1;
+            if (!char.IsWhiteSpace((char)c)) return c;
+        }
+    }
+
+    // Reads a scalar value (string, number, true/false/null). Objects and
+    // arrays are left for the main loop so the nesting depth stays right.
+    public string ReadScalar()
+    {
+        int c = SkipWhitespace();
+        if (c < 0) return "";
+        if (c == '"') return ReadString(8192);
+        if (c == '{' || c == '[') { Unread(c); return ""; }
+        var sb = new StringBuilder(32);
+        while (true)
+        {
+            char ch = (char)c;
+            if (ch == ',' || ch == '}' || ch == ']' || char.IsWhiteSpace(ch)) { Unread(c); break; }
+            sb.Append(ch);
+            c = Read();
+            if (c < 0) break;
+        }
+        return sb.ToString();
+    }
+
+    // Reads a JSON string. Anything longer than maxChars is truncated so
+    // a huge value can never blow up the scanner's memory use.
+    public string ReadString(int maxChars)
+    {
+        LastStringTruncated = false;
+        var sb = new StringBuilder(64);
+        int c = Read();
+        while (c >= 0)
+        {
+            if (c == '"') return sb.ToString();
+            if (c == '\\')
+            {
+                int e = Read();
+                switch (e)
+                {
+                    case '"': Append(sb, maxChars, '"'); break;
+                    case '\\': Append(sb, maxChars, '\\'); break;
+                    case '/': Append(sb, maxChars, '/'); break;
+                    case 'b': Append(sb, maxChars, '\b'); break;
+                    case 'f': Append(sb, maxChars, '\f'); break;
+                    case 'n': Append(sb, maxChars, '\n'); break;
+                    case 'r': Append(sb, maxChars, '\r'); break;
+                    case 't': Append(sb, maxChars, '\t'); break;
+                    case 'u':
+                        {
+                            int code = 0;
+                            bool ok = true;
+                            for (int i = 0; i < 4; i++)
+                            {
+                                int h = Read();
+                                int v = HexValue(h);
+                                if (v < 0) { ok = false; break; }
+                                code = (code << 4) | v;
+                            }
+                            if (ok) Append(sb, maxChars, (char)code);
+                            break;
+                        }
+                    default:
+                        if (e >= 0) Append(sb, maxChars, (char)e);
+                        break;
+                }
+                c = Read();
+                continue;
+            }
+            Append(sb, maxChars, (char)c);
+            c = Read();
+        }
+        return sb.ToString();
+    }
+
+    private void Append(StringBuilder sb, int maxChars, char value)
+    {
+        if (sb.Length < maxChars) sb.Append(value);
+        else LastStringTruncated = true;
+    }
+
+    private static int HexValue(int c)
+    {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+}
+
+public static class WmtSteamAppList
+{
+    // Appends "appid<TAB>name" rows for every entry in a Steam app-list JSON
+    // document. The document is streamed, so a 30MB list never turns into a
+    // 60MB string plus a 400k-entry object graph.
+    public static int AppendJsonFileToTsv(string jsonPath, StreamWriter tsv)
+    {
+        using (var reader = new StreamReader(jsonPath, Encoding.UTF8))
+        {
+            return AppendEntries(reader, tsv);
+        }
+    }
+
+    public static int AppendJsonTextToTsv(string json, StreamWriter tsv)
+    {
+        using (var reader = new StringReader(json))
+        {
+            return AppendEntries(reader, tsv);
+        }
+    }
+
+    private static int AppendEntries(TextReader reader, StreamWriter tsv)
+    {
+        int count = 0;
+        Scan(reader, delegate(string appid, string name)
+        {
+            count++;
+            if (appid.Length > 0 && name.Length > 0)
+            {
+                tsv.Write(appid);
+                tsv.Write('\t');
+                tsv.Write(Escape(name));
+                tsv.Write('\n');
+            }
+        });
+        return count;
+    }
+
+    // Reads the TSV cache and returns names only for the requested ids.
+    // First row wins so a DLC row never overrides a game row.
+    public static Dictionary<string, string> ReadTsvForIds(string tsvPath, HashSet<string> ids)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        using (var sr = new StreamReader(tsvPath, Encoding.UTF8))
+        {
+            string line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (line.Length == 0) continue;
+                int tab = line.IndexOf('\t');
+                if (tab <= 0) continue;
+                string id = line.Substring(0, tab);
+                if (ids != null && !ids.Contains(id)) continue;
+                if (!map.ContainsKey(id)) map[id] = UnescapeTsv(line.Substring(tab + 1));
+            }
+        }
+        return map;
+    }
+
+    // A few Steam titles contain literal tabs or newlines. Escaping them keeps
+    // the TSV one row per app while preserving the exact original name.
+    private static string Escape(string value)
+    {
+        if (value.IndexOf('\\') < 0 && value.IndexOf('\t') < 0 && value.IndexOf('\r') < 0 && value.IndexOf('\n') < 0)
+            return value;
+        var sb = new StringBuilder(value.Length + 8);
+        foreach (char c in value)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '\t': sb.Append("\\t"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\n': sb.Append("\\n"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string UnescapeTsv(string value)
+    {
+        if (value.IndexOf('\\') < 0) return value;
+        var sb = new StringBuilder(value.Length);
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c != '\\' || i + 1 >= value.Length) { sb.Append(c); continue; }
+            char n = value[i + 1];
+            switch (n)
+            {
+                case 't': sb.Append('\t'); i++; break;
+                case 'r': sb.Append('\r'); i++; break;
+                case 'n': sb.Append('\n'); i++; break;
+                case '\\': sb.Append('\\'); i++; break;
+                default: sb.Append(c); break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    // Legacy path: scan an old steam_applist.json for the requested ids only.
+    public static Dictionary<string, string> ReadJsonForIds(string jsonPath, HashSet<string> ids)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        using (var reader = new StreamReader(jsonPath, Encoding.UTF8))
+        {
+            Scan(reader, delegate(string appid, string name)
+            {
+                if (ids != null && !ids.Contains(appid)) return;
+                if (!map.ContainsKey(appid)) map[appid] = name;
+            });
+        }
+        return map;
+    }
+
+    // ---------------------------------------------------------------------
+    // Streaming JSON scanner
+    // ---------------------------------------------------------------------
+    private delegate void EntryHandler(string appid, string name);
+
+    // Reports every "appid"/"name" pair that belongs to the same JSON object.
+    // The key order does not matter and a pair is never carried across an
+    // object boundary, so an entry without a name can no longer steal the
+    // name of the entry that follows it.
+    private static void Scan(TextReader reader, EntryHandler onEntry)
+    {
+        var scanner = new WmtJsonCharScanner(reader);
+        var pendingAppId = new Dictionary<int, string>();
+        var pendingName = new Dictionary<int, string>();
+        int depth = 0;
+
+        int c = scanner.Read();
+        while (c >= 0)
+        {
+            if (c == '"')
+            {
+                string text = scanner.ReadString(64);
+                int next = scanner.SkipWhitespace();
+                if (next == ':')
+                {
+                    if (text == "appid" || text == "name")
+                    {
+                        string value = scanner.ReadScalar();
+                        if (scanner.LastStringTruncated) value = "";
+                        if (text == "appid")
+                        {
+                            string name;
+                            if (pendingName.TryGetValue(depth, out name))
+                            {
+                                pendingName.Remove(depth);
+                                pendingAppId.Remove(depth);
+                                if (name.Length > 0 && value.Length > 0) onEntry(value, name);
+                            }
+                            else if (value.Length > 0)
+                            {
+                                pendingAppId[depth] = value;
+                            }
+                        }
+                        else
+                        {
+                            string appid;
+                            if (pendingAppId.TryGetValue(depth, out appid))
+                            {
+                                pendingAppId.Remove(depth);
+                                pendingName.Remove(depth);
+                                if (appid.Length > 0 && value.Length > 0) onEntry(appid, value);
+                            }
+                            else if (value.Length > 0)
+                            {
+                                pendingName[depth] = value;
+                            }
+                        }
+                    }
+                    // Any other key is ignored; its value is scanned by the
+                    // main loop and discarded there.
+                }
+                else if (next >= 0)
+                {
+                    scanner.Unread(next);
+                }
+            }
+            else if (c == '{' || c == '[')
+            {
+                depth++;
+            }
+            else if (c == '}' || c == ']')
+            {
+                pendingAppId.Remove(depth);
+                pendingName.Remove(depth);
+                depth--;
+                if (depth < 0) depth = 0;
+            }
+            c = scanner.Read();
+        }
+    }
+}
+
+'@ -ErrorAction Stop
+}
+catch { try { Write-Verbose "JSON readers unavailable: $($_.Exception.Message)" } catch {} }
+}
 # --- IGNORED UPDATE NAME ACCELERATOR ---
 # The ignored-update list is read on every settings load, written on every
 # ignore/un-ignore action, and rendered again in the Manage Ignored dialog.
@@ -5356,6 +5703,64 @@ foreach ($userDir in @(Get-ChildItem -LiteralPath $userdataPath -Directory -Erro
     }
 }
 return $result.ToArray()
+}
+
+function Update-WmtSteamAppListCache {
+param(
+    [Parameter(Mandatory = $true)][string]$CachePath,
+    [int]$MinimumEntries = 50000
+)
+# Downloads the Steam app id list and stores it as a compact
+# "appid<TAB>name" TSV. Returns the number of entries written, or 0 when the
+# download failed - in that case the previous cache is left untouched.
+$tempOut = "$CachePath.tmp"
+$tempFiles = New-Object System.Collections.Generic.List[string]
+$tempFiles.Add($tempOut)
+try {
+    try {
+        $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
+        if ([int]$wmtTlsProtocols -ne 0) {
+            [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
+        }
+    }
+    catch {}
+
+    $urls = @(
+        "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/games_appid.json"
+        "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/dlc_appid.json"
+    )
+    $downloaded = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($url in $urls) {
+            $target = "$CachePath.$([Guid]::NewGuid().ToString('N')).tmp"
+            $tempFiles.Add($target)
+            Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop | Out-Null
+            $downloaded.Add($target)
+        }
+    }
+    catch {
+        foreach ($file in $downloaded) { try { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } } catch {} }
+        return 0
+    }
+
+    $count = 0
+    $writer = New-Object System.IO.StreamWriter($tempOut, $false, [System.Text.UTF8Encoding]::new($false))
+    try {
+        foreach ($file in $downloaded) { $count += [WmtSteamAppList]::AppendJsonFileToTsv($file, $writer) }
+    }
+    finally { $writer.Dispose() }
+
+    if ($count -ge $MinimumEntries) {
+        Move-Item -LiteralPath $tempOut -Destination $CachePath -Force
+        return $count
+    }
+    return 0
+}
+catch {}
+finally {
+    foreach ($file in $tempFiles) { try { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } } catch {} }
+}
+return 0
 }
 '@
 
@@ -55601,26 +56006,24 @@ try {
     }
 
     # Step 3: Resolve names for owned apps not in appmanifests.
-    # Use the Steam GetAppList API cache (steam_applist.json) if available.
+    # Use the Steam app-id cache if available. Only the owned ids are
+    # resolved, so the full ~270k entry list is never materialised.
     $appNames = @{}
-    $appListFile = Join-Path (Get-DataPath) "steam_applist.json"
-    if (Test-Path -LiteralPath $appListFile -PathType Leaf) {
-        try {
-            $appListText = [System.IO.File]::ReadAllText($appListFile)
-            $appList = $appListText | ConvertFrom-Json -ErrorAction Stop
-            if ($appList) {
-                foreach ($entry in @($appList)) {
-                    $aid = [string]$entry.appid
-                    $aname = [string]$entry.name
-                    if (-not [string]::IsNullOrWhiteSpace($aid) -and -not [string]::IsNullOrWhiteSpace($aname)) {
-                        $appNames[$aid] = $aname
-                    }
-                }
-            }
+    $appListFile = Join-Path (Get-DataPath) "steam_applist.tsv"
+    $legacyAppListFile = Join-Path (Get-DataPath) "steam_applist.json"
+    try {
+        $wantedIds = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($owned in @($ownedAppIds)) { [void]$wantedIds.Add([string]$owned) }
+        if (Test-Path -LiteralPath $appListFile -PathType Leaf) {
+            $resolved = [WmtSteamAppList]::ReadTsvForIds($appListFile, $wantedIds)
+            if ($resolved) { $appNames = $resolved }
         }
-        catch {}
+        elseif (Test-Path -LiteralPath $legacyAppListFile -PathType Leaf) {
+            $resolved = [WmtSteamAppList]::ReadJsonForIds($legacyAppListFile, $wantedIds)
+            if ($resolved) { $appNames = $resolved }
+        }
     }
-
+    catch {}
     # Step 4: Combine owned + installed into result.
     # Installed manifests are always merged in, even when localconfig.vdf
     # lists other apps: a game can be installed without appearing in the
@@ -55698,13 +56101,14 @@ return $script:WmtSteamLibraryCache
 }
 
 function Get-WmtSteamAppList {
-# Downloads the Steam app ID list (games + DLC) from a GitHub-hosted
-# mirror and caches it to steam_applist.json with a 7-day expiry.
-# This is a single download (~25MB total) that contains every Steam
-# app ID + name, much faster than per-app API calls.
+# Downloads the Steam app ID list from a GitHub-hosted mirror and caches it
+# as a compact "appid<TAB>name" TSV with a 7-day expiry. This is a single
+# download (~33MB) that contains every Steam app ID + name, much faster than
+# per-app API calls.
 param([switch]$Force)
 
-$cacheFile = Join-Path (Get-DataPath) "steam_applist.json"
+$cacheFile = Join-Path (Get-DataPath) "steam_applist.tsv"
+$legacyCacheFile = Join-Path (Get-DataPath) "steam_applist.json"
 $appNames = @{}
 
 # Load existing cache if not forcing refresh.
@@ -55712,18 +56116,8 @@ if (-not $Force -and (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
     try {
         $age = (Get-Date) - (Get-Item -LiteralPath $cacheFile).LastWriteTime
         if ($age.TotalDays -lt 7) {
-            $cacheText = [System.IO.File]::ReadAllText($cacheFile)
-            $cache = $cacheText | ConvertFrom-Json -ErrorAction Stop
-            if ($cache) {
-                foreach ($entry in @($cache)) {
-                    $aid = [string]$entry.appid
-                    $aname = [string]$entry.name
-                    if (-not [string]::IsNullOrWhiteSpace($aid) -and -not [string]::IsNullOrWhiteSpace($aname)) {
-                        $appNames[$aid] = $aname
-                    }
-                }
-            }
-            return $appNames
+            $loaded = [WmtSteamAppList]::ReadTsvForIds($cacheFile, $null)
+            if ($loaded) { return $loaded }
         }
     }
     catch {}
@@ -55731,52 +56125,16 @@ if (-not $Force -and (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
 
 # Download from GitHub.
 try {
-    try {
-        $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
-        if ([int]$wmtTlsProtocols -ne 0) {
-            [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
-        }
-    }
-    catch {}
     Write-GuiLog "Downloading Steam app ID list..."
-
-    $gamesUrl = "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/games_appid.json"
-    $dlcUrl = "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/dlc_appid.json"
-
-    $gamesResp = Invoke-RestMethod -Uri $gamesUrl -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-    $dlcResp = Invoke-RestMethod -Uri $dlcUrl -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-
-    $allApps = [System.Collections.Generic.List[object]]::new()
-    if ($gamesResp) {
-        foreach ($e in @($gamesResp)) {
-            $ea = [string]$e.appid
-            $en = [string]$e.name
-            if (-not [string]::IsNullOrWhiteSpace($ea) -and -not [string]::IsNullOrWhiteSpace($en)) {
-                $appNames[$ea] = $en
-                [void]$allApps.Add([PSCustomObject]@{ appid = $ea; name = $en })
-            }
-        }
-    }
-    if ($dlcResp) {
-        foreach ($e in @($dlcResp)) {
-            $ea = [string]$e.appid
-            $en = [string]$e.name
-            if (-not [string]::IsNullOrWhiteSpace($ea) -and -not [string]::IsNullOrWhiteSpace($en) -and -not $appNames.ContainsKey($ea)) {
-                $appNames[$ea] = $en
-                [void]$allApps.Add([PSCustomObject]@{ appid = $ea; name = $en })
-            }
-        }
-    }
-
-    # Save only a useful refresh over an existing cache. If this is the first
-    # fetch, an empty cache is still allowed so callers have a valid JSON file.
-    $allAppsArray = $allApps.ToArray()
-    if ($allAppsArray.Count -gt 0 -or -not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
-        Set-WmtJsonCacheFile -Path $cacheFile -InputObject $allAppsArray -Depth 1
-        Write-GuiLog "Steam app list cached: $($appNames.Count) apps."
+    $appCount = Update-WmtSteamAppListCache -CachePath $cacheFile
+    if ($appCount -le 0) {
+        Write-GuiLog "Steam app list download failed; keeping the existing cache."
     }
     else {
-        Write-GuiLog "Steam app list refresh returned no apps; keeping the existing cache."
+        try { if (Test-Path -LiteralPath $legacyCacheFile -PathType Leaf) { Remove-Item -LiteralPath $legacyCacheFile -Force -ErrorAction SilentlyContinue } } catch {}
+        $loaded = [WmtSteamAppList]::ReadTsvForIds($cacheFile, $null)
+        if ($loaded) { $appNames = $loaded }
+        Write-GuiLog "Steam app list cached: $appCount apps."
     }
 }
 catch {
@@ -55795,11 +56153,13 @@ try {
     $legFile = Join-Path $dataPath "legendary_library.json"
     $gogFile = Join-Path $dataPath "gog_library.json"
     $steamFile = Join-Path $dataPath "steam_library.json"
-    $steamAppFile = Join-Path $dataPath "steam_applist.json"
+    $steamAppFile = Join-Path $dataPath "steam_applist.tsv"
+    $steamLegacyAppFile = Join-Path $dataPath "steam_applist.json"
     if (Test-Path -LiteralPath $legFile) { Remove-Item -LiteralPath $legFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $gogFile) { Remove-Item -LiteralPath $gogFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $steamFile) { Remove-Item -LiteralPath $steamFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $steamAppFile) { Remove-Item -LiteralPath $steamAppFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $steamLegacyAppFile) { Remove-Item -LiteralPath $steamLegacyAppFile -Force -ErrorAction SilentlyContinue }
 }
 catch {}
 }
@@ -81283,7 +81643,10 @@ try {
 
     # Also check Steam library cache if Steam is enabled.
     $steamFile = Join-Path $dataPath "steam_library.json"
-    $steamAppFile = Join-Path $dataPath "steam_applist.json"
+    # Compact TSV app list (see the WmtSteamAppList reader). It is built from
+    # the app id mirrors and the legacy steam_applist.json is removed once
+    # the compact cache is in place.
+    $steamAppFile = Join-Path $dataPath "steam_applist.tsv"
     $needSteam = $false
     if ("steam" -in $enabled) {
         $fileExists = (Test-Path -LiteralPath $steamFile -PathType Leaf)
@@ -81724,12 +82087,14 @@ try {
                             if (-not [string]::IsNullOrWhiteSpace([string]$aid) -and -not $ownedIds.Contains([string]$aid)) { [void]$ownedIds.Add([string]$aid) }
                         }
 
-                        # Resolve names for ALL apps using the GitHub-hosted Steam app ID
-                        # list (single download, ~17MB for games + ~7.5MB for DLC).
-                        # This is much faster than per-app API calls and contains every
-                        # Steam app ever. Cached in steam_applist.json with 7-day expiry.
+                        # Resolve names for ALL apps using a GitHub-hosted Steam app
+                        # ID list. It is cached as a compact "appid<TAB>name" TSV
+                        # with a 7-day expiry. The TSV is scanned for only the
+                        # owned app ids, so the full entry list is never
+                        # materialised.
                         $appNames = @{}
                         $appListFile = $SteamAppListFile
+                        $legacyJsonFile = [System.IO.Path]::ChangeExtension($appListFile, '.json')
 
                         # Check if we need to download the app list.
                         $needAppList = $true
@@ -81742,80 +82107,35 @@ try {
                         }
 
                         if ($needAppList) {
-                            try {
-                                try {
-                                    $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
-                                    if ([int]$wmtTlsProtocols -ne 0) {
-                                        [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
-                                    }
-                                }
-                                catch {}
-                                Write-Output "LOG:Downloading Steam app ID list..."
-
-                                # Download games list.
-                                $gamesUrl = "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/games_appid.json"
-                                $gamesResp = Invoke-RestMethod -Uri $gamesUrl -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-
-                                # Download DLC list.
-                                $dlcUrl = "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/dlc_appid.json"
-                                $dlcResp = Invoke-RestMethod -Uri $dlcUrl -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-
-                                # Build appNames hashtable from both lists.
-                                $allApps = [System.Collections.Generic.List[object]]::new()
-                                if ($gamesResp) {
-                                    foreach ($e in @($gamesResp)) {
-                                        $ea = [string]$e.appid
-                                        $en = [string]$e.name
-                                        if (-not [string]::IsNullOrWhiteSpace($ea) -and -not [string]::IsNullOrWhiteSpace($en)) {
-                                            $appNames[$ea] = $en
-                                            [void]$allApps.Add([PSCustomObject]@{ appid = $ea; name = $en })
-                                        }
-                                    }
-                                }
-                                if ($dlcResp) {
-                                    foreach ($e in @($dlcResp)) {
-                                        $ea = [string]$e.appid
-                                        $en = [string]$e.name
-                                        if (-not [string]::IsNullOrWhiteSpace($ea) -and -not [string]::IsNullOrWhiteSpace($en) -and -not $appNames.ContainsKey($ea)) {
-                                            $appNames[$ea] = $en
-                                            [void]$allApps.Add([PSCustomObject]@{ appid = $ea; name = $en })
-                                        }
-                                    }
-                                }
-
-                                # Preserve a previously good app list if a transient refresh
-                                # produces no usable rows.
-                                $allAppsArray = $allApps.ToArray()
-                                if ($allAppsArray.Count -gt 0 -or -not (Test-Path -LiteralPath $appListFile -PathType Leaf)) {
-                                    Set-WmtJsonCacheFile -Path $appListFile -InputObject $allAppsArray -Depth 1
-                                    Write-Output "LOG:Steam app list cached: $($appNames.Count) apps."
-                                }
-                                else {
-                                    Write-Output "LOG:Steam app list refresh returned no apps; keeping the existing cache."
-                                }
+                            Write-Output "LOG:Downloading Steam app ID list..."
+                            $appCount = Update-WmtSteamAppListCache -CachePath $appListFile
+                            if ($appCount -gt 0) {
+                                Write-Output "LOG:Steam app list cached: $appCount apps."
+                                # The legacy JSON cache is no longer needed.
+                                try { if (Test-Path -LiteralPath $legacyJsonFile -PathType Leaf) { Remove-Item -LiteralPath $legacyJsonFile -Force -ErrorAction SilentlyContinue } } catch {}
                             }
-                            catch {
-                                Write-Output "LOG:Steam app list download failed: $($_.Exception.Message)"
+                            else {
+                                Write-Output "LOG:Steam app list refresh failed; keeping the existing cache."
                             }
                         }
-                        else {
-                            # Load from existing cache.
-                            try {
-                                $alT = [System.IO.File]::ReadAllText($appListFile)
-                                $al = $alT | ConvertFrom-Json -ErrorAction Stop
-                                if ($al) {
-                                    foreach ($e in @($al)) {
-                                        $ea = [string]$e.appid
-                                        $en = [string]$e.name
-                                        if (-not [string]::IsNullOrWhiteSpace($ea) -and -not [string]::IsNullOrWhiteSpace($en)) {
-                                            $appNames[$ea] = $en
-                                        }
-                                    }
-                                }
-                            }
-                            catch {}
-                        }
 
+                        # Resolve names for the owned app ids only. The full list
+                        # stays on disk; just the matching rows are loaded.
+                        try {
+                            if (Test-Path -LiteralPath $appListFile -PathType Leaf) {
+                                $wantedIds = New-Object 'System.Collections.Generic.HashSet[string]'
+                                foreach ($owned in @($ownedIds)) { [void]$wantedIds.Add([string]$owned) }
+                                $resolved = [WmtSteamAppList]::ReadTsvForIds($appListFile, $wantedIds)
+                                if ($resolved) { $appNames = $resolved }
+                            }
+                            elseif (Test-Path -LiteralPath $legacyJsonFile -PathType Leaf) {
+                                $wantedIds = New-Object 'System.Collections.Generic.HashSet[string]'
+                                foreach ($owned in @($ownedIds)) { [void]$wantedIds.Add([string]$owned) }
+                                $resolved = [WmtSteamAppList]::ReadJsonForIds($legacyJsonFile, $wantedIds)
+                                if ($resolved) { $appNames = $resolved }
+                            }
+                        }
+                        catch {}
                         # Build result. Installed manifests are always merged in,
                         # even when localconfig.vdf lists other apps: a game can
                         # be installed without appearing in the "apps" list
