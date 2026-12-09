@@ -320,6 +320,23 @@ namespace WmtTaskbarWindowAppId {
 '@
 }
 
+# --- WORKING SET HELPER ---
+# Compiled during startup so the first memory trim does not pay the C#
+# compile cost on the UI thread.
+try {
+    if (-not ("WmtMemoryNative" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WmtMemoryNative {
+[DllImport("psapi.dll")]
+public static extern bool EmptyWorkingSet(IntPtr hProcess);
+}
+'@ -ErrorAction Stop
+    }
+}
+catch {}
+
 # --- COMPILED JSON READERS ---
 # Three helpers live in one assembly because Add-Type compiles every snippet
 # into its own assembly, and a type in one assembly cannot reference a type
@@ -15249,6 +15266,28 @@ public static extern bool EmptyWorkingSet(IntPtr hProcess);
     finally { try { if ($trimProcess) { $trimProcess.Dispose() } } catch {} }
 }
 catch {}
+}
+
+function Test-WmtSafeToTrimWorkingSet {
+# Releasing the working set costs a short pause when the pages are faulted
+# back in, so it must not run while the user is working in WMT. The desktop
+# as a whole is not a usable signal (the user may be busy in another
+# application while WMT sits idle), so the activity of WMT's own window is
+# tracked instead: WMT counts as idle when the window is not in the
+# foreground, or when the user has not touched it for a moment.
+try {
+    $mainWindow = $null
+    if ($script:WmtApplication) { $mainWindow = $script:WmtApplication.MainWindow }
+    if (-not $mainWindow) { $mainWindow = $script:WmtMainWindow }
+    if (-not $mainWindow) { return $true }
+    if (-not $mainWindow.IsVisible) { return $true }
+    if (-not $mainWindow.IsActive) { return $true }
+    $lastInput = $script:WmtLastWindowInputUtc
+    if ($lastInput -and ([DateTime]::UtcNow - $lastInput).TotalSeconds -ge 20) { return $true }
+}
+catch { return $true }
+
+return $false
 }
 
 function Invoke-WmtMemoryTrim {
@@ -41296,6 +41335,28 @@ $ErrorActionPreference = 'SilentlyContinue'
 $script:LogBox = $window.FindName("LogBox")
 $script:WmtControlCache = @{}
 
+# --- window activity tracking ---
+# The memory trim releases the working set, which costs a short pause when the
+# pages are faulted back in, so it must not run while the user is working in
+# WMT. Track the last interaction with this window instead of the desktop as a
+# whole: the desktop may be busy in another application, which does not make
+# WMT busy.
+$script:WmtMainWindow = $window
+$script:WmtLastWindowInputUtc = [DateTime]::UtcNow
+try {
+    $wmtMouseHandler = [System.Windows.Input.MouseEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtMouseButtonHandler = [System.Windows.Input.MouseButtonEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtKeyHandler = [System.Windows.Input.KeyEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtWheelHandler = [System.Windows.Input.MouseWheelEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $window.Add_MouseMove($wmtMouseHandler)
+    $window.Add_MouseDown($wmtMouseButtonHandler)
+    $window.Add_MouseUp($wmtMouseButtonHandler)
+    $window.Add_MouseWheel($wmtWheelHandler)
+    $window.Add_KeyDown($wmtKeyHandler)
+    $window.Add_KeyUp($wmtKeyHandler)
+}
+catch {}
+
 function Get-Ctrl {
 param([string]$Name)
 if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
@@ -60436,6 +60497,57 @@ $script:WmtPeriodicMemoryTrimTimer.Add_Tick({
     try { $script:WmtPeriodicMemoryTrimTimer.Start() } catch {}
 })
 $script:WmtPeriodicMemoryTrimTimer.Start()
+
+# Idle working-set trim - runs more often than the heavy periodic trim above
+# so WMT gives memory back while it is simply sitting on a tab. The parsed
+# script itself and the pooled runspace session states are never touched
+# again after startup, but their pages stay resident in the working set
+# until they are released; that alone kept the idle footprint pinned at
+# ~200MB. Dropping the pages is only safe while the user is not working in
+# WMT, so the trim waits until WMT's own window has been idle for a moment
+# (or lost the foreground) and is skipped entirely while a scan or load is
+# running.
+$script:WmtIdleWorkingSetTrimTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:WmtIdleWorkingSetTrimTimer.Interval = [TimeSpan]::FromSeconds(60)
+$script:WmtIdleWorkingSetTrimTimer.Add_Tick({
+    try { $script:WmtIdleWorkingSetTrimTimer.Stop() } catch {}
+    try {
+        if (-not $script:WmtHiddenToTray) {
+            $trimBusy = $false
+            if ($script:ScanTimer -and $script:ScanTimer.IsEnabled) { $trimBusy = $true }
+            if (Test-WmtUiPollOperation -Name "LibraryScan") { $trimBusy = $true }
+            if ($script:WmtLibraryCacheRunspace) { $trimBusy = $true }
+            if ($script:WmtRegistryCleanupActive -or ($script:WmtRegistryCleanupTimer -and $script:WmtRegistryCleanupTimer.IsEnabled)) { $trimBusy = $true }
+            if ($script:FirewallLoadInProgress -or $script:DriverLoadInProgress) { $trimBusy = $true }
+            if (Test-WmtMyDevicePreloadBusy) { $trimBusy = $true }
+
+            if (-not $trimBusy -and (Test-WmtSafeToTrimWorkingSet)) {
+                $trimProc = $null
+                try {
+                    $trimProc = [System.Diagnostics.Process]::GetCurrentProcess()
+                    $trimProc.Refresh()
+                    if ($trimProc.WorkingSet64 -ge 160MB) {
+                        $before = $trimProc.WorkingSet64
+                        Invoke-WmtGcTrim
+                        $trimProc.Refresh()
+                        if ($script:WmtDebug) {
+                            Write-GuiLog ("[Memory] Idle trim released the working set: {0:N0} MB -> {1:N0} MB." -f ($before / 1MB), ($trimProc.WorkingSet64 / 1MB))
+                        }
+                    }
+                }
+                catch {}
+                finally {
+                    if ($trimProc) {
+                        try { $trimProc.Dispose() } catch {}
+                    }
+                }
+            }
+        }
+    }
+    catch {}
+    try { $script:WmtIdleWorkingSetTrimTimer.Start() } catch {}
+})
+$script:WmtIdleWorkingSetTrimTimer.Start()
 
 function Start-WmtDeferredWingetScan {
     # Starts the winget scanner that was held back for the source refresh, inside the scan that is
