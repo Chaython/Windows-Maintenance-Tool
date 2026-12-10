@@ -81236,15 +81236,29 @@ if ($btnToggleMemCompress) {
 $btnToggleMemCompress.Add_Click({
         $mma = Get-MMAgent
         if ($mma -and $null -ne $mma.MemoryCompression) {
-            $nextCompression = -not [bool]$mma.MemoryCompression
             if ([bool]$mma.MemoryCompression) {
                 Invoke-UiCommand { Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; Write-GuiLog "Memory compression disabled." } "Disabling memory compression..."
             }
             else {
                 Invoke-UiCommand { Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; Write-GuiLog "Memory compression enabled." } "Enabling memory compression..."
             }
-            Set-WmtTweakNonRegCacheValue "MMAgentMemoryCompression" $nextCompression
-            Update-WmtTweakToggle $btnToggleMemCompress $nextCompression "Disable Mem Compression" "Enable Mem Compression"
+            # Invoke-UiCommand runs synchronously here, but the MMAgent cmdlets can
+            # fail without throwing. Cache and render the state Windows reports,
+            # not the state that was requested.
+            $actualCompression = $null
+            try {
+                $mmaAfter = Get-MMAgent -ErrorAction SilentlyContinue
+                if ($mmaAfter -and $null -ne $mmaAfter.MemoryCompression) { $actualCompression = [bool]$mmaAfter.MemoryCompression }
+            }
+            catch {}
+            if ($null -eq $actualCompression) {
+                Set-WmtTweakNonRegCacheValue "MMAgentMemoryCompression" $null
+                Set-WmtTweakUnknownState "btnToggleMemCompress" "Unknown" "WMT could not confirm memory compression after the change."
+            }
+            else {
+                Set-WmtTweakNonRegCacheValue "MMAgentMemoryCompression" $actualCompression
+                Update-WmtTweakToggle $btnToggleMemCompress $actualCompression "Disable Mem Compression" "Enable Mem Compression"
+            }
         }
     })
 }
