@@ -273,6 +273,10 @@ $stagingOutput = Join-Path $outputDirectory (
 # config must stay beside the EXE and ship with releases.
 $stagingConfig = $stagingOutput + ".config"
 $resolvedConfig = $resolvedOutput + ".config"
+# File.Replace renames a running destination to <name>~RF<id>.TMP because the
+# mapped image cannot be deleted. Windows leaves that artifact behind even
+# after the process exits, so each build retries the cleanup.
+$replaceArtifactPattern = "{0}~RF*.TMP" -f [System.IO.Path]::GetFileName($resolvedOutput)
 
 try {
     $invokeArguments = @{
@@ -356,6 +360,18 @@ finally {
 
     if (Test-Path -LiteralPath $stagingConfig -PathType Leaf) {
         Remove-Item -LiteralPath $stagingConfig -Force
+    }
+
+    # Remove ReplaceFile artifacts left when the previous EXE was running.
+    # If the old process still holds the image, leave the file for the next
+    # build instead of failing this one.
+    foreach ($artifact in @(Get-ChildItem -LiteralPath $outputDirectory -Filter $replaceArtifactPattern -File -ErrorAction SilentlyContinue)) {
+        try {
+            Remove-Item -LiteralPath $artifact.FullName -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Could not remove replace artifact '$($artifact.FullName)': $($_.Exception.Message) The next build will retry."
+        }
     }
 
     if ($minifiedInput -ne $resolvedInput -and (Test-Path -LiteralPath $minifiedInput -PathType Leaf)) {
