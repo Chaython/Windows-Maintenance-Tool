@@ -32951,6 +32951,7 @@ $state = [hashtable]::Synchronized(@{
         Cancel      = $false
         TargetDrive = "ALL"
         TargetSize  = 1024
+        TargetProfile = "WMT"
         ActiveFiles = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
     })
 
@@ -32963,14 +32964,15 @@ $worker = @{
 
 $driveValueMap = @{}
 $sizeValueMap = @{}
+$profileValueMap = @{}
 $isWindowCleanupDone = $false
 
 $benchWindow = New-Object System.Windows.Window
 $benchWindow.Title = "Drive Benchmark"
 $benchWindow.Width = 720
-$benchWindow.Height = 540
+$benchWindow.Height = 580
 $benchWindow.MinWidth = 620
-$benchWindow.MinHeight = 420
+$benchWindow.MinHeight = 460
 $benchWindow.WindowStartupLocation = "CenterOwner"
 Add-WmtThemeResources -Element $benchWindow
 Set-WmtNativeWindowTheme -Window $benchWindow
@@ -32998,12 +33000,16 @@ $title.FontWeight = [System.Windows.FontWeights]::SemiBold
 [void]$root.Children.Add($title)
 
 $controlsPanel = New-Object System.Windows.Controls.StackPanel
-$controlsPanel.Orientation = "Horizontal"
+$controlsPanel.Orientation = "Vertical"
 $controlsPanel.Margin = New-Object System.Windows.Thickness(0, 0, 0, 12)
 [System.Windows.Controls.Grid]::SetRow($controlsPanel, 1)
 
+$controlsRow = New-Object System.Windows.Controls.StackPanel
+$controlsRow.Orientation = "Horizontal"
+[void]$controlsPanel.Children.Add($controlsRow)
+
 $lblDrive = New-DbTextBlock -Text "Target:" -Foreground "TextPrimary" -Margin (New-Object System.Windows.Thickness(0, 0, 8, 0))
-[void]$controlsPanel.Children.Add($lblDrive)
+[void]$controlsRow.Children.Add($lblDrive)
 
 $cmbDrive = New-Object System.Windows.Controls.ComboBox
 $cmbDrive.Width = 180
@@ -33024,10 +33030,10 @@ foreach ($driveInfo in [System.IO.DriveInfo]::GetDrives()) {
     }
 }
 $cmbDrive.SelectedIndex = 0
-[void]$controlsPanel.Children.Add($cmbDrive)
+[void]$controlsRow.Children.Add($cmbDrive)
 
 $lblSize = New-DbTextBlock -Text "Test Size:" -Foreground "TextPrimary" -Margin (New-Object System.Windows.Thickness(0, 0, 8, 0))
-[void]$controlsPanel.Children.Add($lblSize)
+[void]$controlsRow.Children.Add($lblSize)
 
 $cmbSize = New-Object System.Windows.Controls.ComboBox
 $cmbSize.Width = 110
@@ -33041,14 +33047,38 @@ foreach ($sizeMb in @(16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)) {
     $sizeValueMap[$sizeText] = $sizeMb
 }
 $cmbSize.SelectedItem = "1024 MB"
-[void]$controlsPanel.Children.Add($cmbSize)
+[void]$controlsRow.Children.Add($cmbSize)
 
 $btnRun = New-Object System.Windows.Controls.Button
 $btnRun.Content = "Run Benchmark"
 $btnRun.Width = 125
 $btnRun.Height = 30
 Set-DbHeaderButtonStyle $btnRun
-[void]$controlsPanel.Children.Add($btnRun)
+[void]$controlsRow.Children.Add($btnRun)
+
+$profileRow = New-Object System.Windows.Controls.StackPanel
+$profileRow.Orientation = "Horizontal"
+$profileRow.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+[void]$controlsPanel.Children.Add($profileRow)
+
+$lblProfile = New-DbTextBlock -Text "Profile:" -Foreground "TextPrimary" -Margin (New-Object System.Windows.Thickness(0, 0, 8, 0))
+[void]$profileRow.Children.Add($lblProfile)
+
+$cmbProfile = New-Object System.Windows.Controls.ComboBox
+$cmbProfile.Width = 340
+$cmbProfile.Height = 30
+Set-DbHeaderComboStyle $cmbProfile
+
+$wmtProfileText = "WMT - warm median + Q32T8"
+$cdmProfileText = "CrystalDiskMark-compatible - best of 3"
+[void]$cmbProfile.Items.Add($wmtProfileText)
+[void]$cmbProfile.Items.Add($cdmProfileText)
+$profileValueMap[$wmtProfileText] = "WMT"
+$profileValueMap[$cdmProfileText] = "CDM"
+$cmbProfile.SelectedIndex = 0
+$cmbProfile.ToolTip = "WMT: 128 KiB sequential, median of 3, plus RND4K Q32T8 drive-level random.`nCDM: 1 MiB sequential, 4 KiB random, best of 3, matching CrystalDiskMark's default rows."
+[void]$profileRow.Children.Add($cmbProfile)
+
 [void]$root.Children.Add($controlsPanel)
 
 $statusText = New-DbTextBlock -Text "Ready." -Foreground "Warning" -Margin (New-Object System.Windows.Thickness(0, 0, 0, 8))
@@ -33344,6 +33374,12 @@ $startBenchmark = {
         if ($sizeValueMap.ContainsKey($sizeKey)) { $selectedSize = [int]$sizeValueMap[$sizeKey] }
     }
 
+    $selectedProfile = "WMT"
+    if ($cmbProfile.SelectedItem) {
+        $profileKey = [string]$cmbProfile.SelectedItem
+        if ($profileValueMap.ContainsKey($profileKey)) { $selectedProfile = [string]$profileValueMap[$profileKey] }
+    }
+
     $state["Lines"].Clear()
     $state["Status"] = "Preparing benchmark..."
     $state["Progress"] = 0
@@ -33353,14 +33389,21 @@ $startBenchmark = {
     $state["Cancel"] = $false
     $state["TargetDrive"] = $selectedDrive
     $state["TargetSize"] = $selectedSize
+    $state["TargetProfile"] = $selectedProfile
     try { $state["ActiveFiles"].Clear() } catch {}
 
     $targetLabel = if ($selectedDrive -eq "ALL") { "All Fixed Drives" } else { "{0}:\" -f $selectedDrive }
+    $profileLabel = if ($selectedProfile -eq "CDM") { "CrystalDiskMark-compatible" } else { "WMT" }
 
     [void]$state["Lines"].Add("Storage Benchmark (Native Direct I/O)")
-    [void]$state["Lines"].Add("Target: $targetLabel | Size: $selectedSize MB")
+    [void]$state["Lines"].Add("Target: $targetLabel | Size: $selectedSize MB | Profile: $profileLabel")
     [void]$state["Lines"].Add("Note: Unbuffered direct file I/O; the Windows file cache is bypassed.")
-    [void]$state["Lines"].Add("Method: Each test discards a warm-up pass and reports the median of 3 measured passes.")
+    if ($selectedProfile -eq "CDM") {
+        [void]$state["Lines"].Add("Method: CDM-compatible rows; each test discards a warm-up pass and reports the best of 3 measured passes.")
+    }
+    else {
+        [void]$state["Lines"].Add("Method: Each test discards a warm-up pass and reports the median of 3 measured passes.")
+    }
     [void]$state["Lines"].Add("")
 
     Set-WmtThemedBrush -Object $statusText -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey "Warning"
@@ -33894,9 +33937,13 @@ public static class NativeDiskBenchmark {
                     $folder = [System.IO.Path]::Combine($root, "WMT_Benchmark_Data")
                     $file = [System.IO.Path]::Combine($folder, "wmt_io_test_{0}.dat" -f ([guid]::NewGuid().ToString("N")))
 
-                    $seqBufferSize = 128KB
+                    $seqBufferSize = if ($State["TargetProfile"] -eq "CDM") { 1MB } else { 128KB }
                     $randomBlockSize = 4KB
                     $targetBytes = [int64]$FileSizeMb * 1MB
+                    $isCdmProfile = ([string]$State["TargetProfile"] -eq "CDM")
+                    $seqLabel = if ($isCdmProfile) { "SEQ1M" } else { "SEQ128K" }
+                    $statistic = if ($isCdmProfile) { "Best" } else { "Median" }
+                    $stepsPerDrive = if ($isCdmProfile) { 8 } else { 10 }
 
                     $seqPeakQueueDepth = 8
                     $randomPeakQueueDepth = 32
@@ -33904,12 +33951,13 @@ public static class NativeDiskBenchmark {
                     $measureSeconds = 5.0
                     $measurePasses = 3
                     $cooldownSeconds = 5
-                    $seqMeasureSeconds = if ($FileSizeMb -lt 512) { $measureSeconds } else { 0.0 }
+                    $seqMeasureSeconds = if ($isCdmProfile -or $FileSizeMb -lt 512) { $measureSeconds } else { 0.0 }
                     $randomMeasureSeconds = $measureSeconds
                     # Random I/O only needs a representative working set. Capping the
                     # span keeps results comparable and stops an 8 GB selection from
                     # turning latency tests into multi-minute full-file passes.
-                    $randomSpanBytes = [Math]::Min($targetBytes, [int64]1GB)
+                    # CDM spans the whole test file, so that profile uses the full size.
+                    $randomSpanBytes = if ($isCdmProfile) { $targetBytes } else { [Math]::Min($targetBytes, [int64]1GB) }
                     # The parallel test is byte-bounded: one full pass per sample, so
                     # its write volume does not grow with the drive's throughput.
                     $parallelMeasureSeconds = 0.0
@@ -33933,13 +33981,21 @@ public static class NativeDiskBenchmark {
                         Set-BenchmarkStatus "Allocating test file on $DriveLetter`..." $BaseProgress
                         [Wmt.NativeDiskBenchmark]::PrepareFile($file, $targetBytes)
 
-                        if ($seqMeasureSeconds -gt 0) {
+                        if ($isCdmProfile) {
+                            Add-Line ("  Profile: CrystalDiskMark-compatible; 1 MiB sequential blocks, {0:N0}s windows; warm-up discarded, best of {1} measured passes (decimal MB/s)" -f $measureSeconds, $measurePasses)
+                            Add-Line ("  Rows: SEQ1M Q8T1, SEQ1M Q1T1, RND4K Q32T1, RND4K Q1T1 over a {0:N0} MB span" -f ($randomSpanBytes / 1MB))
+                            if ($FileSizeMb -ne 1024) {
+                                Add-Line "  Note: CrystalDiskMark's default test size is 1024 MB; other sizes are not directly comparable."
+                            }
+                        }
+                        elseif ($seqMeasureSeconds -gt 0) {
                             Add-Line ("  Sequential: 128 KiB blocks, {0:N0}s windows; warm-up discarded, median of {1} measured passes (decimal MB/s)" -f $measureSeconds, $measurePasses)
+                            Add-Line ("  Random: {0:N0}s single-thread windows over a {1:N0} MB span; RND4K Q32T8 uses one full span pass per sample" -f $measureSeconds, ($randomSpanBytes / 1MB))
                         }
                         else {
                             Add-Line ("  Sequential: 128 KiB blocks, full passes; warm-up discarded, median of {0} measured passes (decimal MB/s)" -f $measurePasses)
+                            Add-Line ("  Random: {0:N0}s single-thread windows over a {1:N0} MB span; RND4K Q32T8 uses one full span pass per sample" -f $measureSeconds, ($randomSpanBytes / 1MB))
                         }
-                        Add-Line ("  Random: {0:N0}s single-thread windows over a {1:N0} MB span; RND4K Q32T8 uses one full span pass per sample" -f $measureSeconds, ($randomSpanBytes / 1MB))
                         Add-Line ("  Cooldown: {0:N0}s idle before every warm-up and measured pass so SSD cache/GC state can recover" -f $cooldownSeconds)
                         Add-Line "  Note: Write results include the SSD's SLC/controller cache; sustained TLC writes are slower after it fills."
                         if ($targetBytes -lt 256MB) {
@@ -33973,26 +34029,27 @@ public static class NativeDiskBenchmark {
                             }
 
                             $sorted = @($samples | Sort-Object -Property MBps)
+                            if ($statistic -eq "Best") { return $sorted[$sorted.Count - 1] }
                             return $sorted[[int][math]::Floor($sorted.Count / 2)]
                         }.GetNewClosure()
 
-                        $seqQ8Write = & $runMeasure "SEQ128K Q8T1 write" $BaseProgress {
+                        $seqQ8Write = & $runMeasure "$seqLabel Q8T1 write" $BaseProgress {
                             [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, $seqPeakQueueDepth, $seqMeasureSeconds, $true, $false)
                         }
 
-                        $seqQ8Read = & $runMeasure "SEQ128K Q8T1 read" ($BaseProgress + $StepWeight) {
+                        $seqQ8Read = & $runMeasure "$seqLabel Q8T1 read" ($BaseProgress + $StepWeight) {
                             [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, $seqPeakQueueDepth, $seqMeasureSeconds, $false, $false)
                         }
-                        Add-Line ("  SEQ128K Q8T1 Read  {0} MB/s | Write {1} MB/s" -f $seqQ8Read.MBps, $seqQ8Write.MBps)
+                        Add-Line ("  {0} Q8T1 Read  {1} MB/s | Write {2} MB/s" -f $seqLabel, $seqQ8Read.MBps, $seqQ8Write.MBps)
 
-                        $seqQ1Write = & $runMeasure "SEQ128K Q1T1 write" ($BaseProgress + ($StepWeight * 2)) {
+                        $seqQ1Write = & $runMeasure "$seqLabel Q1T1 write" ($BaseProgress + ($StepWeight * 2)) {
                             [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, 1, $seqMeasureSeconds, $true, $false)
                         }
 
-                        $seqQ1Read = & $runMeasure "SEQ128K Q1T1 read" ($BaseProgress + ($StepWeight * 3)) {
+                        $seqQ1Read = & $runMeasure "$seqLabel Q1T1 read" ($BaseProgress + ($StepWeight * 3)) {
                             [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, 1, $seqMeasureSeconds, $false, $false)
                         }
-                        Add-Line ("  SEQ128K Q1T1 Read  {0} MB/s | Write {1} MB/s" -f $seqQ1Read.MBps, $seqQ1Write.MBps)
+                        Add-Line ("  {0} Q1T1 Read  {1} MB/s | Write {2} MB/s" -f $seqLabel, $seqQ1Read.MBps, $seqQ1Write.MBps)
 
                         $rndQ32Write = & $runMeasure "RND4K Q32T1 write" ($BaseProgress + ($StepWeight * 4)) {
                             [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomMeasureSeconds, $true, $true)
@@ -34012,16 +34069,18 @@ public static class NativeDiskBenchmark {
                         }
                         Add-Line ("  RND4K Q1T1 Read  {0} MB/s ({1} IOPS) | Write {2} MB/s ({3} IOPS)" -f $rndQ1Read.MBps, $rndQ1Read.Iops, $rndQ1Write.MBps, $rndQ1Write.Iops)
 
-                        $rndQ32T8Write = & $runMeasure "RND4K Q32T8 write" ($BaseProgress + ($StepWeight * 8)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureParallel($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomThreadCount, $parallelMeasureSeconds, $true, $true)
+                        if (-not $isCdmProfile) {
+                            $rndQ32T8Write = & $runMeasure "RND4K Q32T8 write" ($BaseProgress + ($StepWeight * 8)) {
+                                [Wmt.NativeDiskBenchmark]::MeasureParallel($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomThreadCount, $parallelMeasureSeconds, $true, $true)
+                            }
+
+                            $rndQ32T8Read = & $runMeasure "RND4K Q32T8 read" ($BaseProgress + ($StepWeight * 9)) {
+                                [Wmt.NativeDiskBenchmark]::MeasureParallel($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomThreadCount, $parallelMeasureSeconds, $false, $true)
+                            }
+                            Add-Line ("  RND4K Q32T8 Read  {0} MB/s ({1} IOPS) | Write {2} MB/s ({3} IOPS)" -f $rndQ32T8Read.MBps, $rndQ32T8Read.Iops, $rndQ32T8Write.MBps, $rndQ32T8Write.Iops)
                         }
 
-                        $rndQ32T8Read = & $runMeasure "RND4K Q32T8 read" ($BaseProgress + ($StepWeight * 9)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureParallel($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomThreadCount, $parallelMeasureSeconds, $false, $true)
-                        }
-                        Add-Line ("  RND4K Q32T8 Read  {0} MB/s ({1} IOPS) | Write {2} MB/s ({3} IOPS)" -f $rndQ32T8Read.MBps, $rndQ32T8Read.Iops, $rndQ32T8Write.MBps, $rndQ32T8Write.Iops)
-
-                        Set-BenchmarkStatus "Completed $DriveLetter`." ($BaseProgress + ($StepWeight * 10))
+                        Set-BenchmarkStatus "Completed $DriveLetter`." ($BaseProgress + ($StepWeight * $stepsPerDrive))
                     }
                     finally {
                         try { if ([System.IO.File]::Exists($file)) { [System.IO.File]::Delete($file) } } catch {}
@@ -34043,6 +34102,8 @@ public static class NativeDiskBenchmark {
                 try {
                     $targetDrive = [string]$State["TargetDrive"]
                     $targetSize = [int]$State["TargetSize"]
+                    $targetProfile = [string]$State["TargetProfile"]
+                    $stepsPerDrive = if ($targetProfile -eq "CDM") { 8 } else { 10 }
 
                     Set-BenchmarkStatus "Finding fixed drives..." 0
                     $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady })
@@ -34057,7 +34118,7 @@ public static class NativeDiskBenchmark {
 
                     if (-not $testableDrives -or $testableDrives.Count -eq 0) { throw "Selected drive(s) do not have enough free space for a $targetSize MB benchmark." }
 
-                    $totalSteps = [math]::Max(1, $testableDrives.Count * 10)
+                    $totalSteps = [math]::Max(1, $testableDrives.Count * $stepsPerDrive)
                     # This worker runs in a fresh runspace and cannot see WMT's
                     # script-scope helpers such as ConvertTo-Int.
                     $stepWeight = [math]::Max(1, [int](100 / $totalSteps))
@@ -34086,7 +34147,7 @@ public static class NativeDiskBenchmark {
                             if ($State["Cancel"]) { throw }
                             Add-Line ("{0} - benchmark failed: {1}" -f $driveDisplayName, $_.Exception.Message)
                         }
-                        $stepIndex += 10
+                        $stepIndex += $stepsPerDrive
                     }
 
                     Add-Line ""

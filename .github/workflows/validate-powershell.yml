@@ -6919,4 +6919,18 @@ jobs:
           if ($leaked.Count -gt 0) {
               throw ('Storage benchmark worker depends on main-runspace helpers: ' + ($leaked -join ', '))
           }
+          if ($source -notmatch 'CrystalDiskMark-compatible - best of 3') {
+              throw 'Missing CrystalDiskMark-compatible profile selector.'
+          }
+          if ($source -notmatch 'best of 3 measured passes' -or
+              $source -notmatch 'median of 3 measured passes') {
+              throw 'Storage benchmark profile reporting markers are missing.'
+          }
+          if ($worker.Extent.Text -notmatch 'SEQ128K' -or
+              $worker.Extent.Text -notmatch 'SEQ1M' -or
+              $worker.Extent.Text -notmatch 'RND4K Q32T8' -or
+              $worker.Extent.Text -notmatch 'RND4K Q32T1') {
+              throw 'Storage benchmark profile methodology markers are missing.'
+          }
           Write-Host 'Storage benchmark worker is self-contained (no main-runspace helper calls).'
+          Write-Host 'Storage benchmark WMT and CDM-compatible profiles are present.'

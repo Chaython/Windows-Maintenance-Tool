@@ -163,7 +163,7 @@ Alternatively, with internet access, `gh attestation verify .\WindowsMaintenance
 <summary><strong>My Device</strong></summary>
 
 - View Windows, CPU, RAM, GPU, motherboard, storage, network, battery, and power details.
-- View drive health details and run drive benchmarks.
+- View drive health details and run drive benchmarks in WMT (warm median plus Q32T8) or CrystalDiskMark-compatible (1 MiB sequential, best of 3) mode.
 - Export the current My Device summary.
 - Use quick actions for driver, cleanup, storage, DNS, update, and health functions.
 - Clean RAM and manage memory-compression related settings.
