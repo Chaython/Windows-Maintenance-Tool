@@ -33896,7 +33896,9 @@ public static class NativeDiskBenchmark {
                     if (-not $testableDrives -or $testableDrives.Count -eq 0) { throw "Selected drive(s) do not have enough free space for a $targetSize MB benchmark." }
 
                     $totalSteps = [math]::Max(1, $testableDrives.Count * 8)
-                    $stepWeight = [math]::Max(1, (ConvertTo-Int (100 / $totalSteps) 0))
+                    # This worker runs in a fresh runspace and cannot see WMT's
+                    # script-scope helpers such as ConvertTo-Int.
+                    $stepWeight = [math]::Max(1, [int](100 / $totalSteps))
                     $stepIndex = 0
 
                     foreach ($driveInfo in $drives) {
