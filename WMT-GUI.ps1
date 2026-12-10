@@ -2071,6 +2071,12 @@ catch {}
 $script:MyDeviceCacheTtlSeconds = 600
 if (-not $script:MyDeviceCache) { $script:MyDeviceCache = @{} }
 if (-not $script:MyDeviceSectionJobs) { $script:MyDeviceSectionJobs = @{} }
+$script:MyDeviceBatteryLiveTimer = $null
+$script:MyDeviceBatteryLiveLastRefreshUtc = $null
+$script:MyDeviceBatteryLiveLastErrorLogUtc = $null
+$script:MyDeviceBatteryLiveNoBatteryLogged = $false
+$script:MyDeviceBatteryLivePageVisible = $null
+$script:MyDeviceBatteryLiveWindowVisible = $null
 $script:MyDeviceCommonHelpers = @'
 function ConvertTo-StorageSizeText {
 param([double]$Bytes)
@@ -2391,7 +2397,10 @@ catch { return "Unavailable" }
 }
 
 function Get-BatteryPowerTelemetry {
-param([object[]]$Win32Batteries = @())
+param(
+    [object[]]$Win32Batteries = @(),
+    [switch]$LiveOnly
+)
 
 $summary = [ordered]@{
     BatteryRate    = "Unavailable"
@@ -2399,10 +2408,17 @@ $summary = [ordered]@{
     Electrical     = "Unavailable"
     DesignCapacity = $null
     FullCapacity   = $null
+    TelemetryOk    = $false
 }
 
 try {
-    $batteryStatuses = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryStatus -ErrorAction SilentlyContinue)
+    try {
+        $batteryStatuses = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryStatus -ErrorAction Stop)
+        $summary.TelemetryOk = ($batteryStatuses.Count -gt 0)
+    }
+    catch {
+        $batteryStatuses = @()
+    }
     $chargeRateMw = 0.0
     $dischargeRateMw = 0.0
     $remainingMwh = 0.0
@@ -2453,44 +2469,48 @@ try {
         $electricalParts += "Remaining: $(Convert-MilliwattHourText $remainingMwh)"
     }
 
-    $cycleCounts = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryCycleCount -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-ValidPowerNumber $_.CycleCount -AllowZero } |
-        Where-Object { $null -ne $_ })
-    if ($cycleCounts.Count -eq 1) {
-        $electricalParts += "Cycles: $([int]$cycleCounts[0])"
-    }
-    elseif ($cycleCounts.Count -gt 1) {
-        $electricalParts += "Cycles: $(($cycleCounts | ForEach-Object { [int]$_ }) -join ', ')"
-    }
-
-    $designCapacity = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryStaticData -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-ValidPowerNumber $_.DesignedCapacity } |
-        Where-Object { $null -ne $_ } |
-        Measure-Object -Sum).Sum
-    $fullCapacity = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-ValidPowerNumber $_.FullChargedCapacity } |
-        Where-Object { $null -ne $_ } |
-        Measure-Object -Sum).Sum
-
-    if ($null -eq $designCapacity -or $designCapacity -le 0 -or $null -eq $fullCapacity -or $fullCapacity -le 0) {
-        $win32Batteries = @($Win32Batteries)
-        if ($win32Batteries.Count -eq 0) { $win32Batteries = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) }
-        if ($null -eq $designCapacity -or $designCapacity -le 0) {
-            $designCapacity = @($win32Batteries |
-                ForEach-Object { Get-ValidPowerNumber $_.DesignCapacity } |
-                Where-Object { $null -ne $_ } |
-                Measure-Object -Sum).Sum
+    if (-not $LiveOnly) {
+        # Cycle count changes at most once per full charge cycle; keep it out of
+        # the 30-second live refresh along with the static capacity queries.
+        $cycleCounts = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryCycleCount -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ValidPowerNumber $_.CycleCount -AllowZero } |
+            Where-Object { $null -ne $_ })
+        if ($cycleCounts.Count -eq 1) {
+            $electricalParts += "Cycles: $([int]$cycleCounts[0])"
         }
-        if ($null -eq $fullCapacity -or $fullCapacity -le 0) {
-            $fullCapacity = @($win32Batteries |
-                ForEach-Object { Get-ValidPowerNumber $_.FullChargeCapacity } |
-                Where-Object { $null -ne $_ } |
-                Measure-Object -Sum).Sum
+        elseif ($cycleCounts.Count -gt 1) {
+            $electricalParts += "Cycles: $(($cycleCounts | ForEach-Object { [int]$_ }) -join ', ')"
         }
-    }
 
-    if ($null -ne $designCapacity -and $designCapacity -gt 0) { $summary.DesignCapacity = [double]$designCapacity }
-    if ($null -ne $fullCapacity -and $fullCapacity -gt 0) { $summary.FullCapacity = [double]$fullCapacity }
+        $designCapacity = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryStaticData -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ValidPowerNumber $_.DesignedCapacity } |
+            Where-Object { $null -ne $_ } |
+            Measure-Object -Sum).Sum
+        $fullCapacity = @(Get-CimInstance -Namespace "root\wmi" -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ValidPowerNumber $_.FullChargedCapacity } |
+            Where-Object { $null -ne $_ } |
+            Measure-Object -Sum).Sum
+
+        if ($null -eq $designCapacity -or $designCapacity -le 0 -or $null -eq $fullCapacity -or $fullCapacity -le 0) {
+            $win32Batteries = @($Win32Batteries)
+            if ($win32Batteries.Count -eq 0) { $win32Batteries = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) }
+            if ($null -eq $designCapacity -or $designCapacity -le 0) {
+                $designCapacity = @($win32Batteries |
+                    ForEach-Object { Get-ValidPowerNumber $_.DesignCapacity } |
+                    Where-Object { $null -ne $_ } |
+                    Measure-Object -Sum).Sum
+            }
+            if ($null -eq $fullCapacity -or $fullCapacity -le 0) {
+                $fullCapacity = @($win32Batteries |
+                    ForEach-Object { Get-ValidPowerNumber $_.FullChargeCapacity } |
+                    Where-Object { $null -ne $_ } |
+                    Measure-Object -Sum).Sum
+            }
+        }
+
+        if ($null -ne $designCapacity -and $designCapacity -gt 0) { $summary.DesignCapacity = [double]$designCapacity }
+        if ($null -ne $fullCapacity -and $fullCapacity -gt 0) { $summary.FullCapacity = [double]$fullCapacity }
+    }
 
     if ($isDischarging -and $hasDischargeRate) {
         $rateText = Convert-MilliwattText $dischargeRateMw
@@ -2520,6 +2540,81 @@ elseif ($summary.TotalPower -eq "Unavailable") {
 }
 
 return [PSCustomObject]$summary
+}
+
+function Get-MyDeviceBatteryLiveSnapshot {
+# Lightweight refresh for the My Device battery card. It deliberately skips
+# static battery health queries; those are filled by the full Power section.
+$snapshot = [ordered]@{
+    Section     = "BatteryLive"
+    HasBattery  = $null
+    TelemetryOk = $false
+}
+
+try {
+    $batteries = @(Get-CimInstance Win32_Battery -ErrorAction Stop)
+}
+catch {
+    $snapshot.Error = $_.Exception.Message
+    return [PSCustomObject]$snapshot
+}
+
+if ($batteries.Count -eq 0) {
+    $snapshot.HasBattery = $false
+    return [PSCustomObject]$snapshot
+}
+
+$snapshot.HasBattery = $true
+try {
+    $chargeValues = @($batteries | ForEach-Object { Get-ValidPowerNumber $_.EstimatedChargeRemaining -AllowZero } | Where-Object { $null -ne $_ })
+    if ($chargeValues.Count -gt 0) {
+        $averageCharge = [math]::Round(($chargeValues | Measure-Object -Average).Average, 0)
+        $packText = if ($batteries.Count -gt 1) { " avg across $($batteries.Count) packs" } else { "" }
+        $snapshot.BatteryCharge = "$averageCharge%$packText"
+    }
+    else {
+        $snapshot.BatteryCharge = "Unavailable"
+    }
+
+    $statusText = @($batteries | ForEach-Object {
+            switch ([int]$_.BatteryStatus) {
+                1 { "Discharging" }
+                2 { "Plugged In / Charging" }
+                3 { "Fully Charged" }
+                4 { "Low" }
+                5 { "Critical" }
+                6 { "Charging" }
+                7 { "Charging (High)" }
+                8 { "Charging (Low)" }
+                9 { "Charging (Critical)" }
+                11 { "Partially Charged" }
+                default { "Unknown (Code: $($_.BatteryStatus))" }
+            }
+        } | Select-Object -Unique)
+    $snapshot.BatteryStatus = if ($statusText.Count -gt 0) { $statusText -join ", " } else { "Unknown" }
+
+    $runtimeValues = @($batteries | ForEach-Object { Get-ValidPowerNumber $_.EstimatedRunTime } | Where-Object { $null -ne $_ -and $_ -ne 71582788 })
+    if ($runtimeValues.Count -gt 0) {
+        $runtime = (ConvertTo-Int ($runtimeValues | Select-Object -First 1) 0)
+        $hours = [math]::Floor($runtime / 60)
+        $minutes = $runtime % 60
+        $snapshot.BatteryTime = "${hours}h ${minutes}m remaining"
+    }
+    else {
+        $snapshot.BatteryTime = ""
+    }
+
+    $powerTelemetry = Get-BatteryPowerTelemetry -Win32Batteries $batteries -LiveOnly
+    $snapshot.TelemetryOk = [bool]$powerTelemetry.TelemetryOk
+    $snapshot.PowerDraw = $powerTelemetry.BatteryRate
+    $snapshot.PowerTotal = $powerTelemetry.TotalPower
+    $snapshot.PowerElectrical = $powerTelemetry.Electrical
+}
+catch {
+    $snapshot.Error = $_.Exception.Message
+}
+
+return [PSCustomObject]$snapshot
 }
 
 function Get-PowerSchemeFriendlyName {
@@ -3533,6 +3628,166 @@ switch ([string]$Data.Section) {
         (Get-Ctrl "txtPowerTotal").Text = "Total Power: $($Data.PowerTotal)"
         (Get-Ctrl "txtPowerElectrical").Text = "Electrical: $($Data.PowerElectrical)"
     }
+}
+}
+
+function Set-MyDeviceBatteryLiveData {
+param($Data)
+if (-not $Data) { return }
+if ($Data -is [System.Collections.ObjectModel.Collection[PSObject]] -and $Data.Count -gt 0) { $Data = $Data[-1] }
+
+if ($Data.PSObject.Properties["BatteryCharge"] -and $null -ne $Data.BatteryCharge) {
+    $ctrl = Get-Ctrl "txtBatteryCharge"
+    if ($ctrl) { $ctrl.Text = "Charge: $($Data.BatteryCharge)" }
+}
+if ($Data.PSObject.Properties["BatteryStatus"] -and $null -ne $Data.BatteryStatus) {
+    $ctrl = Get-Ctrl "txtBatteryStatus"
+    if ($ctrl) { $ctrl.Text = "Status: $($Data.BatteryStatus)" }
+}
+if ($Data.PSObject.Properties["BatteryTime"]) {
+    $batteryTimeText = [string]$Data.BatteryTime
+    $batteryTimeCtrl = Get-Ctrl "txtBatteryTime"
+    if ($batteryTimeCtrl) {
+        if ([string]::IsNullOrWhiteSpace($batteryTimeText)) { $batteryTimeCtrl.Text = ""; $batteryTimeCtrl.Visibility = "Collapsed" }
+        else { $batteryTimeCtrl.Text = "Time Remaining: $batteryTimeText"; $batteryTimeCtrl.Visibility = "Visible" }
+    }
+}
+
+$telemetryOk = $true
+if ($Data.PSObject.Properties["TelemetryOk"]) { $telemetryOk = [bool]$Data.TelemetryOk }
+if ($telemetryOk) {
+    if ($Data.PSObject.Properties["PowerDraw"] -and $null -ne $Data.PowerDraw) {
+        $ctrl = Get-Ctrl "txtPowerDraw"
+        if ($ctrl) { $ctrl.Text = "Power Draw: $($Data.PowerDraw)" }
+    }
+    if ($Data.PSObject.Properties["PowerTotal"] -and $null -ne $Data.PowerTotal) {
+        $ctrl = Get-Ctrl "txtPowerTotal"
+        if ($ctrl) { $ctrl.Text = "Total Power: $($Data.PowerTotal)" }
+    }
+    if ($Data.PSObject.Properties["PowerElectrical"] -and $null -ne $Data.PowerElectrical) {
+        $ctrl = Get-Ctrl "txtPowerElectrical"
+        if ($ctrl) {
+            $electricalText = [string]$Data.PowerElectrical
+            # Live refreshes skip the static cycle-count query, so carry the
+            # value over from the full Power scan instead of dropping it.
+            if ($electricalText -notmatch 'Cycles:' -and $ctrl.Text -match 'Cycles:\s*[^|]+') {
+                $electricalText = "$electricalText | $($Matches[0].Trim())"
+            }
+            $ctrl.Text = "Electrical: $electricalText"
+        }
+    }
+}
+}
+
+function Test-MyDevicePowerScanBusy {
+try {
+    if ($script:MyDevicePendingSections) {
+        foreach ($pending in $script:MyDevicePendingSections) {
+            if ($pending -and [string]$pending.Name -eq "Power") { return $true }
+        }
+    }
+    if ($script:MyDeviceSectionJobs -and $script:MyDeviceSectionJobs.ContainsKey("Power")) { return $true }
+}
+catch {}
+return $false
+}
+
+function Test-MyDeviceBatteryLiveEligible {
+try {
+    if (Get-WmtDisableBackgroundJobs) { return $false }
+    $page = Get-Ctrl "pnlMyDevice"
+    if (-not $page -or -not $page.IsVisible) { return $false }
+    $main = $script:WmtMainWindow
+    if (-not $main -or -not $main.IsVisible) { return $false }
+    if ($main.WindowState -eq [System.Windows.WindowState]::Minimized) { return $false }
+    return $true
+}
+catch { return $false }
+}
+
+function Stop-MyDeviceBatteryLiveRefresh {
+if ($script:MyDeviceBatteryLiveTimer) {
+    try { $script:MyDeviceBatteryLiveTimer.Stop() } catch {}
+}
+}
+
+function Start-MyDeviceBatteryLiveRefresh {
+if (-not (Test-MyDeviceBatteryLiveEligible)) { return }
+if (Test-MyDevicePowerScanBusy) { return }
+if ($script:WmtUiBackgroundCommands -and $script:WmtUiBackgroundCommands.ContainsKey("MyDeviceBatteryLive")) { return }
+
+$started = Invoke-WmtUiBackgroundCommand -Name "MyDeviceBatteryLive" -Quiet -SuppressResultLog -TimeoutMs 30000 `
+    -Sb { Get-MyDeviceBatteryLiveSnapshot } `
+    -OnComplete {
+        param($results)
+        $data = @($results | Where-Object { $_ }) | Select-Object -Last 1
+        if (-not $data) { return }
+
+        if ($data.PSObject.Properties["Error"] -and -not [string]::IsNullOrWhiteSpace([string]$data.Error)) {
+            if (-not $script:MyDeviceBatteryLiveLastErrorLogUtc -or
+                ([DateTime]::UtcNow - $script:MyDeviceBatteryLiveLastErrorLogUtc).TotalMinutes -ge 5) {
+                $script:MyDeviceBatteryLiveLastErrorLogUtc = [DateTime]::UtcNow
+                try { Write-GuiLog "[My Device] Live battery refresh failed: $($data.Error)" } catch {}
+            }
+            return
+        }
+
+        if ($data.PSObject.Properties["HasBattery"] -and $data.HasBattery -eq $false) {
+            $script:MyDeviceBatteryLiveLastRefreshUtc = $null
+            Stop-MyDeviceBatteryLiveRefresh
+            if (-not $script:MyDeviceBatteryLiveNoBatteryLogged) {
+                $script:MyDeviceBatteryLiveNoBatteryLogged = $true
+                try { Write-GuiLog "[My Device] No battery detected; live battery refresh is idle." } catch {}
+            }
+            return
+        }
+
+        $script:MyDeviceBatteryLiveNoBatteryLogged = $false
+        if (-not (Test-MyDeviceBatteryLiveEligible)) { return }
+        Set-MyDeviceBatteryLiveData -Data $data
+    } `
+    -OnError {
+        param($err)
+        if (-not $script:MyDeviceBatteryLiveLastErrorLogUtc -or
+            ([DateTime]::UtcNow - $script:MyDeviceBatteryLiveLastErrorLogUtc).TotalMinutes -ge 5) {
+            $script:MyDeviceBatteryLiveLastErrorLogUtc = [DateTime]::UtcNow
+            $message = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception.Message } else { [string]$err }
+            try { Write-GuiLog "[My Device] Live battery refresh failed: $message" } catch {}
+        }
+    }
+if ($started) { $script:MyDeviceBatteryLiveLastRefreshUtc = [DateTime]::UtcNow }
+}
+
+function Sync-MyDeviceBatteryLiveRefresh {
+try {
+    if (-not (Test-MyDeviceBatteryLiveEligible)) {
+        Stop-MyDeviceBatteryLiveRefresh
+        return
+    }
+
+    if (-not $script:MyDeviceBatteryLiveTimer) {
+        $timer = New-Object System.Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromSeconds(30)
+        $timer.Add_Tick({
+                try {
+                    if (-not (Test-MyDeviceBatteryLiveEligible)) { Stop-MyDeviceBatteryLiveRefresh; return }
+                    Start-MyDeviceBatteryLiveRefresh
+                }
+                catch {
+                    try { Write-GuiLog "[My Device] Live battery timer failed: $($_.Exception.Message)" } catch {}
+                }
+            })
+        $script:MyDeviceBatteryLiveTimer = $timer
+    }
+
+    if (-not $script:MyDeviceBatteryLiveTimer.IsEnabled) { $script:MyDeviceBatteryLiveTimer.Start() }
+    $lastRefresh = $script:MyDeviceBatteryLiveLastRefreshUtc
+    if (-not $lastRefresh -or ([DateTime]::UtcNow - $lastRefresh).TotalSeconds -ge 5) {
+        Start-MyDeviceBatteryLiveRefresh
+    }
+}
+catch {
+    try { Write-GuiLog "[My Device] Live battery setup failed: $($_.Exception.Message)" } catch {}
 }
 }
 
@@ -15072,6 +15327,7 @@ try {
 catch {}
 
 try { Stop-WmtStartupBackgroundPreload } catch {}
+try { Stop-MyDeviceBatteryLiveRefresh } catch {}
 try {
     Stop-MyDeviceSectionJobs
     $script:MyDeviceStatsStarted = $false
@@ -47684,6 +47940,38 @@ if ($pnlQuickFind) {
         }
     })
 }
+
+# Live battery telemetry only while My Device is the visible page.
+$myDeviceLivePage = Get-Ctrl "pnlMyDevice"
+if ($myDeviceLivePage) {
+    $myDeviceLivePage.Add_IsVisibleChanged({
+        param($sender, $e)
+        if (-not $sender) { return }
+        # IsVisibleChanged bubbles from child controls; only react when the
+        # page itself actually becomes visible or hidden.
+        $visible = [bool]$sender.IsVisible
+        if ($script:MyDeviceBatteryLivePageVisible -eq $visible) { return }
+        $script:MyDeviceBatteryLivePageVisible = $visible
+        try { Sync-MyDeviceBatteryLiveRefresh } catch {}
+    })
+}
+if ($window) {
+    # Show and hide both change IsVisible without necessarily changing
+    # WindowState, so watch both to start/stop the timer promptly.
+    $window.Add_IsVisibleChanged({
+        param($sender, $e)
+        if (-not $sender) { return }
+        $visible = [bool]$sender.IsVisible
+        if ($script:MyDeviceBatteryLiveWindowVisible -eq $visible) { return }
+        $script:MyDeviceBatteryLiveWindowVisible = $visible
+        try { Sync-MyDeviceBatteryLiveRefresh } catch {}
+    })
+    $window.Add_StateChanged({
+        param($sender, $e)
+        try { Sync-MyDeviceBatteryLiveRefresh } catch {}
+    })
+}
+
 $window.Add_Closing({
     $script:WmtQuickFindRenderTimer.Stop()
     Restore-WmtQuickFindButtons
@@ -75736,6 +76024,9 @@ try {
         Update-MyDeviceStats
     }
 
+    # Resume live battery refresh if My Device is already the visible page.
+    try { Sync-MyDeviceBatteryLiveRefresh } catch {}
+
     # Tweak states + optional features background loads (each has a one-shot guard)
     if (-not $script:TweakStatesReady) { Start-TweakButtonStatesBackgroundUpdate }
     if (-not $script:OptionalFeaturesReady) { Start-OptionalFeaturesBackgroundCheck }
@@ -75865,6 +76156,7 @@ $btnDisableBgJobs.Add_Click({
         else {
             try { Stop-WmtCleanerDefinitionRefreshTimer } catch {}
             try { Stop-WmtCleanerAutoCleanTimer } catch {}
+            try { Stop-MyDeviceBatteryLiveRefresh } catch {}
             Write-GuiLog "Background jobs disabled. In-flight jobs will finish; new ones will not start."
         }
     })
@@ -83741,6 +84033,8 @@ Stop-FirewallRuleLoad
 Stop-FirewallDetailLoad
 if ($script:WmtPeriodicMemoryTrimTimer) { try { $script:WmtPeriodicMemoryTrimTimer.Stop() } catch {}; $script:WmtPeriodicMemoryTrimTimer = $null }
 Stop-MyDeviceSectionJobs
+try { Stop-MyDeviceBatteryLiveRefresh } catch {}
+try { Stop-WmtUiBackgroundCommand -Name "MyDeviceBatteryLive" } catch {}
 Stop-WmtDnsRunspaces
 # Clean up search runspace + timer (in-flight package searches)
 if ($script:SearchTimer) { try { $script:SearchTimer.Stop() } catch {} }
