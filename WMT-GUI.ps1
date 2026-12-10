@@ -32969,10 +32969,10 @@ $isWindowCleanupDone = $false
 
 $benchWindow = New-Object System.Windows.Window
 $benchWindow.Title = "Drive Benchmark"
-$benchWindow.Width = 720
-$benchWindow.Height = 580
-$benchWindow.MinWidth = 620
-$benchWindow.MinHeight = 460
+$benchWindow.Width = 1000
+$benchWindow.Height = 600
+$benchWindow.MinWidth = 720
+$benchWindow.MinHeight = 480
 $benchWindow.WindowStartupLocation = "CenterOwner"
 Add-WmtThemeResources -Element $benchWindow
 Set-WmtNativeWindowTheme -Window $benchWindow
@@ -33088,9 +33088,9 @@ $statusText = New-DbTextBlock -Text "Ready." -Foreground "Warning" -Margin (New-
 $logBox = New-Object System.Windows.Controls.TextBox
 $logBox.IsReadOnly = $true
 $logBox.AcceptsReturn = $true
-$logBox.TextWrapping = "NoWrap"
+$logBox.TextWrapping = "Wrap"
 $logBox.VerticalScrollBarVisibility = "Auto"
-$logBox.HorizontalScrollBarVisibility = "Auto"
+$logBox.HorizontalScrollBarVisibility = "Disabled"
 $logBox.FontFamily = "Cascadia Mono, Consolas"
 $logBox.FontSize = 12
 Set-WmtThemedBrush -Object $logBox -Property ([System.Windows.Controls.Control]::BackgroundProperty) -ColorOrKey "BgPanel"
