@@ -6,6 +6,14 @@
     Imported and integrated from Lil_Batti (author) with contributions from Chaython
 #>
 
+# PSScriptAnalyzer naming glossary (avoids automatic-variable collisions):
+#   $m  - matches / collected results (instead of the automatic $matches)
+#   $s  - event sender (instead of the automatic $sender)
+#   $ea - event arguments (instead of the automatic $EventArgs)
+#   $e  - event arguments or exception (short form used in handlers/catches)
+# These short names keep PSAvoidAssignmentToAutomaticVariable quiet without
+# changing how the WPF handlers are invoked.
+
 param(
     [Alias("DebugTheme")][switch]$Debug,
     [switch]$AutoCleanWorker,
@@ -5989,30 +5997,30 @@ $namespaceKey = ([string]$Namespace).Trim().ToLowerInvariant()
 $itemKey = ([string]$CatalogItemId).Trim().ToLowerInvariant()
 $directoryKey = ([string]$InstallPath).Trim().TrimEnd('\', '/').ToLowerInvariant()
 
-$matches = @()
+$m = @()
 if ($byGuid -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace($guidKey) -and $byGuid.Contains($guidKey)) {
-    $matches += [PSCustomObject]@{ Priority = 1; Version = [string]$byGuid[$guidKey]; Source = "Epic install id" }
+    $m += [PSCustomObject]@{ Priority = 1; Version = [string]$byGuid[$guidKey]; Source = "Epic install id" }
 }
 if ($byApp -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace($appKey) -and $byApp.Contains($appKey)) {
-    $matches += [PSCustomObject]@{ Priority = 2; Version = [string]$byApp[$appKey]; Source = "Epic manifest" }
+    $m += [PSCustomObject]@{ Priority = 2; Version = [string]$byApp[$appKey]; Source = "Epic manifest" }
 }
 if ($byItem -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace($namespaceKey) -and -not [string]::IsNullOrWhiteSpace($itemKey)) {
     $catalogKey = "$namespaceKey`:$itemKey"
     if ($byItem.Contains($catalogKey)) {
-        $matches += [PSCustomObject]@{ Priority = 3; Version = [string]$byItem[$catalogKey]; Source = "Epic catalog item" }
+        $m += [PSCustomObject]@{ Priority = 3; Version = [string]$byItem[$catalogKey]; Source = "Epic catalog item" }
     }
 }
 if ($byDir -is [System.Collections.IDictionary] -and $AllowDirectoryMatch -and -not [string]::IsNullOrWhiteSpace($directoryKey) -and $byDir.Contains($directoryKey)) {
-    $matches += [PSCustomObject]@{ Priority = 4; Version = [string]$byDir[$directoryKey]; Source = "Epic install folder" }
+    $m += [PSCustomObject]@{ Priority = 4; Version = [string]$byDir[$directoryKey]; Source = "Epic install folder" }
 }
 
-if ($matches.Count -eq 0) { return $result }
+if ($m.Count -eq 0) { return $result }
 
 # Prefer the most specific match; fall back to the newest build when the same
 # source reports more than one version.
-$bestPriority = ($matches | Measure-Object -Property Priority -Minimum).Minimum
+$bestPriority = ($m | Measure-Object -Property Priority -Minimum).Minimum
 $best = $null
-foreach ($match in @($matches | Where-Object { $_.Priority -eq $bestPriority })) {
+foreach ($match in @($m | Where-Object { $_.Priority -eq $bestPriority })) {
     if (-not $best) { $best = $match; continue }
     $comparison = Compare-WmtEpicVersion -Left $match.Version -Right $best.Version
     if ($comparison -eq 1) { $best = $match }
@@ -15813,7 +15821,7 @@ try { return ([WmtIconProbe]::Count($Path) -ge 1) }
 catch { return $false }
 }
 
-function Ensure-WmtIconReadableByShell {
+function Set-WmtIconReadableByShell {
 param([string]$Path)
 
 if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
@@ -15864,7 +15872,7 @@ if ($iconPath -eq $PreferredPath) { return $iconPath }
 # folder that was marked Low inherit that level, so the label of the app's own
 # icon is raised to Medium. The icon stays with the app and the app stays
 # portable: nothing is written outside the app folder.
-try { [void](Ensure-WmtIconReadableByShell -Path $iconPath) } catch {}
+try { [void](Set-WmtIconReadableByShell -Path $iconPath) } catch {}
 
 return $iconPath
 }
@@ -42272,10 +42280,10 @@ $script:WmtControlCache = @{}
 $script:WmtMainWindow = $window
 $script:WmtLastWindowInputUtc = [DateTime]::UtcNow
 try {
-    $wmtMouseHandler = [System.Windows.Input.MouseEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
-    $wmtMouseButtonHandler = [System.Windows.Input.MouseButtonEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
-    $wmtKeyHandler = [System.Windows.Input.KeyEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
-    $wmtWheelHandler = [System.Windows.Input.MouseWheelEventHandler] { param($sender, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtMouseHandler = [System.Windows.Input.MouseEventHandler] { param($s, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtMouseButtonHandler = [System.Windows.Input.MouseButtonEventHandler] { param($s, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtKeyHandler = [System.Windows.Input.KeyEventHandler] { param($s, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
+    $wmtWheelHandler = [System.Windows.Input.MouseWheelEventHandler] { param($s, $e) $script:WmtLastWindowInputUtc = [DateTime]::UtcNow }
     $window.Add_MouseMove($wmtMouseHandler)
     $window.Add_MouseDown($wmtMouseButtonHandler)
     $window.Add_MouseUp($wmtMouseButtonHandler)
@@ -48193,11 +48201,11 @@ if ($pnlQuickFind) {
 $myDeviceLivePage = Get-Ctrl "pnlMyDevice"
 if ($myDeviceLivePage) {
     $myDeviceLivePage.Add_IsVisibleChanged({
-        param($sender, $e)
-        if (-not $sender) { return }
+        param($s, $e)
+        if (-not $s) { return }
         # IsVisibleChanged bubbles from child controls; only react when the
         # page itself actually becomes visible or hidden.
-        $visible = [bool]$sender.IsVisible
+        $visible = [bool]$s.IsVisible
         if ($script:MyDeviceBatteryLivePageVisible -eq $visible) { return }
         $script:MyDeviceBatteryLivePageVisible = $visible
         try { Sync-MyDeviceBatteryLiveRefresh } catch {}
@@ -48207,15 +48215,15 @@ if ($window) {
     # Show and hide both change IsVisible without necessarily changing
     # WindowState, so watch both to start/stop the timer promptly.
     $window.Add_IsVisibleChanged({
-        param($sender, $e)
-        if (-not $sender) { return }
-        $visible = [bool]$sender.IsVisible
+        param($s, $e)
+        if (-not $s) { return }
+        $visible = [bool]$s.IsVisible
         if ($script:MyDeviceBatteryLiveWindowVisible -eq $visible) { return }
         $script:MyDeviceBatteryLiveWindowVisible = $visible
         try { Sync-MyDeviceBatteryLiveRefresh } catch {}
     })
     $window.Add_StateChanged({
-        param($sender, $e)
+        param($s, $e)
         try { Sync-MyDeviceBatteryLiveRefresh } catch {}
     })
 }
