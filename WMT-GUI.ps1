@@ -43557,6 +43557,27 @@ function Set-WmtTweakUnknownState {
         $button.Content = "$buttonContent ($Label)"
         $button.Style = ($window.FindResource('ActionBtn') -as [System.Windows.Style])
         $button.ToolTip = ($Label + [Environment]::NewLine + $Reason + [Environment]::NewLine + 'The control remains available; click to change this setting.')
+
+        # The Tweaks page and My Device shortcut expose the same setting. If it
+        # cannot be confirmed, both controls must show Unknown or the sibling
+        # keeps a stale known label. The guard prevents the mirror call from
+        # bouncing back to this button.
+        if (-not $script:TweakToggleSyncing) {
+            $siblingName = $null
+            try { $siblingName = $script:TweakToggleSiblingNames[$ButtonName] } catch {}
+            if ($siblingName -and $siblingName -ne $ButtonName) {
+                $siblingButton = Get-Ctrl $siblingName
+                if ($siblingButton) {
+                    $script:TweakToggleSyncing = $true
+                    try {
+                        Set-WmtTweakUnknownState -ButtonName $siblingName -Label $Label -Reason $Reason
+                    }
+                    finally {
+                        $script:TweakToggleSyncing = $false
+                    }
+                }
+            }
+        }
     }
     catch {}
 }
@@ -44392,6 +44413,8 @@ try {
     if ($null -ne $mmaEnabled) {
         Update-WmtTweakToggle $btnToggleMemCompress $mmaEnabled "Disable Mem Compression" "Enable Mem Compression"
         Update-WmtTweakToggle $btnMyDeviceMemCompressToggle $mmaEnabled "Disable Mem Compression" "Enable Mem Compression"
+    } else {
+        Set-WmtTweakUnknownState "btnToggleMemCompress" "Unknown" "WMT could not read the memory compression state."
     }
 
     $ap = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
@@ -81751,7 +81774,13 @@ if ($btnLibraryClearSearch) {
 $btnToggleMemCompress = Get-Ctrl "btnToggleMemCompress"
 if ($btnToggleMemCompress) {
 $btnToggleMemCompress.Add_Click({
-        $mma = Get-MMAgent
+        $mma = $null
+        try { $mma = Get-MMAgent -ErrorAction Stop } catch {}
+        if (-not $mma -or $null -eq $mma.MemoryCompression) {
+            Set-WmtTweakNonRegCacheValue "MMAgentMemoryCompression" $null
+            Set-WmtTweakUnknownState "btnToggleMemCompress" "Unknown" "WMT could not read the memory compression state."
+            return
+        }
         if ($mma -and $null -ne $mma.MemoryCompression) {
             if ([bool]$mma.MemoryCompression) {
                 Invoke-UiCommand { Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; Write-GuiLog "Memory compression disabled." } "Disabling memory compression..."
