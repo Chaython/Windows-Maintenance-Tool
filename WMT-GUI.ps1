@@ -43657,6 +43657,55 @@ catch {
 }
 }
 
+# Non-registry snapshot values (services, fsutil, powercfg, MMAgent, policies)
+# are only loaded by the background worker at startup. Toggle completions must
+# update the cache entries they just changed; otherwise the next
+# Update-TweakButtonStates pass re-applies the stale startup value over the
+# live result that the click handler already showed.
+function Set-WmtTweakNonRegCacheValue {
+param([string]$Name, $Value)
+if ([string]::IsNullOrWhiteSpace($Name)) { return }
+if (-not $script:TweakNonRegDataCache) { $script:TweakNonRegDataCache = @{} }
+$script:TweakNonRegDataCache[$Name] = $Value
+}
+
+# Refresh cached path-presence results after a toggle creates or removes the
+# registry key it tracks. Update-TweakButtonStates reads path checks from the
+# snapshot and never probes live, so a stale entry would keep the old label.
+function Update-WmtTweakPathCache {
+param([string[]]$Paths)
+if (-not $script:TweakButtonStatesPathChecks) { $script:TweakButtonStatesPathChecks = @{} }
+foreach ($p in $Paths) {
+    if ([string]::IsNullOrWhiteSpace($p)) { continue }
+    try { $script:TweakButtonStatesPathChecks[$p] = Get-WmtRegistryPathExists -Path $p }
+    catch { $script:TweakButtonStatesPathChecks[$p] = $false }
+}
+}
+
+# Service presets change SysMain and WSearch without going through their
+# individual toggles. Re-read both once after the preset finishes so the next
+# render cannot restore the pre-preset values from the startup snapshot.
+function Sync-WmtServiceTweakSnapshot {
+$sm = Get-Service "SysMain" -ErrorAction SilentlyContinue
+if ($sm) {
+    $smType = [string]$sm.StartType
+    Set-WmtTweakNonRegCacheValue "SysMainStartType" $smType
+    Update-WmtTweakToggle (Get-Ctrl "btnToggleSuperfetch") ($smType -ne "Disabled") "Disable Superfetch" "Enable Superfetch"
+}
+else {
+    Set-WmtTweakNonRegCacheValue "SysMainStartType" $null
+}
+$ws = Get-Service "WSearch" -ErrorAction SilentlyContinue
+if ($ws) {
+    $wsType = [string]$ws.StartType
+    Set-WmtTweakNonRegCacheValue "WSearchStartType" $wsType
+    Update-WmtTweakToggle (Get-Ctrl "btnToggleSearchIndex") ($wsType -ne "Automatic") "Reduce Indexing" "Default Indexing"
+}
+else {
+    Set-WmtTweakNonRegCacheValue "WSearchStartType" $null
+}
+}
+
 function Start-TweakButtonStatesDeferredUpdate {
 # Debounce: if called multiple times within 100ms, only run once.
 # Uses BeginInvoke at Background priority so the UI thread isn't blocked.
@@ -46179,6 +46228,8 @@ $btnToggleNTFSLastAccess.Add_Click({
             Invoke-UiCommand { $fsutilOutput = @(& fsutil behavior set DisableLastAccess 0 2>&1); if ($LASTEXITCODE -ne 0) { throw "fsutil failed: $($fsutilOutput -join ' ')" }; Write-GuiLog "NTFS Last Access time updates enabled." } "Enabling NTFS Last Access..."
         }
         $actualDisabled = Get-WmtFsutilDisableLastAccessState
+        Set-WmtTweakNonRegCacheValue "FsutilDisableLastAccess" $(if ($null -eq $actualDisabled) { $null } else { [bool]$actualDisabled })
+        Clear-WmtRegCache -PreserveUiSnapshot @("HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem")
         if ($null -eq $actualDisabled) { Set-WmtTweakUnknownState "btnToggleNTFSLastAccess" "Mode varies" "fsutil did not return a recognized DisableLastAccess value." }
         else { Update-WmtTweakToggle $btnToggleNTFSLastAccess $actualDisabled "Disable NTFS Last Access" "Enable NTFS Last Access" }
     })
@@ -46196,6 +46247,8 @@ $btnToggleNTFS83.Add_Click({
             Invoke-UiCommand { $fsutilOutput = @(& fsutil behavior set Disable8dot3 0 2>&1); if ($LASTEXITCODE -ne 0) { throw "fsutil failed: $($fsutilOutput -join ' ')" }; Write-GuiLog "NTFS 8.3 short names enabled globally." } "Enabling NTFS 8.3..."
         }
         $actualDisabled = Get-WmtFsutilDisable8dot3State
+        Set-WmtTweakNonRegCacheValue "FsutilDisable8dot3" $(if ($null -eq $actualDisabled) { $null } else { [bool]$actualDisabled })
+        Clear-WmtRegCache -PreserveUiSnapshot @("HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem")
         if ($null -eq $actualDisabled) { Set-WmtTweakUnknownState "btnToggleNTFS83" "Per-volume / mixed" "The global 8.3-name mode varies by volume or could not be queried." }
         else { Update-WmtTweakToggle $btnToggleNTFS83 $actualDisabled "Disable NTFS 8.3" "Enable NTFS 8.3" }
     })
@@ -46240,19 +46293,24 @@ if ($btnToggleCmdHere) {
 $btnToggleCmdHere.Add_Click({
         $p = "HKCU:\Software\Classes\Directory\shell\WmtCmdHere"
         $exists = (Get-WmtRegistryPathExists -Path $p)
+        $complete = {
+            Update-WmtTweakPathCache @($p)
+            $existsNow = Get-WmtRegistryPathExists -Path $p
+            Update-WmtTweakToggle $btnToggleCmdHere $existsNow "Remove CMD Here" "Add CMD Here"
+        }.GetNewClosure()
         if ($exists) {
-            Invoke-UiCommand { Remove-WmtRegKeyTree $p; Write-GuiLog "Open CMD Here removed." } "Removing CMD Here..."
+            Invoke-UiCommand { param([string]$Path) Remove-WmtRegKeyTree $Path; Write-GuiLog "Open CMD Here removed." } "Removing CMD Here..." -ArgumentList $p -OnComplete $complete
         }
         else {
             Invoke-UiCommand {
-                New-WmtRegKey $p
-                Set-WmtRegDefaultValue $p "Open Command Prompt Here"
-                New-WmtRegKey "$p\command"
-                Set-WmtRegDefaultValue "$p\command" 'cmd.exe /k "cd %V"' 
+                param([string]$Path)
+                New-WmtRegKey $Path
+                Set-WmtRegDefaultValue $Path "Open Command Prompt Here"
+                New-WmtRegKey "$Path\command"
+                Set-WmtRegDefaultValue "$Path\command" 'cmd.exe /k "cd %V"'
                 Write-GuiLog "Open CMD Here added."
-            } "Adding CMD Here..."
+            } "Adding CMD Here..." -ArgumentList $p -OnComplete $complete
         }
-        Update-WmtTweakToggle $btnToggleCmdHere (-not $exists) "Remove CMD Here" "Add CMD Here"
     })
 }
 
@@ -46263,20 +46321,25 @@ $btnToggleNotepadCtx.Add_Click({
         # Use .NET-native check — Test-Path treats '*' as a glob and triggers
         # expensive recursive enumeration on the registry provider (hang 0xCFFFFFFF).
         $exists = Get-WmtRegistryPathExists -Path $p
+        $complete = {
+            Update-WmtTweakPathCache @($p)
+            $existsNow = Get-WmtRegistryPathExists -Path $p
+            Update-WmtTweakToggle $btnToggleNotepadCtx $existsNow "Remove Notepad" "Add Notepad"
+        }.GetNewClosure()
         if ($exists) {
-            Invoke-UiCommand { Remove-WmtRegKeyTree $p; Write-GuiLog "Open with Notepad removed." } "Removing Notepad menu..."
+            Invoke-UiCommand { param([string]$Path) Remove-WmtRegKeyTree $Path; Write-GuiLog "Open with Notepad removed." } "Removing Notepad menu..." -ArgumentList $p -OnComplete $complete
         }
         else {
             Invoke-UiCommand {
-                New-WmtRegKey $p
-                Set-WmtRegDefaultValue $p "Open with Notepad"
-                Set-WmtRegString $p "Icon" "notepad.exe"
-                New-WmtRegKey "$p\command"
-                Set-WmtRegDefaultValue "$p\command" 'notepad.exe "%1"' 
+                param([string]$Path)
+                New-WmtRegKey $Path
+                Set-WmtRegDefaultValue $Path "Open with Notepad"
+                Set-WmtRegString $Path "Icon" "notepad.exe"
+                New-WmtRegKey "$Path\command"
+                Set-WmtRegDefaultValue "$Path\command" 'notepad.exe "%1"'
                 Write-GuiLog "Open with Notepad added."
-            } "Adding Notepad menu..."
+            } "Adding Notepad menu..." -ArgumentList $p -OnComplete $complete
         }
-        Update-WmtTweakToggle $btnToggleNotepadCtx (-not $exists) "Remove Notepad" "Add Notepad"
     })
 }
 
@@ -46530,10 +46593,26 @@ Register-WmtTweakButton "btnA11ySettings" { Start-Process "ms-settings:easeofacc
 $btnTogglePSExec = Get-Ctrl "btnTogglePSExec"
 if ($btnTogglePSExec) {
 $btnTogglePSExec.Add_Click({
+        $complete = {
+            param($results)
+            $state = @($results | Where-Object { $_ -and $null -ne $_.EffectivePolicy } | Select-Object -Last 1)[0]
+            $effective = if ($state) { [string]$state.EffectivePolicy } else { $null }
+            if (-not $effective) { try { $effective = Get-ExecutionPolicy -ErrorAction SilentlyContinue } catch {} }
+            Set-WmtTweakNonRegCacheValue "ExecutionPolicy" $effective
+            if ($effective -eq "Restricted") {
+                Update-WmtTweakToggle $btnTogglePSExec $true "Disable PS Execution" "Enable PS Execution"
+            } elseif ($effective) {
+                Update-WmtTweakToggle $btnTogglePSExec $false "Disable PS Execution" "Enable PS Execution"
+            } else {
+                Set-WmtTweakUnknownState "btnTogglePSExec" "Not set" "WMT could not read the effective PowerShell execution policy after the change."
+            }
+        }.GetNewClosure()
+
         $machinePolicy = Get-ExecutionPolicy -Scope MachinePolicy -ErrorAction SilentlyContinue
         $userPolicy = Get-ExecutionPolicy -Scope UserPolicy -ErrorAction SilentlyContinue
         if ($machinePolicy -ne "Undefined" -or $userPolicy -ne "Undefined") {
             $effective = Get-ExecutionPolicy -ErrorAction SilentlyContinue
+            Set-WmtTweakNonRegCacheValue "ExecutionPolicy" $effective
             Write-GuiLog "PowerShell execution policy is enforced by Group Policy; WMT cannot override MachinePolicy/UserPolicy from CurrentUser scope."
             if ($effective -eq "Restricted") {
                 Update-WmtTweakToggle $btnTogglePSExec $true "Disable PS Execution" "Enable PS Execution"
@@ -46546,23 +46625,14 @@ $btnTogglePSExec.Add_Click({
         }
 
         $current = Get-ExecutionPolicy -Scope CurrentUser -ErrorAction SilentlyContinue
-        if ($current -eq "Restricted") {
-            Invoke-UiCommand { Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force; Write-GuiLog "PowerShell execution set to RemoteSigned (scripts allowed)." } "Enabling script execution..."
-        }
-        else {
-            Invoke-UiCommand { Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Restricted -Force; Write-GuiLog "PowerShell execution set to Restricted (no scripts)." } "Disabling script execution..."
-        }
-
-        # Read back the effective policy instead of inferring success from the
-        # pre-change CurrentUser value. Set-ExecutionPolicy can be blocked or fail.
-        $effective = Get-ExecutionPolicy -ErrorAction SilentlyContinue
-        if ($effective -eq "Restricted") {
-            Update-WmtTweakToggle $btnTogglePSExec $true "Disable PS Execution" "Enable PS Execution"
-        } elseif ($effective) {
-            Update-WmtTweakToggle $btnTogglePSExec $false "Disable PS Execution" "Enable PS Execution"
-        } else {
-            Set-WmtTweakUnknownState "btnTogglePSExec" "Not set" "WMT could not read the effective PowerShell execution policy after the change."
-        }
+        $newPolicy = if ($current -eq "Restricted") { "RemoteSigned" } else { "Restricted" }
+        $message = if ($current -eq "Restricted") { "Enabling script execution..." } else { "Disabling script execution..." }
+        Invoke-UiCommand {
+            param([string]$Policy)
+            Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy $Policy -Force
+            Write-GuiLog "PowerShell execution policy set to $Policy."
+            [pscustomobject]@{ EffectivePolicy = [string](Get-ExecutionPolicy -ErrorAction SilentlyContinue) }
+        } $message -ArgumentList $newPolicy -OnComplete $complete
     })
 }
 
@@ -67696,8 +67766,11 @@ $btnToggleDrvUpdates.Add_Click({
         else {
             Invoke-DriverUpdates -Enable:$false
         }
+        # Invoke-DriverUpdates runs synchronously, so re-read the value it wrote
+        # and sync the separately cached startup snapshot to the actual result.
         $currentlyDisabled = $false
         try { $val = Get-ItemProperty -Path $drvWUPath -Name "SearchOrderConfig" -ErrorAction SilentlyContinue; if ($val -and [int]$val.SearchOrderConfig -eq 1) { $currentlyDisabled = $true } } catch {}
+        Set-WmtTweakNonRegCacheValue "DrvSearchOrder" $(if ($currentlyDisabled) { 1 } else { 0 })
         Update-WmtTweakToggle $btnToggleDrvUpdates (-not $currentlyDisabled) "Disable Auto-Drivers" "Enable Auto-Drivers" "Toggle automatic driver updates via Windows Update."
     })
 }
@@ -67715,6 +67788,7 @@ $btnToggleDrvMeta.Add_Click({
         }
         $currentlyDisabled = $false
         try { $val = Get-ItemProperty -Path $drvMetaPath -Name "PreventDeviceMetadataFromNetwork" -ErrorAction SilentlyContinue; if ($val -and [int]$val.PreventDeviceMetadataFromNetwork -eq 1) { $currentlyDisabled = $true } } catch {}
+        Set-WmtTweakNonRegCacheValue "DrvMetadata" $(if ($currentlyDisabled) { 1 } else { 0 })
         Update-WmtTweakToggle $btnToggleDrvMeta (-not $currentlyDisabled) "Disable Metadata" "Enable Metadata" "Toggle device metadata downloads (icons/info) from the internet."
     })
 }
@@ -75846,6 +75920,7 @@ if ($btnNavDownloads) { $btnNavDownloads.Add_Click({ Show-DownloadStats }) }
 
 # --- PERFORMANCE TWEAKS WITH REVERT ---
 $btnPerfServicesManual.Add_Click({
+    $done = { Sync-WmtServiceTweakSnapshot }.GetNewClosure()
     Invoke-WmtUiBackgroundCommand -Name "OptimizeServicesManual" -Msg "Optimizing services..." -Sb {
         Write-Output "Optimizing services to Manual..."
         $services = @('DiagTrack', 'dmwappushservice', 'MapsBroker', 'lfsvc', 'SharedAccess', 'WbioSrvc', 'WMPNetworkSvc', 'icssvc', 'WpnService', 'PcaSvc', 'SessionEnv', 'TermService', 'UmRdpService', 'RemoteRegistry', 'RemoteAccess', 'shpamsvc', 'TapiSrv', 'TabletInputService', 'lmhosts', 'SNMPTrap', 'WebClient', 'WerSvc', 'Wecsvc', 'SDRSVC', 'fdPHost', 'FDResPub', 'HomeGroupListener', 'HomeGroupProvider', 'upnphost', 'SSDPSRV', 'swprv', 'smphost', 'SysMain', 'TrkWks', 'WMPNetworkSvc', 'WMPNetworkSvc', 'iphlpsvc', 'MSiSCSI', 'WSearch', 'WinRM', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc')
@@ -75860,18 +75935,11 @@ $btnPerfServicesManual.Add_Click({
             catch {}
         }
         Write-Output "Services optimization complete!"
-    } | Out-Null
-    # Deferred to ContentRendered: Update-TweakButtonStates
+    } -OnComplete $done | Out-Null
 })
 
 $btnPerfServicesRevert.Add_Click({
-    $done = {
-        param($results)
-        if ($btnToggleSuperfetch) {
-            $sm = Get-Service "SysMain" -ErrorAction SilentlyContinue
-            if ($sm) { Update-WmtTweakToggle $btnToggleSuperfetch ($sm.StartType -ne 'Disabled') "Disable Superfetch" "Enable Superfetch" }
-        }
-    }.GetNewClosure()
+    $done = { Sync-WmtServiceTweakSnapshot }.GetNewClosure()
     Invoke-WmtUiBackgroundCommand -Name "RestoreServicesDefault" -Msg "Reverting services..." -Sb {
         Write-Output "Reverting services to default..."
         $services = @('DiagTrack', 'dmwappushservice', 'MapsBroker', 'WpnService', 'PcaSvc', 'WerSvc', 'SysMain', 'WSearch', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc', 'iphlpsvc')
@@ -75917,10 +75985,17 @@ if ($btnToggleSuperfetch) { $btnToggleSuperfetch.Add_Click({
     $complete = {
         param($results)
         $state = @($results | Where-Object { $_ -and $null -ne $_.IsOn } | Select-Object -Last 1)[0]
-        if ($state) { Update-WmtTweakToggle $btnToggleSuperfetch ([bool]$state.IsOn) "Disable Superfetch" "Enable Superfetch" }
+        if ($state) {
+            Set-WmtTweakNonRegCacheValue "SysMainStartType" $(if ([bool]$state.IsOn) { "Automatic" } else { "Disabled" })
+            Update-WmtTweakToggle $btnToggleSuperfetch ([bool]$state.IsOn) "Disable Superfetch" "Enable Superfetch"
+        }
+        else {
+            Set-WmtTweakNonRegCacheValue "SysMainStartType" $null
+        }
     }.GetNewClosure()
     $failed = {
         param($errorRecord)
+        Set-WmtTweakNonRegCacheValue "SysMainStartType" $null
         Set-WmtTweakUnknownState "btnToggleSuperfetch" "Unknown" "WMT could not read or update the SysMain service."
     }.GetNewClosure()
     Invoke-UiCommand {
@@ -76384,6 +76459,14 @@ function Invoke-WmtWindowsUpdatePreset {
     $stateAfterApply = $PresetState
     $completed = {
         param($results)
+        # The worker writes policy values and changes the service directly, so
+        # refresh both snapshot stores before the next render recomputes state.
+        Set-WmtTweakNonRegCacheValue "WuauservStartType" $StartupType
+        Set-WmtTweakNonRegCacheValue "WuauservStatus" $(if ($Running) { "Running" } else { "Stopped" })
+        Clear-WmtRegCache -PreserveUiSnapshot @(
+            "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
+        )
         Set-WmtWindowsUpdatePresetState -State $stateAfterApply
     }.GetNewClosure()
     Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments -OnComplete $completed -Sb {
@@ -76818,22 +76901,28 @@ $btnToggleCtxMenu.Add_Click({
         $clsidKey = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
         $inprocKey = "$clsidKey\InprocServer32"
         $classicInstalled = Get-WmtRegistryPathExists -Path $inprocKey
+        $complete = {
+            Update-WmtTweakPathCache @($inprocKey)
+            $installedNow = Get-WmtRegistryPathExists -Path $inprocKey
+            Update-WmtTweakToggle $btnToggleCtxMenu $installedNow "Classic Right-Click" "Modern Right-Click"
+        }.GetNewClosure()
         if ($classicInstalled) {
             Invoke-UiCommand {
-                Remove-WmtRegKeyTree $clsidKey
+                param([string]$ClsidKey)
+                Remove-WmtRegKeyTree $ClsidKey
                 Stop-Process -Name "explorer" -Force -ErrorAction SilentlyContinue
                 Write-GuiLog "Modern context menu restored."
-            } "Restoring modern menu..."
+            } "Restoring modern menu..." -ArgumentList $clsidKey -OnComplete $complete
         }
         else {
             Invoke-UiCommand {
-                New-WmtRegKey $inprocKey
-                Set-WmtRegDefaultValue $inprocKey ""
+                param([string]$InprocKey)
+                New-WmtRegKey $InprocKey
+                Set-WmtRegDefaultValue $InprocKey ""
                 Stop-Process -Name "explorer" -Force -ErrorAction SilentlyContinue
                 Write-GuiLog "Classic context menu enabled."
-            } "Enabling classic menu..."
+            } "Enabling classic menu..." -ArgumentList $inprocKey -OnComplete $complete
         }
-        Update-WmtTweakToggle $btnToggleCtxMenu (-not $classicInstalled) "Classic Right-Click" "Modern Right-Click"
     })
 }
 
@@ -76841,20 +76930,27 @@ $btnToggleTakeOwnership = Get-Ctrl "btnToggleTakeOwnership"
 if ($btnToggleTakeOwnership) {
 $btnToggleTakeOwnership.Add_Click({
         $installed = ((Get-WmtRegistryPathExists -Path "HKCR:\*\shell\WMT_TakeOwnership") -or (Get-WmtRegistryPathExists -Path "HKCR:\Directory\shell\WMT_TakeOwnership") -or (Get-WmtRegistryPathExists -Path "HKCR:\Drive\shell\WMT_TakeOwnership"))
+        $complete = {
+            Update-WmtTweakPathCache @(
+                "HKCR:\*\shell\WMT_TakeOwnership",
+                "HKCR:\Directory\shell\WMT_TakeOwnership",
+                "HKCR:\Drive\shell\WMT_TakeOwnership"
+            )
+            $installedNow = ((Get-WmtRegistryPathExists -Path "HKCR:\*\shell\WMT_TakeOwnership") -or (Get-WmtRegistryPathExists -Path "HKCR:\Directory\shell\WMT_TakeOwnership") -or (Get-WmtRegistryPathExists -Path "HKCR:\Drive\shell\WMT_TakeOwnership"))
+            Update-WmtTweakToggle $btnToggleTakeOwnership $installedNow "Remove Take Ownership" "Add Take Ownership"
+        }.GetNewClosure()
         if ($installed) {
             Invoke-UiCommand {
                 Set-WmtTakeOwnershipMenu -Enable $false
                 Write-GuiLog "Take Ownership context menu removed."
-            } "Removing Take Ownership..."
+            } "Removing Take Ownership..." -OnComplete $complete
         }
         else {
             Invoke-UiCommand {
                 Set-WmtTakeOwnershipMenu -Enable $true
                 Write-GuiLog "Take Ownership context menu added (files, folders, drives)."
-            } "Adding Take Ownership..."
+            } "Adding Take Ownership..." -OnComplete $complete
         }
-        $installedNow = ((Get-WmtRegistryPathExists -Path "HKCR:\*\shell\WMT_TakeOwnership") -or (Get-WmtRegistryPathExists -Path "HKCR:\Directory\shell\WMT_TakeOwnership") -or (Get-WmtRegistryPathExists -Path "HKCR:\Drive\shell\WMT_TakeOwnership"))
-        Update-WmtTweakToggle $btnToggleTakeOwnership $installedNow "Remove Take Ownership" "Add Take Ownership"
     })
 }
 
@@ -76863,20 +76959,27 @@ if ($btnTogglePsHere) {
 $btnTogglePsHere.Add_Click({
         $regPath = "HKCR:\Directory\Background\shell\WMT_OpenPowerShell"
         $installed = ((Get-WmtRegistryPathExists -Path $regPath) -or (Get-WmtRegistryPathExists -Path "HKCR:\Directory\shell\WMT_OpenPowerShell") -or (Get-WmtRegistryPathExists -Path "HKCR:\Drive\shell\WMT_OpenPowerShell"))
+        $complete = {
+            Update-WmtTweakPathCache @(
+                "HKCR:\Directory\Background\shell\WMT_OpenPowerShell",
+                "HKCR:\Directory\shell\WMT_OpenPowerShell",
+                "HKCR:\Drive\shell\WMT_OpenPowerShell"
+            )
+            $installedNow = ((Get-WmtRegistryPathExists -Path $regPath) -or (Get-WmtRegistryPathExists -Path "HKCR:\Directory\shell\WMT_OpenPowerShell") -or (Get-WmtRegistryPathExists -Path "HKCR:\Drive\shell\WMT_OpenPowerShell"))
+            Update-WmtTweakToggle $btnTogglePsHere $installedNow "Remove PowerShell Here" "Add PowerShell Here"
+        }.GetNewClosure()
         if ($installed) {
             Invoke-UiCommand {
                 Set-WmtPowerShellHereMenu -Enable $false
                 Write-GuiLog "PowerShell Here context menu removed."
-            } "Removing PowerShell Here..."
+            } "Removing PowerShell Here..." -OnComplete $complete
         }
         else {
             Invoke-UiCommand {
                 Set-WmtPowerShellHereMenu -Enable $true
                 Write-GuiLog "PowerShell Here context menu added for folders, drives, and folder backgrounds."
-            } "Adding PowerShell Here..."
+            } "Adding PowerShell Here..." -OnComplete $complete
         }
-        $installedNow = ((Get-WmtRegistryPathExists -Path $regPath) -or (Get-WmtRegistryPathExists -Path "HKCR:\Directory\shell\WMT_OpenPowerShell") -or (Get-WmtRegistryPathExists -Path "HKCR:\Drive\shell\WMT_OpenPowerShell"))
-        Update-WmtTweakToggle $btnTogglePsHere $installedNow "Remove PowerShell Here" "Add PowerShell Here"
     })
 }
 
@@ -76987,10 +77090,17 @@ $btnToggleSearchIndex.Add_Click({
         $complete = {
             param($results)
             $state = @($results | Where-Object { $_ -and $null -ne $_.IsOn } | Select-Object -Last 1)[0]
-            if ($state) { Update-WmtTweakToggle $btnToggleSearchIndex ([bool]$state.IsOn) "Reduce Indexing" "Default Indexing" }
+            if ($state) {
+                Set-WmtTweakNonRegCacheValue "WSearchStartType" $(if ([bool]$state.IsOn) { "Automatic" } else { "Manual" })
+                Update-WmtTweakToggle $btnToggleSearchIndex (-not [bool]$state.IsOn) "Reduce Indexing" "Default Indexing"
+            }
+            else {
+                Set-WmtTweakNonRegCacheValue "WSearchStartType" $null
+            }
         }.GetNewClosure()
         $failed = {
             param($errorRecord)
+            Set-WmtTweakNonRegCacheValue "WSearchStartType" $null
             Set-WmtTweakUnknownState "btnToggleSearchIndex" "Unknown" "WMT could not read or update the Windows Search service."
         }.GetNewClosure()
         Invoke-UiCommand {
@@ -77306,9 +77416,34 @@ Register-WmtTweakButton "btnSecurityCfaOpen" {
 try { Start-Process "windowsdefender://RansomwareProtection" } catch { Start-Process "ms-settings:windowsdefender" }
 }
 
-Register-WmtTweakButton "btnPowerBatterySaverOff" { Invoke-UiCommand { Set-WmtPowerSettingIndex "SUB_ENERGYSAVER" "ESBATTTHRESHOLD" 0 -DCOnly; Write-GuiLog "Battery saver threshold set to 0%." } "Setting battery saver threshold..." }
-Register-WmtTweakButton "btnPowerBatterySaver20" { Invoke-UiCommand { Set-WmtPowerSettingIndex "SUB_ENERGYSAVER" "ESBATTTHRESHOLD" 20 -DCOnly; Write-GuiLog "Battery saver threshold set to 20%." } "Setting battery saver threshold..." }
-Register-WmtTweakButton "btnPowerBatterySaver50" { Invoke-UiCommand { Set-WmtPowerSettingIndex "SUB_ENERGYSAVER" "ESBATTTHRESHOLD" 50 -DCOnly; Write-GuiLog "Battery saver threshold set to 50%." } "Setting battery saver threshold..." }
+function Register-WmtBatterySaverPreset {
+param(
+    [Parameter(Mandatory = $true)][string]$ButtonName,
+    [Parameter(Mandatory = $true)][int]$Value,
+    [Parameter(Mandatory = $true)][string]$Message
+)
+$button = Get-Ctrl $ButtonName
+if (-not $button) { return }
+$complete = {
+    param($results)
+    Set-WmtTweakNonRegCacheValue "BatterySaverThreshold" $Value
+    Set-WmtBatterySaverPresetState -Threshold $Value
+}.GetNewClosure()
+$failed = {
+    param($errorRecord)
+    Set-WmtTweakNonRegCacheValue "BatterySaverThreshold" $null
+}.GetNewClosure()
+$button.Add_Click({
+    Invoke-UiCommand {
+        param([int]$Threshold)
+        Set-WmtPowerSettingIndex "SUB_ENERGYSAVER" "ESBATTTHRESHOLD" $Threshold -DCOnly
+        Write-GuiLog "Battery saver threshold set to $Threshold%."
+    } $Message -ArgumentList $Value -OnComplete $complete -OnError $failed
+}.GetNewClosure())
+}
+Register-WmtBatterySaverPreset -ButtonName "btnPowerBatterySaverOff" -Value 0 -Message "Setting battery saver threshold..."
+Register-WmtBatterySaverPreset -ButtonName "btnPowerBatterySaver20" -Value 20 -Message "Setting battery saver threshold..."
+Register-WmtBatterySaverPreset -ButtonName "btnPowerBatterySaver50" -Value 50 -Message "Setting battery saver threshold..."
 
 function Invoke-WmtPowerSettingToggle {
     param(
@@ -77318,20 +77453,25 @@ function Invoke-WmtPowerSettingToggle {
         [Parameter(Mandatory = $true)][string]$Setting,
         [Parameter(Mandatory = $true)][string]$OnLabel,
         [Parameter(Mandatory = $true)][string]$OffLabel,
-        [Parameter(Mandatory = $true)][string]$Message
+        [Parameter(Mandatory = $true)][string]$Message,
+        [string[]]$NonRegCacheKeys = @()
     )
 
     $completed = {
         param($results)
         $state = @($results | Where-Object { $_ -and $null -ne $_.IsKnown } | Select-Object -Last 1)[0]
         if (-not $state -or -not [bool]$state.IsKnown) {
+            foreach ($cacheKey in $NonRegCacheKeys) { Set-WmtTweakNonRegCacheValue $cacheKey $null }
             Set-WmtTweakUnknownState $ButtonName "Not confirmed" "Powercfg did not return both AC and DC values."
             return
         }
+        $cacheValue = if ([bool]$state.IsOn) { 1 } else { 0 }
+        foreach ($cacheKey in $NonRegCacheKeys) { Set-WmtTweakNonRegCacheValue $cacheKey $cacheValue }
         Update-WmtTweakToggle $Button ([bool]$state.IsOn) $OnLabel $OffLabel
     }.GetNewClosure()
     $failed = {
         param($errorRecord)
+        foreach ($cacheKey in $NonRegCacheKeys) { Set-WmtTweakNonRegCacheValue $cacheKey $null }
         Set-WmtTweakUnknownState $ButtonName "Not confirmed" "Powercfg could not read or update this setting."
     }.GetNewClosure()
     $arguments = [object[]]::new(2)
@@ -77406,14 +77546,14 @@ $btnToggleUsbSuspend = Get-Ctrl "btnToggleUsbSuspend"
 if ($btnToggleUsbSuspend) {
 $btnToggleUsbSuspend.Add_Click({
         $usbSub = "2a737441-1930-4402-8d77-b2bebba308a3"; $usbSetting = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
-        Invoke-WmtPowerSettingToggle -Button $btnToggleUsbSuspend -ButtonName "btnToggleUsbSuspend" -SubGroup $usbSub -Setting $usbSetting -OnLabel "USB Suspend On" -OffLabel "USB Suspend Off" -Message "Updating USB selective suspend..."
+        Invoke-WmtPowerSettingToggle -Button $btnToggleUsbSuspend -ButtonName "btnToggleUsbSuspend" -SubGroup $usbSub -Setting $usbSetting -OnLabel "USB Suspend On" -OffLabel "USB Suspend Off" -Message "Updating USB selective suspend..." -NonRegCacheKeys @("UsbSuspendAC", "UsbSuspendDC")
     })
 }
 $btnTogglePcie = Get-Ctrl "btnTogglePcie"
 if ($btnTogglePcie) {
 $btnTogglePcie.Add_Click({
         $pcieSub = "501a4d13-42af-4429-9fd1-a8218c268e20"; $pcieSetting = "ee12f906-d277-404b-b6da-e5fa1a576df5"
-        Invoke-WmtPowerSettingToggle -Button $btnTogglePcie -ButtonName "btnTogglePcie" -SubGroup $pcieSub -Setting $pcieSetting -OnLabel "PCIe Savings" -OffLabel "PCIe Savings Off" -Message "Updating PCIe link state savings..."
+        Invoke-WmtPowerSettingToggle -Button $btnTogglePcie -ButtonName "btnTogglePcie" -SubGroup $pcieSub -Setting $pcieSetting -OnLabel "PCIe Savings" -OffLabel "PCIe Savings Off" -Message "Updating PCIe link state savings..." -NonRegCacheKeys @("PcieASPMAc", "PcieASPMDc")
     })
 }
 
@@ -81096,13 +81236,15 @@ if ($btnToggleMemCompress) {
 $btnToggleMemCompress.Add_Click({
         $mma = Get-MMAgent
         if ($mma -and $null -ne $mma.MemoryCompression) {
+            $nextCompression = -not [bool]$mma.MemoryCompression
             if ([bool]$mma.MemoryCompression) {
                 Invoke-UiCommand { Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; Write-GuiLog "Memory compression disabled." } "Disabling memory compression..."
             }
             else {
                 Invoke-UiCommand { Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; Write-GuiLog "Memory compression enabled." } "Enabling memory compression..."
             }
-            Update-WmtTweakToggle $btnToggleMemCompress (-not [bool]$mma.MemoryCompression) "Disable Mem Compression" "Enable Mem Compression"
+            Set-WmtTweakNonRegCacheValue "MMAgentMemoryCompression" $nextCompression
+            Update-WmtTweakToggle $btnToggleMemCompress $nextCompression "Disable Mem Compression" "Enable Mem Compression"
         }
     })
 }
