@@ -33359,7 +33359,8 @@ $startBenchmark = {
 
     [void]$state["Lines"].Add("Storage Benchmark (Native Direct I/O)")
     [void]$state["Lines"].Add("Target: $targetLabel | Size: $selectedSize MB")
-    [void]$state["Lines"].Add("Note: Uses direct volume mappings to test physical capabilities.")
+    [void]$state["Lines"].Add("Note: Unbuffered direct file I/O; the Windows file cache is bypassed.")
+    [void]$state["Lines"].Add("Method: Each test discards a warm-up pass and reports the median of 3 measured passes.")
     [void]$state["Lines"].Add("")
 
     Set-WmtThemedBrush -Object $statusText -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey "Warning"
@@ -33669,10 +33670,117 @@ public static class NativeDiskBenchmark {
     }
 
     public static BenchmarkMeasure MeasureQueued(string path, long totalBytes, int blockSize, int queueDepth, double durationSeconds, bool isWrite, bool isRandom) {
-        totalBytes = AlignBytes(totalBytes, blockSize);
-        long blockCount = totalBytes / blockSize;
+        return MeasureQueuedCore(path, totalBytes, totalBytes, blockSize, queueDepth, durationSeconds, isWrite, isRandom, Environment.TickCount, null, false);
+    }
+
+    // Runs several independent IOCP readers/writers so the reported number is
+    // limited by the drive rather than by one completion-processing thread.
+    public static BenchmarkMeasure MeasureParallel(string path, long totalBytes, int blockSize, int queueDepth, int threadCount, double durationSeconds, bool isWrite, bool isRandom) {
+        long alignedTotal = AlignBytes(totalBytes, blockSize);
+        long totalBlocks = alignedTotal / blockSize;
+        threadCount = (int)Math.Min((long)Math.Max(1, threadCount), totalBlocks);
+        if (threadCount <= 1 || !isRandom) {
+            return MeasureQueued(path, alignedTotal, blockSize, queueDepth, durationSeconds, isWrite, isRandom);
+        }
+
         bool timedRun = durationSeconds > 0;
-        int operationLimit = timedRun ? int.MaxValue : (int)blockCount;
+        long bytesPerThread = 0;
+        if (!timedRun) {
+            bytesPerThread = (totalBlocks / threadCount) * blockSize;
+            if (bytesPerThread < blockSize) {
+                return MeasureQueued(path, alignedTotal, blockSize, queueDepth, durationSeconds, isWrite, isRandom);
+            }
+        }
+
+        ParallelWorkerResult[] results = new ParallelWorkerResult[threadCount];
+        System.Threading.Thread[] threads = new System.Threading.Thread[threadCount];
+        System.Threading.ManualResetEvent startGate = new System.Threading.ManualResetEvent(false);
+        Stopwatch sharedStopwatch = new Stopwatch();
+        int seedBase = Environment.TickCount;
+
+        for (int i = 0; i < threadCount; i++) {
+            int index = i;
+            results[i] = new ParallelWorkerResult();
+            threads[i] = new System.Threading.Thread(delegate() {
+                try {
+                    startGate.WaitOne();
+                    results[index].Measure = MeasureQueuedCore(
+                        path,
+                        timedRun ? alignedTotal : bytesPerThread,
+                        alignedTotal,
+                        blockSize,
+                        queueDepth,
+                        durationSeconds,
+                        isWrite,
+                        true,
+                        seedBase + (index * 7919),
+                        sharedStopwatch,
+                        true);
+                }
+                catch (Exception ex) {
+                    results[index].Error = ex;
+                }
+            });
+            threads[i].IsBackground = true;
+        }
+
+        try {
+            for (int i = 0; i < threadCount; i++) {
+                threads[i].Start();
+            }
+            sharedStopwatch.Start();
+            startGate.Set();
+            for (int i = 0; i < threadCount; i++) {
+                threads[i].Join();
+            }
+        }
+        finally {
+            sharedStopwatch.Stop();
+            startGate.Set();
+            for (int i = 0; i < threadCount; i++) {
+                try {
+                    if (threads[i] != null && threads[i].IsAlive) { threads[i].Join(); }
+                }
+                catch {}
+            }
+            startGate.Close();
+        }
+
+        Exception workerError = null;
+        long totalCompletedBytes = 0;
+        long totalOperations = 0;
+        for (int i = 0; i < threadCount; i++) {
+            if (results[i].Error != null && workerError == null) { workerError = results[i].Error; }
+            if (results[i].Measure != null) {
+                totalCompletedBytes += results[i].Measure.Bytes;
+                totalOperations += results[i].Measure.Operations;
+            }
+        }
+
+        if (workerError != null) { throw new InvalidOperationException("Parallel benchmark worker failed.", workerError); }
+        if (totalOperations > int.MaxValue) { throw new InvalidOperationException("Parallel benchmark result is too large to report."); }
+
+        return new BenchmarkMeasure {
+            Bytes = totalCompletedBytes,
+            Operations = (int)totalOperations,
+            Seconds = sharedStopwatch.Elapsed.TotalSeconds
+        };
+    }
+
+    private sealed class ParallelWorkerResult {
+        public BenchmarkMeasure Measure;
+        public Exception Error;
+    }
+
+    // spanBytes is the random-offset range. It can be larger than totalBytes so
+    // concurrent workers still sample the whole test file instead of one slice.
+    private static BenchmarkMeasure MeasureQueuedCore(string path, long totalBytes, long spanBytes, int blockSize, int queueDepth, double durationSeconds, bool isWrite, bool isRandom, int randomSeed, Stopwatch sharedStopwatch, bool shareWriteHandle) {
+        totalBytes = AlignBytes(totalBytes, blockSize);
+        spanBytes = AlignBytes(spanBytes, blockSize);
+        long blockCount = spanBytes / blockSize;
+        long measuredBlocks = totalBytes / blockSize;
+        bool timedRun = durationSeconds > 0;
+        int operationLimit = timedRun ? int.MaxValue : (int)measuredBlocks;
         queueDepth = Math.Max(1, Math.Min(queueDepth, operationLimit));
 
         NativeIoSlot[] slots = new NativeIoSlot[queueDepth];
@@ -33681,26 +33789,28 @@ public static class NativeDiskBenchmark {
 
         try {
             for (int i = 0; i < queueDepth; i++) {
-                slots[i] = new NativeIoSlot(blockSize, Environment.TickCount + i);
+                slots[i] = new NativeIoSlot(blockSize, randomSeed + i);
             }
 
             uint access = isWrite ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
-            uint share = isWrite ? 0 : (FILE_SHARE_READ | FILE_SHARE_WRITE);
+            uint share = (isWrite && !shareWriteHandle) ? 0 : (FILE_SHARE_READ | FILE_SHARE_WRITE);
 
-            // --- THE BUG FIX IS HERE ---
             // We pass 'false' for writeThrough so the SSD can use its DRAM/SLC hardware caches normally.
             handle = OpenNativeFile(path, access, OPEN_EXISTING, isRandom, false, share, true);
 
             completionPort = CreateIoCompletionPort(handle, IntPtr.Zero, UIntPtr.Zero, 1);
 
-            Random random = isRandom ? new Random(Environment.TickCount) : null;
+            Random random = isRandom ? new Random(randomSeed) : null;
             int completed = 0;
             int issued = 0;
             long nextSequentialBlock = 0;
             System.Collections.Generic.Dictionary<IntPtr, NativeIoSlot> slotByOverlapped = new System.Collections.Generic.Dictionary<IntPtr, NativeIoSlot>(queueDepth);
 
-            Stopwatch stopwatch = new Stopwatch();
-            stopwatch.Start();
+            Stopwatch stopwatch = sharedStopwatch;
+            if (stopwatch == null) {
+                stopwatch = new Stopwatch();
+                stopwatch.Start();
+            }
 
             for (int i = 0; i < queueDepth && issued < operationLimit && (!timedRun || stopwatch.Elapsed.TotalSeconds < durationSeconds); i++) {
                 long blockIndex = isRandom ? random.Next((int)blockCount) : (nextSequentialBlock++ % blockCount);
@@ -33763,7 +33873,7 @@ public static class NativeDiskBenchmark {
                 if (completionEntries != IntPtr.Zero) Marshal.FreeHGlobal(completionEntries);
             }
 
-            stopwatch.Stop();
+            if (sharedStopwatch == null) { stopwatch.Stop(); }
             return new BenchmarkMeasure { Bytes = (long)completed * blockSize, Operations = completed, Seconds = stopwatch.Elapsed.TotalSeconds };
         }
         finally {
@@ -33784,15 +33894,25 @@ public static class NativeDiskBenchmark {
                     $folder = [System.IO.Path]::Combine($root, "WMT_Benchmark_Data")
                     $file = [System.IO.Path]::Combine($folder, "wmt_io_test_{0}.dat" -f ([guid]::NewGuid().ToString("N")))
 
-                    $seqBufferSize = 2MB
+                    $seqBufferSize = 128KB
                     $randomBlockSize = 4KB
                     $targetBytes = [int64]$FileSizeMb * 1MB
 
                     $seqPeakQueueDepth = 8
                     $randomPeakQueueDepth = 32
+                    $randomThreadCount = 8
                     $measureSeconds = 5.0
-                    $useTimedMode = $FileSizeMb -lt 512
-                    $activeMeasureSeconds = if ($useTimedMode) { $measureSeconds } else { 0.0 }
+                    $measurePasses = 3
+                    $cooldownSeconds = 5
+                    $seqMeasureSeconds = if ($FileSizeMb -lt 512) { $measureSeconds } else { 0.0 }
+                    $randomMeasureSeconds = $measureSeconds
+                    # Random I/O only needs a representative working set. Capping the
+                    # span keeps results comparable and stops an 8 GB selection from
+                    # turning latency tests into multi-minute full-file passes.
+                    $randomSpanBytes = [Math]::Min($targetBytes, [int64]1GB)
+                    # The parallel test is byte-bounded: one full pass per sample, so
+                    # its write volume does not grow with the drive's throughput.
+                    $parallelMeasureSeconds = 0.0
 
                     try {
                         try { if ($State["ActiveFiles"]) { [void]$State["ActiveFiles"].Add($file) } } catch {}
@@ -33813,53 +33933,95 @@ public static class NativeDiskBenchmark {
                         Set-BenchmarkStatus "Allocating test file on $DriveLetter`..." $BaseProgress
                         [Wmt.NativeDiskBenchmark]::PrepareFile($file, $targetBytes)
 
-                        if ($useTimedMode) { Add-Line ("  Mode: {0:N0}s measured loop per result (decimal MB/s)" -f $measureSeconds) }
-                        else { Add-Line "  Mode: one full selected-size pass per result, no timer (decimal MB/s)" }
+                        if ($seqMeasureSeconds -gt 0) {
+                            Add-Line ("  Sequential: 128 KiB blocks, {0:N0}s windows; warm-up discarded, median of {1} measured passes (decimal MB/s)" -f $measureSeconds, $measurePasses)
+                        }
+                        else {
+                            Add-Line ("  Sequential: 128 KiB blocks, full passes; warm-up discarded, median of {0} measured passes (decimal MB/s)" -f $measurePasses)
+                        }
+                        Add-Line ("  Random: {0:N0}s single-thread windows over a {1:N0} MB span; RND4K Q32T8 uses one full span pass per sample" -f $measureSeconds, ($randomSpanBytes / 1MB))
+                        Add-Line ("  Cooldown: {0:N0}s idle before every warm-up and measured pass so SSD cache/GC state can recover" -f $cooldownSeconds)
+                        Add-Line "  Note: Write results include the SSD's SLC/controller cache; sustained TLC writes are slower after it fills."
+                        if ($targetBytes -lt 256MB) {
+                            Add-Line "  Note: Small test sizes are dominated by drive/controller cache; use 1024 MB or larger for representative results."
+                        }
+
+                        $coolDown = {
+                            Test-Cancelled
+                            $until = [DateTime]::UtcNow.AddSeconds($cooldownSeconds)
+                            while ([DateTime]::UtcNow -lt $until) {
+                                Start-Sleep -Milliseconds 250
+                                Test-Cancelled
+                            }
+                        }.GetNewClosure()
 
                         $runMeasure = {
                             param([string]$Label, [int]$Progress, [scriptblock]$Measure)
-                            Set-BenchmarkStatus "Testing $DriveLetter`: $Label..." $Progress
                             Test-Cancelled
-                            return & $Measure
+                            Set-BenchmarkStatus "Cooling down before $DriveLetter`: $Label..." $Progress
+                            & $coolDown
+                            Set-BenchmarkStatus "Warming up $DriveLetter`: $Label..." $Progress
+                            [void](& $Measure)
+                            Test-Cancelled
+
+                            $samples = [System.Collections.ArrayList]::new()
+                            for ($pass = 1; $pass -le $measurePasses; $pass++) {
+                                Set-BenchmarkStatus "Cooling down for $DriveLetter`: $Label (pass $pass of $measurePasses)..." $Progress
+                                & $coolDown
+                                Set-BenchmarkStatus "Testing $DriveLetter`: $Label (pass $pass of $measurePasses)..." $Progress
+                                [void]$samples.Add((& $Measure))
+                            }
+
+                            $sorted = @($samples | Sort-Object -Property MBps)
+                            return $sorted[[int][math]::Floor($sorted.Count / 2)]
                         }.GetNewClosure()
 
-                        $seqQ8Write = & $runMeasure "SEQ2M Q8T1 write" $BaseProgress {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, $seqPeakQueueDepth, $activeMeasureSeconds, $true, $false)
+                        $seqQ8Write = & $runMeasure "SEQ128K Q8T1 write" $BaseProgress {
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, $seqPeakQueueDepth, $seqMeasureSeconds, $true, $false)
                         }
 
-                        $seqQ8Read = & $runMeasure "SEQ2M Q8T1 read" ($BaseProgress + $StepWeight) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, $seqPeakQueueDepth, $activeMeasureSeconds, $false, $false)
+                        $seqQ8Read = & $runMeasure "SEQ128K Q8T1 read" ($BaseProgress + $StepWeight) {
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, $seqPeakQueueDepth, $seqMeasureSeconds, $false, $false)
                         }
-                        Add-Line ("  SEQ2M Q8T1 Read  {0} MB/s | Write {1} MB/s" -f $seqQ8Read.MBps, $seqQ8Write.MBps)
+                        Add-Line ("  SEQ128K Q8T1 Read  {0} MB/s | Write {1} MB/s" -f $seqQ8Read.MBps, $seqQ8Write.MBps)
 
-                        $seqQ1Write = & $runMeasure "SEQ2M Q1T1 write" ($BaseProgress + ($StepWeight * 2)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, 1, $activeMeasureSeconds, $true, $false)
+                        $seqQ1Write = & $runMeasure "SEQ128K Q1T1 write" ($BaseProgress + ($StepWeight * 2)) {
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, 1, $seqMeasureSeconds, $true, $false)
                         }
 
-                        $seqQ1Read = & $runMeasure "SEQ2M Q1T1 read" ($BaseProgress + ($StepWeight * 3)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, 1, $activeMeasureSeconds, $false, $false)
+                        $seqQ1Read = & $runMeasure "SEQ128K Q1T1 read" ($BaseProgress + ($StepWeight * 3)) {
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $seqBufferSize, 1, $seqMeasureSeconds, $false, $false)
                         }
-                        Add-Line ("  SEQ2M Q1T1 Read  {0} MB/s | Write {1} MB/s" -f $seqQ1Read.MBps, $seqQ1Write.MBps)
+                        Add-Line ("  SEQ128K Q1T1 Read  {0} MB/s | Write {1} MB/s" -f $seqQ1Read.MBps, $seqQ1Write.MBps)
 
                         $rndQ32Write = & $runMeasure "RND4K Q32T1 write" ($BaseProgress + ($StepWeight * 4)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $randomBlockSize, $randomPeakQueueDepth, $activeMeasureSeconds, $true, $true)
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomMeasureSeconds, $true, $true)
                         }
 
                         $rndQ32Read = & $runMeasure "RND4K Q32T1 read" ($BaseProgress + ($StepWeight * 5)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $randomBlockSize, $randomPeakQueueDepth, $activeMeasureSeconds, $false, $true)
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomMeasureSeconds, $false, $true)
                         }
                         Add-Line ("  RND4K Q32T1 Read  {0} MB/s ({1} IOPS) | Write {2} MB/s ({3} IOPS)" -f $rndQ32Read.MBps, $rndQ32Read.Iops, $rndQ32Write.MBps, $rndQ32Write.Iops)
 
                         $rndQ1Write = & $runMeasure "RND4K Q1T1 write" ($BaseProgress + ($StepWeight * 6)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $randomBlockSize, 1, $activeMeasureSeconds, $true, $true)
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $randomSpanBytes, $randomBlockSize, 1, $randomMeasureSeconds, $true, $true)
                         }
 
                         $rndQ1Read = & $runMeasure "RND4K Q1T1 read" ($BaseProgress + ($StepWeight * 7)) {
-                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $targetBytes, $randomBlockSize, 1, $activeMeasureSeconds, $false, $true)
+                            [Wmt.NativeDiskBenchmark]::MeasureQueued($file, $randomSpanBytes, $randomBlockSize, 1, $randomMeasureSeconds, $false, $true)
                         }
                         Add-Line ("  RND4K Q1T1 Read  {0} MB/s ({1} IOPS) | Write {2} MB/s ({3} IOPS)" -f $rndQ1Read.MBps, $rndQ1Read.Iops, $rndQ1Write.MBps, $rndQ1Write.Iops)
 
-                        Set-BenchmarkStatus "Completed $DriveLetter`." ($BaseProgress + ($StepWeight * 8))
+                        $rndQ32T8Write = & $runMeasure "RND4K Q32T8 write" ($BaseProgress + ($StepWeight * 8)) {
+                            [Wmt.NativeDiskBenchmark]::MeasureParallel($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomThreadCount, $parallelMeasureSeconds, $true, $true)
+                        }
+
+                        $rndQ32T8Read = & $runMeasure "RND4K Q32T8 read" ($BaseProgress + ($StepWeight * 9)) {
+                            [Wmt.NativeDiskBenchmark]::MeasureParallel($file, $randomSpanBytes, $randomBlockSize, $randomPeakQueueDepth, $randomThreadCount, $parallelMeasureSeconds, $false, $true)
+                        }
+                        Add-Line ("  RND4K Q32T8 Read  {0} MB/s ({1} IOPS) | Write {2} MB/s ({3} IOPS)" -f $rndQ32T8Read.MBps, $rndQ32T8Read.Iops, $rndQ32T8Write.MBps, $rndQ32T8Write.Iops)
+
+                        Set-BenchmarkStatus "Completed $DriveLetter`." ($BaseProgress + ($StepWeight * 10))
                     }
                     finally {
                         try { if ([System.IO.File]::Exists($file)) { [System.IO.File]::Delete($file) } } catch {}
@@ -33895,7 +34057,7 @@ public static class NativeDiskBenchmark {
 
                     if (-not $testableDrives -or $testableDrives.Count -eq 0) { throw "Selected drive(s) do not have enough free space for a $targetSize MB benchmark." }
 
-                    $totalSteps = [math]::Max(1, $testableDrives.Count * 8)
+                    $totalSteps = [math]::Max(1, $testableDrives.Count * 10)
                     # This worker runs in a fresh runspace and cannot see WMT's
                     # script-scope helpers such as ConvertTo-Int.
                     $stepWeight = [math]::Max(1, [int](100 / $totalSteps))
@@ -33924,7 +34086,7 @@ public static class NativeDiskBenchmark {
                             if ($State["Cancel"]) { throw }
                             Add-Line ("{0} - benchmark failed: {1}" -f $driveDisplayName, $_.Exception.Message)
                         }
-                        $stepIndex += 8
+                        $stepIndex += 10
                     }
 
                     Add-Line ""
