@@ -28210,14 +28210,17 @@ try {
                 $CleanupSync.Progress = [Math]::Min(100, (ConvertTo-Int ($index * 100 / $total) 0))
             }
 
-            if ($fixed -le 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) {
+            # Keep the consolidated backup whenever a change was attempted. A
+            # deletion can fail after removing part of a tree, so Fixed=0 does
+            # not mean no recovery data is needed.
+            if ($backupState.Count -le 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) {
                 Remove-Item -LiteralPath $bkFile -Force -ErrorAction SilentlyContinue
             }
 
             if ($skipLogState.Created -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) {
                 Add-Content -Path $skipLogFile -Value "Finished: $(Get-Date -Format o)`r`nFixed: $fixed`r`nSkipped: $skipped" -Encoding UTF8
-                if ($fixed -le 0) {
-                    Add-Content -Path $skipLogFile -Value "Backup: not kept because no selected registry entry was successfully changed." -Encoding UTF8
+                if ($backupState.Count -le 0) {
+                    Add-Content -Path $skipLogFile -Value "Backup: not kept because no selected registry entry was backed up before a change." -Encoding UTF8
                 }
                 else {
                     Add-Content -Path $skipLogFile -Value "Backup: $bkFile" -Encoding UTF8
@@ -28229,7 +28232,7 @@ try {
             $CleanupSync.Result = [pscustomobject]@{
                 Fixed                = $fixed
                 Skipped              = $skipped
-                BackupFile           = if ($fixed -gt 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
+                BackupFile           = if ($backupState.Count -gt 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
                 SkippedLogFile       = if ($skipLogState.Created -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) { $skipLogFile } else { $null }
                 BackupCount          = $backupState.Count
                 BackupAppendFailures = $backupAppendFailures
@@ -28343,11 +28346,11 @@ $cleanupTimer.Add_Tick({
             if (-not [string]::IsNullOrWhiteSpace([string]$result.BackupFile)) {
                 $finalMsg += "`n`nBackup: $($result.BackupFile)"
             }
-            elseif ([int]$result.Fixed -gt 0) {
-                $finalMsg += "`n`nBackup: no consolidated backup file is available; see the skipped log for details."
+            elseif ([int]$result.BackupCount -gt 0) {
+                $finalMsg += "`n`nBackup: the consolidated backup file is no longer available; see the skipped log for details."
             }
             else {
-                $finalMsg += "`n`nBackup: not created because nothing was successfully changed."
+                $finalMsg += "`n`nBackup: not created because no selected registry entry was backed up before a change."
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$result.SkippedLogFile)) {
                 $finalMsg += "`nSkipped log: $($result.SkippedLogFile)"

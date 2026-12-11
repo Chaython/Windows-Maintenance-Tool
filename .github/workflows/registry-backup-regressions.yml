@@ -1373,6 +1373,35 @@ jobs:
                   }
               }
 
+              # A deletion can fail after removing part of a tree. Fixed=0 must
+              # not discard the consolidated backup that was captured first.
+              function Invoke-TestWorkerFailedChangeKeepsBackup {
+                  param([string]$FailedChangeRoot)
+                  function Remove-RegKeyForced {
+                      param($Path, $IsKey, $ValName)
+                      $script:WmtLastRegistryDeleteFailure = 'simulated partial delete failure'
+                      return $false
+                  }
+
+                  New-Item -Path $FailedChangeRoot -Force | Out-Null
+                  Set-ItemProperty -LiteralPath $FailedChangeRoot -Name 'FailedDelete' -Value 'keep me'
+                  return Invoke-TestCleanupWorker -Items @(
+                      (New-TestCleanupItem -RegPath $FailedChangeRoot -ValueName 'FailedDelete' -Type 'Value')
+                  )
+              }
+
+              $failedChangeRoot = Join-Path $workerBase 'FailedChange'
+              $failedChange = Invoke-TestWorkerFailedChangeKeepsBackup -FailedChangeRoot $failedChangeRoot
+              [void]$workerBackupDirectories.Add($failedChange.Directory)
+              Assert-Equal 0 ([int]$failedChange.Result.Fixed) 'A failed delete was counted as changed.'
+              Assert-Equal 1 ([int]$failedChange.Result.Skipped) 'A failed delete was not counted as skipped.'
+              Assert-Equal 1 ([int]$failedChange.Result.BackupCount) 'The failed delete did not retain its verified backup.'
+              Assert-True ($null -ne $failedChange.Result.BackupFile -and (Test-Path -LiteralPath ([string]$failedChange.Result.BackupFile) -PathType Leaf)) 'The consolidated backup was discarded after a failed change.'
+              $failedChangeBackupText = Get-Content -LiteralPath ([string]$failedChange.Result.BackupFile) -Raw -Encoding Unicode
+              Assert-True ($failedChangeBackupText -match '"FailedDelete"=') 'The retained backup is missing the value involved in the failed change.'
+              Assert-True ($failedChange.LogText -match 'Failed to remove:') 'The worker did not log the failed change.'
+              Assert-True ($null -ne (Get-ItemProperty -LiteralPath $failedChangeRoot -Name 'FailedDelete' -ErrorAction SilentlyContinue)) 'The simulated failed delete unexpectedly removed the value.'
+
               Write-Host ("PASS: {0} registry backup assertions." -f $script:Assertions)
               Write-Host 'All registry backup regressions passed.'
           }
