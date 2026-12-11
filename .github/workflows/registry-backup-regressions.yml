@@ -47,6 +47,9 @@ jobs:
           if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5) {
               throw 'These registry backup regressions require Windows PowerShell 5.1 Desktop.'
           }
+          if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+              throw 'These registry backup regressions require 64-bit Windows PowerShell on 64-bit Windows.'
+          }
           if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
               throw "WMT source file was not found: $SourcePath"
           }
@@ -80,6 +83,9 @@ jobs:
               'Get-WmtRegExeCandidatePaths',
               'ConvertTo-WmtComClassParentPath',
               'ConvertTo-WmtComClassServerSubPath',
+              'Get-WmtRestorePointSnapshot',
+              'Test-WmtRestorePointCreated',
+              'Invoke-WmtRestorePointCreation',
               'ConvertTo-WmtRegFileHexString',
               'Get-WmtRegFileStringBytes',
               'Get-WmtRegFileMultiStringBytes',
@@ -391,11 +397,16 @@ jobs:
                       'Add-WmtRegExeTarget',
                       'ConvertTo-WmtRegExeKeyDeleteTargets',
                       'ConvertTo-WmtRegistryValueRegFileLine',
+                      'Get-WmtRestorePointSnapshot',
+                      'Test-WmtRestorePointCreated',
+                      'Invoke-WmtRestorePointCreation',
                       'Backup-RegKey'
                   )) {
                   Assert-True ($body -match [regex]::Escape('"' + $name + '"')) "Cleanup worker helper list is missing $name."
               }
 
+              Assert-True ($source -match [regex]::Escape('Invoke-WmtRestorePointCreation -Description "WMT DeepClean"')) 'DeepClean no longer creates and verifies its restore point through the checked helper.'
+              Assert-True ($source -match [regex]::Escape('SystemRestorePointCreationFrequency')) 'DeepClean no longer handles the Windows restore point creation frequency window.'
               Assert-True ($source -match [regex]::Escape('Backup failed; item not changed:')) 'The cleanup worker no longer fails closed when a backup fails.'
               Assert-True ($source -match [regex]::Escape('if ([string]::IsNullOrWhiteSpace($content)) { return $false }')) 'The consolidated backup appender no longer rejects empty content.'
               Assert-True ($source -match [regex]::Escape('The consolidated backup file did not contain the exact appended item backup.')) 'The consolidated backup appender no longer verifies the exact appended bytes.'
@@ -403,6 +414,193 @@ jobs:
               Assert-True ($source -match [regex]::Escape('The requested system restore point could not be created, so no registry changes were made.')) 'Cleanup no longer aborts when the requested restore point fails.'
               Assert-True ($source -match [regex]::Escape('Already absent (no change):')) 'The cleanup worker no longer reports already-absent targets separately.'
               Assert-True ($source -match [regex]::Escape('Registry cleanup requires a 64-bit WMT process on 64-bit Windows')) 'Registry cleanup no longer fails closed in a 32-bit process.'
+          }
+
+          function Test-RestorePointVerification {
+              Assert-True (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(1, 2, 3)) 'A new restore point sequence was not detected.'
+              Assert-True (-not (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(1, 2))) 'An unchanged restore point list was accepted as a new restore point.'
+              Assert-True (-not (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(2, 1))) 'A reordered restore point list was accepted as a new restore point.'
+              Assert-True (Test-WmtRestorePointCreated -BeforeSequences @() -AfterSequences @(7)) 'The first restore point sequence was not detected.'
+              Assert-True (Test-WmtRestorePointCreated -BeforeSequences $null -AfterSequences @(7)) 'A missing before list prevented detection of the first restore point.'
+
+              $script:RestorePointShim = $null
+
+              function Reset-RestorePointShim {
+                  $script:RestorePointShim = [pscustomobject]@{
+                      FrequencyPath             = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+                      Sequences                 = [System.Collections.Generic.List[long]]::new()
+                      SnapshotSource            = 'CIM'
+                      SnapshotAvailable         = $true
+                      CheckpointCalls           = 0
+                      CheckpointCreates         = $false
+                      CheckpointThrows          = $false
+                      FrequencyExists           = $true
+                      FrequencyValue            = 1440
+                      FrequencySetCalls         = 0
+                      FrequencyWrites           = [System.Collections.Generic.List[int]]::new()
+                      FrequencyRemoveCalls      = 0
+                      FrequencyDuringCheckpoint = $null
+                  }
+              }
+
+              # Shadow only the commands that would touch the real machine. Every
+              # other path is forwarded to the real cmdlet so unrelated behavior
+              # cannot be affected by these shims.
+              function Test-Path {
+                  [CmdletBinding()]
+                  param([string]$LiteralPath)
+                  if ($LiteralPath -eq $script:RestorePointShim.FrequencyPath) { return $true }
+                  return Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
+              }
+
+              function Get-ItemProperty {
+                  [CmdletBinding()]
+                  param([string]$LiteralPath, [string]$Name)
+                  if ($LiteralPath -eq $script:RestorePointShim.FrequencyPath) {
+                      if (-not $script:RestorePointShim.FrequencyExists) { return $null }
+                      return [pscustomobject]@{ SystemRestorePointCreationFrequency = [int]$script:RestorePointShim.FrequencyValue }
+                  }
+                  return Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
+              }
+
+              function New-ItemProperty {
+                  [CmdletBinding()]
+                  param([string]$LiteralPath, [string]$Name, $Value, [string]$PropertyType, [switch]$Force)
+                  if ($LiteralPath -eq $script:RestorePointShim.FrequencyPath) {
+                      $script:RestorePointShim.FrequencySetCalls++
+                      $script:RestorePointShim.FrequencyWrites.Add([int]$Value)
+                      $script:RestorePointShim.FrequencyExists = $true
+                      $script:RestorePointShim.FrequencyValue = [int]$Value
+                      return [pscustomobject]@{ Path = $LiteralPath; Name = $Name; Value = $Value }
+                  }
+                  return Microsoft.PowerShell.Management\New-ItemProperty @PSBoundParameters
+              }
+
+              function Remove-ItemProperty {
+                  [CmdletBinding()]
+                  param([string]$LiteralPath, [string]$Name)
+                  if ($LiteralPath -eq $script:RestorePointShim.FrequencyPath) {
+                      $script:RestorePointShim.FrequencyRemoveCalls++
+                      $script:RestorePointShim.FrequencyExists = $false
+                      $script:RestorePointShim.FrequencyValue = $null
+                      return
+                  }
+                  return Microsoft.PowerShell.Management\Remove-ItemProperty @PSBoundParameters
+              }
+
+              function Checkpoint-Computer {
+                  [CmdletBinding()]
+                  param([string]$Description, [string]$RestorePointType)
+                  $script:RestorePointShim.CheckpointCalls++
+                  if ($script:RestorePointShim.FrequencyExists) {
+                      $script:RestorePointShim.FrequencyDuringCheckpoint = [int]$script:RestorePointShim.FrequencyValue
+                  }
+                  else {
+                      $script:RestorePointShim.FrequencyDuringCheckpoint = $null
+                  }
+                  if ($script:RestorePointShim.CheckpointThrows) { throw 'Simulated Checkpoint-Computer failure.' }
+                  if ($script:RestorePointShim.CheckpointCreates) {
+                      $next = if ($script:RestorePointShim.Sequences.Count -gt 0) {
+                          [long](($script:RestorePointShim.Sequences | Measure-Object -Maximum).Maximum + 1)
+                      }
+                      else { [long]1 }
+                      $script:RestorePointShim.Sequences.Add($next)
+                  }
+              }
+
+              function Get-CimInstance {
+                  [CmdletBinding()]
+                  param([string]$Namespace, [string]$ClassName)
+                  if ($script:RestorePointShim.SnapshotSource -ne 'CIM' -or -not $script:RestorePointShim.SnapshotAvailable) {
+                      throw 'Simulated CIM restore point query failure.'
+                  }
+                  foreach ($sequence in $script:RestorePointShim.Sequences) {
+                      [pscustomobject]@{ SequenceNumber = [long]$sequence }
+                  }
+              }
+
+              function Get-WmiObject {
+                  [CmdletBinding()]
+                  param([string]$Namespace, [string]$Class)
+                  if ($script:RestorePointShim.SnapshotSource -ne 'WMI' -or -not $script:RestorePointShim.SnapshotAvailable) {
+                      throw 'Simulated WMI restore point query failure.'
+                  }
+                  foreach ($sequence in $script:RestorePointShim.Sequences) {
+                      [pscustomobject]@{ SequenceNumber = [long]$sequence }
+                  }
+              }
+
+              function Get-ComputerRestorePoint {
+                  [CmdletBinding()]
+                  param()
+                  if ($script:RestorePointShim.SnapshotSource -ne 'Cmdlet' -or -not $script:RestorePointShim.SnapshotAvailable) {
+                      throw 'Simulated Get-ComputerRestorePoint failure.'
+                  }
+                  foreach ($sequence in $script:RestorePointShim.Sequences) {
+                      [pscustomobject]@{ SequenceNumber = [long]$sequence }
+                  }
+              }
+
+              # Success: the frequency window is disabled before Checkpoint-Computer,
+              # a new sequence must be observed, and the original value is restored.
+              Reset-RestorePointShim
+              [void]$script:RestorePointShim.Sequences.Add(10)
+              [void]$script:RestorePointShim.Sequences.Add(11)
+              $script:RestorePointShim.CheckpointCreates = $true
+              $success = Invoke-WmtRestorePointCreation -Description 'WMT regression'
+              Assert-True ([bool]$success.Success) 'A verified restore point was not reported as success.'
+              Assert-True ([string]$success.Detail -match '12') 'The verified restore point sequence was not reported.'
+              Assert-Equal 1 ([int]$script:RestorePointShim.CheckpointCalls) 'Checkpoint-Computer was not called exactly once.'
+              Assert-Equal 0 ([int]$script:RestorePointShim.FrequencyDuringCheckpoint) 'The 24-hour restore point frequency was not disabled during Checkpoint-Computer.'
+              Assert-Equal 1440 ([int]$script:RestorePointShim.FrequencyValue) 'The original restore point frequency was not restored.'
+              Assert-Equal 2 ([int]$script:RestorePointShim.FrequencySetCalls) 'The restore point frequency was not written and then restored exactly once.'
+              Assert-Equal '0,1440' (($script:RestorePointShim.FrequencyWrites) -join ',') 'The restore point frequency write sequence was not disable then restore.'
+              Assert-Equal 0 ([int]$script:RestorePointShim.FrequencyRemoveCalls) 'An existing restore point frequency value was removed.'
+
+              # Silent skip: Checkpoint-Computer succeeds but no new sequence appears.
+              Reset-RestorePointShim
+              [void]$script:RestorePointShim.Sequences.Add(20)
+              $silentSkipError = $null
+              try { Invoke-WmtRestorePointCreation -Description 'WMT regression' | Out-Null }
+              catch { $silentSkipError = $_.Exception.Message }
+              Assert-True (-not [string]::IsNullOrWhiteSpace([string]$silentSkipError)) 'A silently skipped restore point was accepted.'
+              Assert-True ($silentSkipError -match 'did not create a new restore point') 'The silent restore point skip did not explain the verification failure.'
+              Assert-True ($silentSkipError -match 'No registry changes were made') 'The silent restore point skip did not state that cleanup was aborted.'
+              Assert-Equal 1 ([int]$script:RestorePointShim.CheckpointCalls) 'The silent skip did not attempt Checkpoint-Computer.'
+              Assert-Equal 0 ([int]$script:RestorePointShim.FrequencyDuringCheckpoint) 'The silent skip ran without disabling the frequency window.'
+              Assert-Equal 1440 ([int]$script:RestorePointShim.FrequencyValue) 'The frequency value was not restored after a silent skip.'
+              Assert-Equal '0,1440' (($script:RestorePointShim.FrequencyWrites) -join ',') 'The silent skip did not disable and then restore the frequency value.'
+
+              # Missing frequency value: it must be removed again instead of left behind.
+              Reset-RestorePointShim
+              $script:RestorePointShim.FrequencyExists = $false
+              [void]$script:RestorePointShim.Sequences.Add(30)
+              $script:RestorePointShim.CheckpointCreates = $true
+              $missingValue = Invoke-WmtRestorePointCreation -Description 'WMT regression'
+              Assert-True ([bool]$missingValue.Success) 'A verified restore point with no pre-existing frequency value failed.'
+              Assert-Equal 1 ([int]$script:RestorePointShim.FrequencyRemoveCalls) 'The temporary frequency value was not removed.'
+              Assert-True (-not [bool]$script:RestorePointShim.FrequencyExists) 'The temporary frequency value was left in place.'
+
+              # No verifiable snapshot: fail before touching System Restore settings.
+              Reset-RestorePointShim
+              $script:RestorePointShim.SnapshotAvailable = $false
+              $script:RestorePointShim.CheckpointCreates = $true
+              $snapshotError = $null
+              try { Invoke-WmtRestorePointCreation -Description 'WMT regression' | Out-Null }
+              catch { $snapshotError = $_.Exception.Message }
+              Assert-True (-not [string]::IsNullOrWhiteSpace([string]$snapshotError)) 'An unverifiable restore point list was accepted.'
+              Assert-True ($snapshotError -match 'verifiable restore point list') 'The snapshot failure did not explain that verification was impossible.'
+              Assert-Equal 0 ([int]$script:RestorePointShim.CheckpointCalls) 'Checkpoint-Computer ran without a verifiable before snapshot.'
+              Assert-Equal 0 ([int]$script:RestorePointShim.FrequencySetCalls) 'The frequency value was changed without a verifiable before snapshot.'
+
+              # WMI fallback: CIM is unavailable, but WMI supplies both snapshots.
+              Reset-RestorePointShim
+              $script:RestorePointShim.SnapshotSource = 'WMI'
+              [void]$script:RestorePointShim.Sequences.Add(40)
+              $script:RestorePointShim.CheckpointCreates = $true
+              $fallback = Invoke-WmtRestorePointCreation -Description 'WMT regression'
+              Assert-True ([bool]$fallback.Success) 'The WMI restore point fallback did not verify a new point.'
+              Assert-True ([string]$fallback.Detail -match '41') 'The WMI fallback did not report the new sequence.'
           }
 
           function Get-CleanupWorkerFunctionNames {
@@ -557,6 +755,7 @@ jobs:
               Test-HivePathNormalization
               Test-ScopedHkcuDeletion
               Test-WorkerHelperInjection
+              Test-RestorePointVerification
 
               Write-TestRegistryValues -SubPath $subPath
 

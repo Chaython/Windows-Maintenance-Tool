@@ -26336,19 +26336,187 @@ if ($paths.Count -gt 1) { $paths.RemoveRange(1, $paths.Count - 1) }
 return @($paths)
 }
 
+function Get-WmtRestorePointSnapshot {
+$errors = [System.Collections.Generic.List[string]]::new()
+
+$buildResult = {
+    param([string]$Source, [object[]]$Items)
+    $sequences = [System.Collections.Generic.List[long]]::new()
+    foreach ($item in @($Items)) {
+        if ($null -eq $item) { continue }
+        $sequenceProperty = $item.PSObject.Properties['SequenceNumber']
+        if (-not $sequenceProperty -or $null -eq $sequenceProperty.Value) { continue }
+        try { [void]$sequences.Add([long]$sequenceProperty.Value) } catch {}
+    }
+    if (@($Items).Count -gt 0 -and $sequences.Count -eq 0) {
+        return [pscustomobject]@{
+            Success   = $false
+            Source    = $Source
+            Sequences = [long[]]@()
+            Detail    = "$Source returned restore points without sequence numbers."
+        }
+    }
+    return [pscustomobject]@{
+        Success   = $true
+        Source    = $Source
+        Sequences = [long[]]$sequences.ToArray()
+        Detail    = ''
+    }
+}
+
+try {
+    $items = @(Get-CimInstance -Namespace 'root/default' -ClassName 'SystemRestore' -ErrorAction Stop)
+    return (& $buildResult 'CIM' $items)
+}
+catch { [void]$errors.Add("CIM: $($_.Exception.Message)") }
+
+try {
+    $items = @(Get-WmiObject -Namespace 'root/default' -Class 'SystemRestore' -ErrorAction Stop)
+    return (& $buildResult 'WMI' $items)
+}
+catch { [void]$errors.Add("WMI: $($_.Exception.Message)") }
+
+try {
+    $items = @(Get-ComputerRestorePoint -ErrorAction Stop)
+    return (& $buildResult 'Get-ComputerRestorePoint' $items)
+}
+catch { [void]$errors.Add("Get-ComputerRestorePoint: $($_.Exception.Message)") }
+
+return [pscustomobject]@{
+    Success   = $false
+    Source    = ''
+    Sequences = [long[]]@()
+    Detail    = "All restore point queries failed. $($errors -join ' | ')"
+}
+}
+
+function Test-WmtRestorePointCreated {
+param([long[]]$BeforeSequences, [long[]]$AfterSequences)
+
+$before = [System.Collections.Generic.HashSet[long]]::new()
+foreach ($sequence in @($BeforeSequences)) {
+    if ($null -eq $sequence) { continue }
+    [void]$before.Add([long]$sequence)
+}
+foreach ($sequence in @($AfterSequences)) {
+    if ($null -eq $sequence) { continue }
+    if (-not $before.Contains([long]$sequence)) { return $true }
+}
+
+return $false
+}
+
+function Invoke-WmtRestorePointCreation {
+param([string]$Description = 'WMT DeepClean')
+if ([string]::IsNullOrWhiteSpace($Description)) { $Description = 'WMT DeepClean' }
+if ($Description.Length -gt 256) { $Description = $Description.Substring(0, 256) }
+
+$before = Get-WmtRestorePointSnapshot
+if (-not $before.Success) {
+    throw "Windows did not return a verifiable restore point list, so WMT cannot prove that a new restore point was created. $($before.Detail)"
+}
+
+# Windows 8+ silently refuses to create a restore point when another one was
+# created within the SystemRestorePointCreationFrequency window (24 hours by
+# default). Checkpoint-Computer can still return success in that case, so the
+# window is temporarily disabled and a new sequence number is required.
+$frequencyPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+$frequencyName = 'SystemRestorePointCreationFrequency'
+$frequencyState = [pscustomobject]@{ Changed = $false; Existed = $false; Value = $null }
+$warnings = [System.Collections.Generic.List[string]]::new()
+$operationError = $null
+$successDetail = $null
+
+try {
+    try {
+        if (-not (Test-Path -LiteralPath $frequencyPath -ErrorAction Stop)) {
+            New-Item -Path $frequencyPath -Force -ErrorAction Stop | Out-Null
+        }
+        $existing = Get-ItemProperty -LiteralPath $frequencyPath -Name $frequencyName -ErrorAction SilentlyContinue
+        if ($existing) {
+            $existingProperty = $existing.PSObject.Properties[$frequencyName]
+            if ($existingProperty -and $null -ne $existingProperty.Value) {
+                $frequencyState.Existed = $true
+                $frequencyState.Value = [int]$existingProperty.Value
+            }
+        }
+        if (-not $frequencyState.Existed -or [int]$frequencyState.Value -ne 0) {
+            New-ItemProperty -LiteralPath $frequencyPath -Name $frequencyName -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+            $frequencyState.Changed = $true
+        }
+    }
+    catch {
+        [void]$warnings.Add("Could not temporarily allow an immediate restore point: $($_.Exception.Message)")
+    }
+
+    $checkpointError = $null
+    try {
+        Checkpoint-Computer -Description $Description -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop | Out-Null
+    }
+    catch {
+        $checkpointError = $_.Exception.Message
+    }
+
+    $after = Get-WmtRestorePointSnapshot
+    if (-not $after.Success) {
+        $checkpointDetail = if ($checkpointError) { "Checkpoint-Computer failed: $checkpointError. " } else { '' }
+        $operationError = "$checkpointDetail Windows did not return a verifiable restore point list afterwards. $($after.Detail)"
+    }
+    elseif (-not (Test-WmtRestorePointCreated -BeforeSequences $before.Sequences -AfterSequences $after.Sequences)) {
+        $checkpointDetail = if ($checkpointError) { "Checkpoint-Computer failed: $checkpointError. " } else { '' }
+        $frequencyHint = if ($frequencyState.Changed) {
+            'The SystemRestorePointCreationFrequency override was applied, so system policy or System Restore protection likely blocked creation.'
+        }
+        else {
+            'The SystemRestorePointCreationFrequency override could not be applied, so the 24-hour Windows limit may have suppressed creation.'
+        }
+        $operationError = "$checkpointDetail Windows did not create a new restore point. $frequencyHint No registry changes were made."
+    }
+    else {
+        $newSequence = @(
+            foreach ($sequence in @($after.Sequences)) {
+                if (@($before.Sequences) -notcontains $sequence) { $sequence }
+            }
+        ) | Sort-Object -Descending | Select-Object -First 1
+        $successDetail = if ($null -ne $newSequence) { "New restore point sequence: $newSequence." } else { 'New restore point verified.' }
+    }
+}
+finally {
+    if ($frequencyState.Changed) {
+        try {
+            if ($frequencyState.Existed) {
+                New-ItemProperty -LiteralPath $frequencyPath -Name $frequencyName -Value ([int]$frequencyState.Value) -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+            }
+            else {
+                Remove-ItemProperty -LiteralPath $frequencyPath -Name $frequencyName -ErrorAction SilentlyContinue
+            }
+        }
+        catch {
+            [void]$warnings.Add("Could not restore SystemRestorePointCreationFrequency: $($_.Exception.Message)")
+        }
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace([string]$operationError)) {
+    if ($warnings.Count -gt 0) { $operationError = "$operationError Warnings: $($warnings -join '; ')" }
+    throw $operationError
+}
+
+return [pscustomobject]@{
+    Success  = $true
+    Detail   = $successDetail
+    Warnings = [string[]]$warnings.ToArray()
+}
+}
+
 function ConvertTo-WmtComClassParentPath {
 param([string]$Path)
-if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
 
-$normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
-$normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
-$normalized = $normalized -replace '^HKEY_CURRENT_USER\\', 'HKCU:\'
-$normalized = $normalized -replace '^HKEY_CLASSES_ROOT\\', 'HKCR:\'
-$normalized = $normalized -replace '^HKEY_USERS\\', 'HKU:\'
-$normalized = $normalized -replace '\\+$', ''
-
-$serverPattern = '^(?<Parent>(?:HKLM:\\SOFTWARE\\(?:WOW6432Node\\)?Classes\\CLSID|HKCR:\\(?:WOW6432Node\\)?CLSID|HKCU:\\Software\\Classes\\(?:WOW6432Node\\)?CLSID|HKU:\\[^\\]+\\Software\\Classes\\(?:WOW6432Node\\)?CLSID)\\\{[0-9A-Fa-f-]+\})\\(?:InProcServer32|LocalServer32)$'
-if ($normalized -match $serverPattern) { return $Matches.Parent }
+# The backup promotion must accept exactly the same server paths that the
+# cleanup helper promotes and deletes. Keeping a second, narrower pattern here
+# used to leave a backup gap for the HKLM Classes\WOW6432Node alias.
+$serverInfo = ConvertTo-WmtComClassServerSubPath -Path $Path
+if ($serverInfo) { return [string]$serverInfo.ParentPath }
 
 return $null
 }
@@ -27653,6 +27821,9 @@ $functionNames = @(
     "Get-WmtRegExeCandidatePaths",
     "ConvertTo-WmtComClassParentPath",
     "ConvertTo-WmtComClassServerSubPath",
+    "Get-WmtRestorePointSnapshot",
+    "Test-WmtRestorePointCreated",
+    "Invoke-WmtRestorePointCreation",
     "Invoke-WmtRegExeDeleteImportFallback",
     "Add-WmtRegExeTarget",
     "ConvertTo-WmtRegExeKeyDeleteTargets",
@@ -27727,8 +27898,13 @@ try {
                 $CleanupSync.Status = "Creating system restore point (this can take a minute)..."
                 Add-WmtCleanupWorkerLog "Creating system restore point before cleanup..."
                 try {
-                    Checkpoint-Computer -Description "WMT DeepClean" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
-                    Add-WmtCleanupWorkerLog "Restore Point created."
+                    $restorePointResult = Invoke-WmtRestorePointCreation -Description "WMT DeepClean"
+                    Add-WmtCleanupWorkerLog "Restore Point created. $($restorePointResult.Detail)"
+                    foreach ($restorePointWarning in @($restorePointResult.Warnings)) {
+                        if (-not [string]::IsNullOrWhiteSpace([string]$restorePointWarning)) {
+                            Add-WmtCleanupWorkerLog "Restore Point warning: $restorePointWarning"
+                        }
+                    }
                 }
                 catch {
                     $restorePointError = $_.Exception.Message
