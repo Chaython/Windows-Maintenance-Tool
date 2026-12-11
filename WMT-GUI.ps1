@@ -26721,10 +26721,10 @@ try {
     }
 
     $normalizedPath = ([string]$Path).Trim() -replace "^Registry::", "" -replace "^Computer\\", ""
-    $normalizedPath = $normalizedPath -replace "^HKEY_CLASSES_ROOT\\", "HKCR:\\"
-    $normalizedPath = $normalizedPath -replace "^HKEY_LOCAL_MACHINE\\", "HKLM:\\"
-    $normalizedPath = $normalizedPath -replace "^HKEY_CURRENT_USER\\", "HKCU:\\"
-    $normalizedPath = $normalizedPath -replace "^HKEY_USERS\\", "HKU:\\"
+    $normalizedPath = $normalizedPath -replace "^HKEY_CLASSES_ROOT\\", "HKCR:\"
+    $normalizedPath = $normalizedPath -replace "^HKEY_LOCAL_MACHINE\\", "HKLM:\"
+    $normalizedPath = $normalizedPath -replace "^HKEY_CURRENT_USER\\", "HKCU:\"
+    $normalizedPath = $normalizedPath -replace "^HKEY_USERS\\", "HKU:\"
     & $AddAttempt "normalized=$normalizedPath"
 
     if (-not $IsKey) {
