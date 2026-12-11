@@ -778,3 +778,9 @@ finally {
         }
     }
 }
+
+# Every assertion passed. Report success explicitly: best-effort cleanup above
+# can leave $? false when a suppressed Remove-Item fails, which otherwise makes
+# a CI wrapper that invokes this script exit with code 1. An assertion failure
+# throws before this point, so real failures still surface.
+if ($MyInvocation.InvocationName -ne '.') { exit 0 }
