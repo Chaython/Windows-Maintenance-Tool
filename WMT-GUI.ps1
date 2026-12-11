@@ -26489,6 +26489,55 @@ param(
 )
 if ([string]::IsNullOrWhiteSpace($RegPath)) { return $false }
 
+# The cleanup target builders generate explicit physical paths such as
+# HKEY_LOCAL_MACHINE\SOFTWARE\Classes\... with a known 32/64 view. Answer
+# those with the native registry API instead of spawning reg.exe, which costs
+# ~100 ms per query and made key deletions several times slower. Fall back to
+# reg.exe for trailing-backslash/unknown-hive paths, 32-bit hosts with an
+# implicit view (reg.exe uses Sysnative there), and any native access failure
+# so the observable result stays identical.
+$path = $RegPath.Trim()
+if (-not $path.EndsWith('\')) {
+    $separator = $path.IndexOf('\')
+    if ($separator -lt 0) {
+        $hiveName = $path
+        $subPath = ''
+    }
+    else {
+        $hiveName = $path.Substring(0, $separator)
+        $subPath = $path.Substring($separator + 1)
+    }
+
+    $hive = switch -Regex ($hiveName) {
+        '^(?i)HKEY_LOCAL_MACHINE$' { [Microsoft.Win32.RegistryHive]::LocalMachine; break }
+        '^(?i)HKEY_CURRENT_USER$' { [Microsoft.Win32.RegistryHive]::CurrentUser; break }
+        '^(?i)HKEY_CLASSES_ROOT$' { [Microsoft.Win32.RegistryHive]::ClassesRoot; break }
+        '^(?i)HKEY_USERS$' { [Microsoft.Win32.RegistryHive]::Users; break }
+        default { $null }
+    }
+    if ($null -ne $hive -and ([Environment]::Is64BitProcess -or -not [string]::IsNullOrWhiteSpace([string]$View))) {
+        $registryView = switch ([string]$View) {
+            '32' { [Microsoft.Win32.RegistryView]::Registry32; break }
+            '64' { [Microsoft.Win32.RegistryView]::Registry64; break }
+            default { [Microsoft.Win32.RegistryView]::Default }
+        }
+        $baseKey = $null
+        $key = $null
+        try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $registryView)
+            $key = $baseKey.OpenSubKey($subPath, $false)
+            return ($null -ne $key)
+        }
+        catch {
+            # Fall through to the reg.exe query below.
+        }
+        finally {
+            if ($key) { $key.Close() }
+            if ($baseKey) { $baseKey.Close() }
+        }
+    }
+}
+
 $regArgs = @('query', $RegPath)
 if ($View -eq '32') { $regArgs += '/reg:32' }
 elseif ($View -eq '64') { $regArgs += '/reg:64' }
@@ -26756,7 +26805,30 @@ try {
             if ($Target.Kind -eq "Native") {
                 return (Test-WmtRegistryKeyExistsNative -Hive $Target.Hive -View $Target.View -SubPath $Target.SubPath)
             }
-            return (Test-Path -LiteralPath ([string]$Target.Path) -ErrorAction SilentlyContinue)
+            # Provider Test-Path costs several milliseconds per call; HKLM/HKCU
+            # keys can be checked with the native registry API in microseconds.
+            # Test-Path also returns true when it can see an ACL-protected key
+            # through its parent, so fall back to it if the native open throws.
+            $providerPath = [string]$Target.Path
+            $parts = Convert-WmtRegistryPath -Path $providerPath
+            if ($parts -and ($parts.Root -eq 'HKLM' -or $parts.Root -eq 'HKCU')) {
+                $providerSubPath = ([string]$parts.SubPath).TrimEnd('\')
+                if ([string]::IsNullOrEmpty($providerSubPath)) { return $true }
+                $baseKey = $null; $key = $null
+                try {
+                    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($parts.Hive, [Microsoft.Win32.RegistryView]::Default)
+                    $key = $baseKey.OpenSubKey($providerSubPath, $false)
+                    return ($null -ne $key)
+                }
+                catch {
+                    return [bool](Test-Path -LiteralPath $providerPath -ErrorAction SilentlyContinue)
+                }
+                finally {
+                    if ($key) { $key.Close() }
+                    if ($baseKey) { $baseKey.Close() }
+                }
+            }
+            return (Test-Path -LiteralPath $providerPath -ErrorAction SilentlyContinue)
         }
         catch {
             & $AddAttempt "exist-check-exception=$(& $DescribeTarget $Target) error=$($_.Exception.Message)"
