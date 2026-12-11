@@ -27030,7 +27030,7 @@ try {
 
     $comServerInfo = ConvertTo-WmtComClassServerSubPath -Path $normalizedPath
     $comClassParentPath = if ($comServerInfo) { [string]$comServerInfo.ParentPath } else { $null }
-    $allowNativeAclUnlock = ($normalizedPath -match '^(?i)(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Classes\\CLSID\\|HKCR:\\(WOW6432Node\\)?CLSID\\)' -or -not [string]::IsNullOrWhiteSpace($comClassParentPath))
+    $allowNativeAclUnlock = ($normalizedPath -match '^(?i)(HKLM:\\SOFTWARE\\(?:Classes\\WOW6432Node|WOW6432Node\\Classes|Classes)\\CLSID\\|HKCR:\\(?:WOW6432Node\\)?CLSID\\)' -or -not [string]::IsNullOrWhiteSpace($comClassParentPath))
     if (-not [string]::IsNullOrWhiteSpace($comClassParentPath)) {
         & $AddAttempt "COM server path detected; deleting parent CLSID=$comClassParentPath"
     }
@@ -27933,8 +27933,8 @@ try {
                         Set-Content -Path $skipLogFile -Value @(
                             "WMT Registry Cleanup skipped/failed item log",
                             "Started: $(Get-Date -Format o)",
-                            "Only successfully changed registry entries are appended to the .reg backup.",
-                            "No .reg backup is written unless at least one selected item is successfully changed.",
+                            "Each item backup is appended and verified before the item is changed.",
+                            "The .reg backup may contain entries whose change later failed.",
                             ""
                         ) -Encoding UTF8
                         $skipLogState.Created = $true
@@ -27968,6 +27968,7 @@ try {
             $appendVerifiedBackup = {
                 param([string]$TempBackupFile)
                 if ([string]::IsNullOrWhiteSpace($TempBackupFile) -or -not (Test-Path -LiteralPath $TempBackupFile -PathType Leaf -ErrorAction SilentlyContinue)) { return $false }
+                $beforeLength = $null
                 try {
                     $content = Get-Content -LiteralPath $TempBackupFile -Raw -Encoding Unicode
                     $content = $content -replace '^\uFEFF?Windows Registry Editor Version 5\.00\r?\n\r?\n', ''
@@ -28008,6 +28009,16 @@ try {
                     return $true
                 }
                 catch {
+                    # A failed or partial append must not poison later backups.
+                    # Roll the consolidated file back to its exact prior length.
+                    try {
+                        if ($null -ne $beforeLength -and (Test-Path -LiteralPath $bkFile -PathType Leaf)) {
+                            $rollbackStream = [System.IO.File]::Open($bkFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+                            try { $rollbackStream.SetLength([long]$beforeLength) }
+                            finally { $rollbackStream.Dispose() }
+                        }
+                    }
+                    catch {}
                     try {
                         & $ensureSkippedRegistryLog
                         Add-Content -Path $skipLogFile -Value @("[$(Get-Date -Format o)] Backup append failed", "Detail: $($_.Exception.Message)", "Item backup retained: $TempBackupFile", "") -Encoding UTF8
@@ -28087,6 +28098,24 @@ try {
                     continue
                 }
 
+                # Append the verified backup before changing anything. A hard
+                # process or power loss after the change can no longer leave a
+                # deleted key with no consolidated backup entry.
+                if ($shouldAppendItemBackup) {
+                    $backupAppended = & $appendVerifiedBackup $itemBackupFile
+                    if (-not $backupAppended) {
+                        $skipped++
+                        $keepItemBackupFile = $true
+                        $backupAppendFailures++
+                        $appendFailureDetail = "The item was not changed because its backup could not be added to the consolidated file. Recoverable item backup retained at: $itemBackupFile"
+                        Add-WmtCleanupWorkerLog "Backup append failed; item not changed: $($item.DisplayKey)"
+                        & $writeSkippedRegistryLog $item "Backup append failed" $appendFailureDetail
+                        $CleanupSync.Progress = [Math]::Min(100, (ConvertTo-Int ($index * 100 / $total) 0))
+                        continue
+                    }
+                    [void]$backedUpKeys.Add($uid)
+                }
+
                 if ($isUpdateAction) {
                     Add-WmtCleanupWorkerLog "Updating: $($item.DisplayKey)"
                 }
@@ -28135,17 +28164,6 @@ try {
                     }
                     else {
                         $fixed++
-                        if ($shouldAppendItemBackup) {
-                            $backupAppended = & $appendVerifiedBackup $itemBackupFile
-                            if ($backupAppended) {
-                                [void]$backedUpKeys.Add($uid)
-                            }
-                            else {
-                                $keepItemBackupFile = $true
-                                $backupAppendFailures++
-                                Add-WmtCleanupWorkerLog "WARNING: the item was changed but its backup could not be added to the consolidated file. Recoverable item backup retained at: $itemBackupFile"
-                            }
-                        }
                         if ($isDefenderApiRemoval) {
                             Add-WmtCleanupWorkerLog "Removed Defender exclusion via Remove-MpPreference: $($item.DisplayKey)"
                         }
@@ -28188,14 +28206,14 @@ try {
                 $CleanupSync.Progress = [Math]::Min(100, (ConvertTo-Int ($index * 100 / $total) 0))
             }
 
-            if ($backupState.Count -le 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) {
+            if ($fixed -le 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) {
                 Remove-Item -LiteralPath $bkFile -Force -ErrorAction SilentlyContinue
             }
 
             if ($skipLogState.Created -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) {
                 Add-Content -Path $skipLogFile -Value "Finished: $(Get-Date -Format o)`r`nFixed: $fixed`r`nSkipped: $skipped" -Encoding UTF8
-                if ($backupState.Count -le 0) {
-                    Add-Content -Path $skipLogFile -Value "Backup: not created because no selected registry entries were successfully changed." -Encoding UTF8
+                if ($fixed -le 0) {
+                    Add-Content -Path $skipLogFile -Value "Backup: not kept because no selected registry entry was successfully changed." -Encoding UTF8
                 }
                 else {
                     Add-Content -Path $skipLogFile -Value "Backup: $bkFile" -Encoding UTF8
@@ -28207,7 +28225,7 @@ try {
             $CleanupSync.Result = [pscustomobject]@{
                 Fixed                = $fixed
                 Skipped              = $skipped
-                BackupFile           = if ($backupState.Count -gt 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
+                BackupFile           = if ($fixed -gt 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
                 SkippedLogFile       = if ($skipLogState.Created -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) { $skipLogFile } else { $null }
                 BackupCount          = $backupState.Count
                 BackupAppendFailures = $backupAppendFailures
@@ -37826,9 +37844,16 @@ try {
 catch {}
 }
 
+__RESTORE_POINT_HELPERS__
+
 try {
 if ([string]::IsNullOrWhiteSpace($descriptionText)) { throw "Restore point description is blank." }
 if ($descriptionText.Length -gt 256) { $descriptionText = $descriptionText.Substring(0, 256) }
+
+$before = Get-WmtRestorePointSnapshot
+if (-not $before.Success) {
+    throw "Windows did not return a verifiable restore point list, so WMT cannot prove that a new restore point was created. $($before.Detail)"
+}
 
 $errors = [System.Collections.Generic.List[string]]::new()
 $arguments = @{
@@ -37855,24 +37880,39 @@ try {
 }
 catch { [void]$errors.Add("Frequency override: $($_.Exception.Message)") }
 
+$verificationState = @{ Unavailable = $false }
+$verifyRestorePoint = {
+    param([string]$MethodName)
+    $after = Get-WmtRestorePointSnapshot
+    if (-not $after.Success) {
+        $verificationState.Unavailable = $true
+        throw "$MethodName reported success, but WMT could not verify the restore point list. $($after.Detail)"
+    }
+    if (-not (Test-WmtRestorePointCreated -BeforeSequences $before.Sequences -AfterSequences $after.Sequences)) {
+        throw "$MethodName reported success, but Windows did not create a new restore point."
+    }
+}
+
 $successMessage = $null
 try {
     try {
         $result = Invoke-CimMethod -Namespace "root/default" -ClassName "SystemRestore" -MethodName "CreateRestorePoint" -Arguments $arguments -ErrorAction Stop
         $returnValue = if ($result -and $result.PSObject.Properties["ReturnValue"]) { [int]$result.ReturnValue } else { 0 }
         if ($returnValue -eq 0) {
+            & $verifyRestorePoint "CIM CreateRestorePoint"
             $successMessage = "Restore point created via CIM."
         }
         else { throw "ReturnValue=$returnValue" }
     }
     catch { [void]$errors.Add("CIM CreateRestorePoint: $($_.Exception.Message)") }
 
-    if ([string]::IsNullOrWhiteSpace($successMessage)) {
+    if ([string]::IsNullOrWhiteSpace($successMessage) -and -not $verificationState.Unavailable) {
         try {
             $systemRestoreClass = Get-WmiObject -Namespace "root/default" -Class "SystemRestore" -List -ErrorAction Stop
             $result = $systemRestoreClass.CreateRestorePoint($descriptionText, 12, 100)
             $returnValue = if ($result -and $result.PSObject.Properties["ReturnValue"]) { [int]$result.ReturnValue } else { [int]$result }
             if ($returnValue -eq 0) {
+                & $verifyRestorePoint "WMI CreateRestorePoint"
                 $successMessage = "Restore point created via WMI."
             }
             else { throw "ReturnValue=$returnValue" }
@@ -37880,9 +37920,10 @@ try {
         catch { [void]$errors.Add("WMI CreateRestorePoint: $($_.Exception.Message)") }
     }
 
-    if ([string]::IsNullOrWhiteSpace($successMessage)) {
+    if ([string]::IsNullOrWhiteSpace($successMessage) -and -not $verificationState.Unavailable) {
         try {
             Checkpoint-Computer -Description $descriptionText -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop | Out-Null
+            & $verifyRestorePoint "Checkpoint-Computer"
             $successMessage = "Restore point created via Checkpoint-Computer."
         }
         catch { [void]$errors.Add("Checkpoint-Computer: $($_.Exception.Message)") }
@@ -37914,7 +37955,11 @@ Complete-RestorePointWorker -Success $false -Message "" -ErrorMessage $_.Excepti
 exit 1
 }
 '@
-    $childScript = $childScriptTemplate.Replace('__RESULT_PATH__', ($resultPath -replace "'", "''")).Replace('__DESCRIPTION_B64__', $encodedDescription)
+    $restorePointHelperText = @(
+        (Get-Command -Name Get-WmtRestorePointSnapshot -CommandType Function -ErrorAction Stop).Definition
+        (Get-Command -Name Test-WmtRestorePointCreated -CommandType Function -ErrorAction Stop).Definition
+    ) -join "`r`n`r`n"
+    $childScript = $childScriptTemplate.Replace('__RESULT_PATH__', ($resultPath -replace "'", "''")).Replace('__DESCRIPTION_B64__', $encodedDescription).Replace('__RESTORE_POINT_HELPERS__', $restorePointHelperText)
 
     $process = $null
     try {

@@ -414,6 +414,11 @@ jobs:
               Assert-True ($source -match [regex]::Escape('The requested system restore point could not be created, so no registry changes were made.')) 'Cleanup no longer aborts when the requested restore point fails.'
               Assert-True ($source -match [regex]::Escape('Already absent (no change):')) 'The cleanup worker no longer reports already-absent targets separately.'
               Assert-True ($source -match [regex]::Escape('Registry cleanup requires a 64-bit WMT process on 64-bit Windows')) 'Registry cleanup no longer fails closed in a 32-bit process.'
+
+              $removeForcedText = Get-ProductionFunctionText -Name 'Remove-RegKeyForced'
+              foreach ($classAlias in @('Classes\\WOW6432Node', 'WOW6432Node\\Classes')) {
+                  Assert-True ($removeForcedText -match [regex]::Escape($classAlias)) "The key-delete ACL unlock gate is missing the $classAlias class-store alias."
+              }
           }
 
           function Test-RestorePointVerification {
@@ -601,6 +606,31 @@ jobs:
               $fallback = Invoke-WmtRestorePointCreation -Description 'WMT regression'
               Assert-True ([bool]$fallback.Success) 'The WMI restore point fallback did not verify a new point.'
               Assert-True ([string]$fallback.Detail -match '41') 'The WMI fallback did not report the new sequence.'
+
+              # The standalone System Restore Manager worker is generated from a
+              # here-string template. It must receive the same tested verification
+              # helpers and must verify every creation method before claiming success.
+              Assert-True ($source -match [regex]::Escape('__RESTORE_POINT_HELPERS__')) 'The standalone restore-point worker no longer injects verification helpers.'
+              foreach ($methodName in @('CIM CreateRestorePoint', 'WMI CreateRestorePoint', 'Checkpoint-Computer')) {
+                  Assert-True ($source -match [regex]::Escape('& $verifyRestorePoint "' + $methodName + '"')) "The standalone restore-point path does not verify: $methodName"
+              }
+
+              $templateNode = $ast.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                      $candidate.Value -like '*__RESTORE_POINT_HELPERS__*'
+                  }, $true)
+              Assert-True ($null -ne $templateNode) 'The standalone restore-point worker template could not be located.'
+              if ($templateNode) {
+                  $helperText = (Get-ProductionFunctionText -Name 'Get-WmtRestorePointSnapshot') + "`r`n`r`n" + (Get-ProductionFunctionText -Name 'Test-WmtRestorePointCreated')
+                  $generatedChild = $templateNode.Value.Replace('__RESULT_PATH__', 'C:\Temp\WMT_RestorePoint_Test.json').Replace('__DESCRIPTION_B64__', 'V01U').Replace('__RESTORE_POINT_HELPERS__', $helperText)
+                  $childTokens = $null
+                  $childErrors = $null
+                  [void][System.Management.Automation.Language.Parser]::ParseInput($generatedChild, [ref]$childTokens, [ref]$childErrors)
+                  Assert-Equal 0 @($childErrors).Count 'The generated standalone restore-point worker has parse errors.'
+                  Assert-True ($generatedChild -match [regex]::Escape('function Get-WmtRestorePointSnapshot')) 'The generated standalone worker is missing the restore-point snapshot helper.'
+                  Assert-True ($generatedChild -match [regex]::Escape('function Test-WmtRestorePointCreated')) 'The generated standalone worker is missing the restore-point verification helper.'
+              }
           }
 
           function Get-CleanupWorkerFunctionNames {
@@ -1277,6 +1307,42 @@ jobs:
               Assert-True ($null -eq (Get-ItemProperty -LiteralPath $retryRoot -Name 'RetryDeleteMe' -ErrorAction SilentlyContinue)) 'The retried value was not removed.'
               $retryBackupText = Get-Content -LiteralPath ([string]$retryScenario.Outcome.Result.BackupFile) -Raw -Encoding Unicode
               Assert-True ($retryBackupText -match '"RetryDeleteMe"=') 'The retry backup is missing the removed value.'
+
+              # A consolidated append failure must block the change itself. The
+              # verified append now happens before deletion, so a hard crash after
+              # a change can no longer leave an unbacked deletion.
+              function Invoke-TestWorkerAppendBlockedScenario {
+                  param([string]$AppendBlockedRoot)
+                  function Backup-RegKey {
+                      param($ItemObj, $FilePath)
+                      Set-Content -LiteralPath $FilePath -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
+                      return [pscustomobject]@{ Success = $true; Written = $true; Missing = $false; Detail = 'forced empty item backup' }
+                  }
+
+                  New-Item -Path $AppendBlockedRoot -Force | Out-Null
+                  Set-ItemProperty -LiteralPath $AppendBlockedRoot -Name 'AppendBlocked' -Value 'keep me'
+                  return Invoke-TestCleanupWorker -Items @(
+                      (New-TestCleanupItem -RegPath $AppendBlockedRoot -ValueName 'AppendBlocked' -Type 'Value')
+                  )
+              }
+
+              $appendBlockedRoot = Join-Path $workerBase 'AppendBlocked'
+              $appendBlocked = Invoke-TestWorkerAppendBlockedScenario -AppendBlockedRoot $appendBlockedRoot
+              [void]$workerBackupDirectories.Add($appendBlocked.Directory)
+              Assert-Equal 0 ([int]$appendBlocked.Result.Fixed) 'An item with a failed consolidated append was counted as changed.'
+              Assert-Equal 1 ([int]$appendBlocked.Result.Skipped) 'An item with a failed consolidated append was not skipped.'
+              Assert-Equal 1 ([int]$appendBlocked.Result.BackupAppendFailures) 'The failed consolidated append was not reported.'
+              Assert-True ($null -ne (Get-ItemProperty -LiteralPath $appendBlockedRoot -Name 'AppendBlocked' -ErrorAction SilentlyContinue)) 'The item was changed even though its consolidated backup append failed.'
+              Assert-True ($appendBlocked.LogText -match 'Backup append failed; item not changed:') 'The worker did not log the blocked append.'
+              Assert-True ($null -eq $appendBlocked.Result.BackupFile -or -not (Test-Path -LiteralPath ([string]$appendBlocked.Result.BackupFile) -PathType Leaf)) 'A failed append left a consolidated backup result.'
+              $appendBlockedLogPath = [string]$appendBlocked.Result.SkippedLogFile
+              if (Test-Path -LiteralPath $appendBlockedLogPath -PathType Leaf) {
+                  $appendBlockedLog = Get-Content -LiteralPath $appendBlockedLogPath -Raw -Encoding UTF8
+                  $retainedMatch = [regex]::Match($appendBlockedLog, 'Recoverable item backup retained at: (?<Path>[^\r\n]+\.reg)')
+                  if ($retainedMatch.Success) {
+                      Remove-Item -LiteralPath $retainedMatch.Groups['Path'].Value.Trim() -Force -ErrorAction SilentlyContinue
+                  }
+              }
 
               Write-Host ("PASS: {0} registry backup assertions." -f $script:Assertions)
               Write-Host 'All registry backup regressions passed.'
