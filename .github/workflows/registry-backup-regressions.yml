@@ -79,6 +79,7 @@ jobs:
               'Convert-WmtRegistryPathToRegExePath',
               'Get-WmtRegExeCandidatePaths',
               'ConvertTo-WmtComClassParentPath',
+              'ConvertTo-WmtComClassServerSubPath',
               'ConvertTo-WmtRegFileHexString',
               'Get-WmtRegFileStringBytes',
               'Get-WmtRegFileMultiStringBytes',
@@ -88,8 +89,21 @@ jobs:
               'Get-WmtRegistryValueRegFileText',
               'Get-WmtRegistryKeyRegFileText',
               'Get-WmtRegistryKeyRegFileTextViaRegExe',
+              'Test-WmtRegistryValueExists',
+              'Remove-WmtRegistryValueNative',
+              'Test-WmtRegistryKeyExistsNative',
+              'Remove-WmtRegistryKeyNative',
+              'Grant-WmtRegistryKeyFullControlNative',
+              'Remove-WmtProtectedBamDamValueNative',
               'ConvertTo-WmtRegistryDeleteTargetSet',
               'ConvertTo-WmtRegistryBackupPaths',
+              'Add-WmtRegExeTarget',
+              'ConvertTo-WmtRegExeKeyDeleteTargets',
+              'Test-WmtRegExeKeyExists',
+              'Remove-WmtRegistryKeyRegExe',
+              'Remove-WmtRegistryValueRegExe',
+              'Invoke-WmtRegExeDeleteImportFallback',
+              'Remove-RegKeyForced',
               'Backup-RegKey'
           )
           foreach ($name in $requiredFunctions) {
@@ -293,6 +307,73 @@ jobs:
               Assert-Equal 'HKEY_USERS\S-1-5-21-1-2-3-1001\Software\WMT' (Convert-WmtRegistryPathToRegExePath -Path 'HKEY_USERS\S-1-5-21-1-2-3-1001\Software\WMT') 'A full HKEY_USERS path was not retained for reg.exe.'
           }
 
+          function Test-ScopedHkcuDeletion {
+              $suffix = [guid]::NewGuid().ToString('N')
+              $name = "WMT_Scope_$suffix"
+              $plainSubPath = "Software\Classes\$name"
+              $wowSubPath = "Software\Classes\WOW6432Node\$name"
+              $plainPath = "HKCU:\$plainSubPath"
+              $wowPath = "HKCU:\$wowSubPath"
+              $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                  [Microsoft.Win32.RegistryHive]::CurrentUser,
+                  [Microsoft.Win32.RegistryView]::Default
+              )
+              $createKey = {
+                  param([string]$SubPath, [string]$Value)
+                  $key = $baseKey.CreateSubKey($SubPath)
+                  try { $key.SetValue('Where', $Value, [Microsoft.Win32.RegistryValueKind]::String) }
+                  finally { $key.Close() }
+              }
+              $getValue = {
+                  param([string]$SubPath)
+                  $key = $baseKey.OpenSubKey($SubPath, $false)
+                  if (-not $key) { return $null }
+                  try {
+                      $value = $key.GetValue('Where', $null)
+                      if ($null -eq $value) { return $null }
+                      return [string]$value
+                  }
+                  finally { $key.Close() }
+              }
+              try {
+                  Remove-Item -LiteralPath $plainPath -Recurse -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $wowPath -Recurse -Force -ErrorAction SilentlyContinue
+
+                  & $createKey $plainSubPath 'plain-data'
+                  & $createKey $wowSubPath 'wow-data'
+                  $wowDeleted = Remove-RegKeyForced -Path $wowPath -IsKey $true -ValName $null
+                  Assert-True ([bool]$wowDeleted) "Scoped WOW key delete failed: $script:WmtLastRegistryDeleteFailure"
+                  Assert-True (Test-Path -LiteralPath $plainPath) 'Deleting a per-user WOW6432Node class key also deleted the non-WOW class key.'
+                  Assert-Equal 'plain-data' (& $getValue $plainSubPath) 'The non-WOW class value changed during a WOW key delete.'
+                  Assert-True (-not (Test-Path -LiteralPath $wowPath)) 'The selected WOW6432Node class key still exists after deletion.'
+
+                  Remove-Item -LiteralPath $plainPath -Recurse -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $wowPath -Recurse -Force -ErrorAction SilentlyContinue
+                  & $createKey $plainSubPath 'plain-data'
+                  & $createKey $wowSubPath 'wow-data'
+                  $plainDeleted = Remove-RegKeyForced -Path $plainPath -IsKey $true -ValName $null
+                  Assert-True ([bool]$plainDeleted) "Scoped non-WOW key delete failed: $script:WmtLastRegistryDeleteFailure"
+                  Assert-True (Test-Path -LiteralPath $wowPath) 'Deleting a non-WOW per-user class key also deleted the WOW6432Node class key.'
+                  Assert-Equal 'wow-data' (& $getValue $wowSubPath) 'The WOW6432Node class value changed during a non-WOW key delete.'
+                  Assert-True (-not (Test-Path -LiteralPath $plainPath)) 'The selected non-WOW class key still exists after deletion.'
+
+                  Remove-Item -LiteralPath $plainPath -Recurse -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $wowPath -Recurse -Force -ErrorAction SilentlyContinue
+                  & $createKey $plainSubPath 'plain-data'
+                  & $createKey $wowSubPath 'wow-data'
+                  $wowValueDeleted = Remove-RegKeyForced -Path $wowPath -IsKey $false -ValName 'Where'
+                  Assert-True ([bool]$wowValueDeleted) "Scoped WOW value delete failed: $script:WmtLastRegistryDeleteFailure"
+                  Assert-Equal 'plain-data' (& $getValue $plainSubPath) 'The non-WOW class value changed during a WOW value delete.'
+                  Assert-True (Test-Path -LiteralPath $wowPath) 'The WOW6432Node key was removed by a value-only delete.'
+                  Assert-Equal $null (& $getValue $wowSubPath) 'The selected WOW6432Node value still exists after deletion.'
+              }
+              finally {
+                  $baseKey.Close()
+                  Remove-Item -LiteralPath $plainPath -Recurse -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $wowPath -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
           function Test-WorkerHelperInjection {
               $functionNamesMatch = [regex]::Match(
                   $source,
@@ -307,6 +388,8 @@ jobs:
                       'Get-WmtRegistryKeyRegFileTextViaRegExe',
                       'ConvertTo-WmtRegistryDeleteTargetSet',
                       'ConvertTo-WmtRegistryBackupPaths',
+                      'Add-WmtRegExeTarget',
+                      'ConvertTo-WmtRegExeKeyDeleteTargets',
                       'ConvertTo-WmtRegistryValueRegFileLine',
                       'Backup-RegKey'
                   )) {
@@ -319,6 +402,7 @@ jobs:
               Assert-True ($source -match [regex]::Escape('BackupAppendFailures')) 'The cleanup result no longer surfaces retained item backups.'
               Assert-True ($source -match [regex]::Escape('The requested system restore point could not be created, so no registry changes were made.')) 'Cleanup no longer aborts when the requested restore point fails.'
               Assert-True ($source -match [regex]::Escape('Already absent (no change):')) 'The cleanup worker no longer reports already-absent targets separately.'
+              Assert-True ($source -match [regex]::Escape('Registry cleanup requires a 64-bit WMT process on 64-bit Windows')) 'Registry cleanup no longer fails closed in a 32-bit process.'
           }
 
           function Get-CleanupWorkerFunctionNames {
@@ -471,6 +555,7 @@ jobs:
 
           try {
               Test-HivePathNormalization
+              Test-ScopedHkcuDeletion
               Test-WorkerHelperInjection
 
               Write-TestRegistryValues -SubPath $subPath
@@ -655,36 +740,97 @@ jobs:
                   $hkcrRestored.Close()
               }
 
-              # 32-bit HKCR classes can touch four physical class locations: the
-              # 32-bit machine classes, the machine WOW6432Node classes, the
-              # per-user WOW6432Node classes, and the per-user non-WOW classes via
-              # the 32-bit HKCR alias.
+              # 32-bit HKCR classes resolve across three physical class stores:
+              # the machine 32-bit classes, the machine WOW6432Node alias, and
+              # the per-user WOW6432Node classes. A HKCR WOW path must not touch
+              # the per-user non-WOW class key.
               $wowRest = 'CLSID\{00000000-0000-0000-0000-000000000000}'
               $wowPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKCR:\WOW6432Node\$wowRest")
               Assert-True ($wowPaths -contains "HKLM:\SOFTWARE\WOW6432Node\Classes\$wowRest") 'HKCR WOW6432Node backup is missing the 32-bit HKLM class key.'
               Assert-True ($wowPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest") 'HKCR WOW6432Node backup is missing the redirected HKLM class key.'
               Assert-True ($wowPaths -contains "HKCU:\Software\Classes\WOW6432Node\$wowRest") 'HKCR WOW6432Node backup is missing the per-user WOW6432Node class key.'
-              Assert-True ($wowPaths -contains "HKCU:\Software\Classes\$wowRest") 'HKCR WOW6432Node backup is missing the per-user 32-bit class key.'
+              Assert-True ($wowPaths -notcontains "HKCU:\Software\Classes\$wowRest") 'HKCR WOW6432Node backup must not include the per-user non-WOW class key.'
 
-              # Class keys under HKLM are deleted through the merged HKCR view as
-              # well, so their per-user counterpart must be in the backup.
+              # Physical HKLM class findings must stay inside HKLM. Expanding
+              # them through HKCR used to back up and delete a same-named per-user
+              # class key that the scan never selected.
               $machineClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKLM:\SOFTWARE\Classes\$hkcrName")
               Assert-True ($machineClassPaths -contains "HKLM:\SOFTWARE\Classes\$hkcrName") 'HKLM class backup is missing the machine class key.'
-              Assert-True ($machineClassPaths -contains "HKCU:\Software\Classes\$hkcrName") 'HKLM class backup is missing the per-user class key reached through HKCR.'
+              Assert-True ($machineClassPaths -notcontains "HKCU:\Software\Classes\$hkcrName") 'HKLM class backup must not include the per-user class key.'
               $machineWowClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName")
               Assert-True ($machineWowClassPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName") 'HKLM WOW6432Node class backup is missing the machine key.'
-              Assert-True ($machineWowClassPaths -contains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") 'HKLM WOW6432Node class backup is missing the per-user key reached through HKCR.'
+              Assert-True ($machineWowClassPaths -contains "HKLM:\SOFTWARE\WOW6432Node\Classes\$hkcrName") 'HKLM WOW6432Node class backup is missing the machine alias.'
+              Assert-True ($machineWowClassPaths -notcontains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") 'HKLM WOW6432Node class backup must not include the per-user key.'
               $machine32ClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKLM:\SOFTWARE\WOW6432Node\Classes\$hkcrName")
               Assert-True ($machine32ClassPaths -contains "HKLM:\SOFTWARE\WOW6432Node\Classes\$hkcrName") '32-bit HKLM class backup is missing the machine key.'
               Assert-True ($machine32ClassPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName") '32-bit HKLM class backup is missing the redirected machine key.'
-              Assert-True ($machine32ClassPaths -contains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") '32-bit HKLM class backup is missing the per-user WOW6432Node key.'
-              Assert-True ($machine32ClassPaths -contains "HKCU:\Software\Classes\$hkcrName") '32-bit HKLM class backup is missing the per-user 32-bit key.'
+              Assert-True ($machine32ClassPaths -notcontains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") '32-bit HKLM class backup must not include the per-user key.'
+              Assert-True ($machine32ClassPaths -notcontains "HKCU:\Software\Classes\$hkcrName") '32-bit HKLM class backup must not include the per-user non-WOW key.'
               $userWowClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKCU:\Software\Classes\WOW6432Node\$hkcrName")
               Assert-True ($userWowClassPaths -contains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") 'HKCU WOW6432Node class backup is missing the per-user WOW6432Node key.'
-              Assert-True ($userWowClassPaths -contains "HKCU:\Software\Classes\$hkcrName") 'HKCU WOW6432Node class backup is missing the per-user 32-bit key.'
+              Assert-True ($userWowClassPaths -notcontains "HKCU:\Software\Classes\$hkcrName") 'HKCU WOW6432Node class backup must not include the per-user non-WOW key.'
 
-              # A per-user 32-bit class key is also visible through the non-WOW
-              # per-user store. A real backup/restore round-trip must preserve both.
+              # Delete-target and reg.exe fallback expansions must not cross
+              # hives for physical HKLM/HKCU paths.
+              $machineTargets = @(ConvertTo-WmtRegistryDeleteTargetSet -Path "HKLM:\SOFTWARE\Classes\$hkcrName")
+              $machineUserTargets = @($machineTargets | Where-Object {
+                      ($_.Kind -eq 'Provider' -and [string]$_.Path -like 'HKCU:*') -or
+                      ($_.Kind -eq 'Native' -and $_.Hive.ToString() -in @('CurrentUser', 'ClassesRoot'))
+                  })
+              Assert-Equal 0 $machineUserTargets.Count 'HKLM class delete targets must not reach HKCU or the merged HKCR view.'
+              $machine32Targets = @(ConvertTo-WmtRegistryDeleteTargetSet -Path "HKLM:\SOFTWARE\WOW6432Node\Classes\$hkcrName")
+              $machine32UserTargets = @($machine32Targets | Where-Object {
+                      ($_.Kind -eq 'Provider' -and [string]$_.Path -like 'HKCU:*') -or
+                      ($_.Kind -eq 'Native' -and $_.Hive.ToString() -in @('CurrentUser', 'ClassesRoot'))
+                  })
+              Assert-Equal 0 $machine32UserTargets.Count '32-bit HKLM class delete targets must not reach HKCU or the merged HKCR view.'
+              $machineClassesWowTargets = @(ConvertTo-WmtRegistryDeleteTargetSet -Path "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName")
+              $machineClassesWowUserTargets = @($machineClassesWowTargets | Where-Object {
+                      ($_.Kind -eq 'Provider' -and [string]$_.Path -like 'HKCU:*') -or
+                      ($_.Kind -eq 'Native' -and $_.Hive.ToString() -in @('CurrentUser', 'ClassesRoot'))
+                  })
+              Assert-Equal 0 $machineClassesWowUserTargets.Count 'HKLM Classes WOW6432Node delete targets must not reach HKCU or the merged HKCR view.'
+              $hkcrTargets = @(ConvertTo-WmtRegistryDeleteTargetSet -Path "HKCR:\$hkcrName")
+              Assert-True (@($hkcrTargets | Where-Object {
+                          $_.Kind -eq 'Provider' -and [string]$_.Path -like 'HKLM:*'
+                      }).Count -gt 0) 'HKCR class delete targets must still cover the machine class store.'
+              Assert-True (@($hkcrTargets | Where-Object {
+                          $_.Kind -eq 'Provider' -and [string]$_.Path -like 'HKCU:*'
+                      }).Count -gt 0) 'HKCR class delete targets must still cover the per-user class store.'
+              $hkcrWowTargets = @(ConvertTo-WmtRegistryDeleteTargetSet -Path "HKCR:\WOW6432Node\$wowRest")
+              $hkcrWowBadUserTargets = @($hkcrWowTargets | Where-Object {
+                      $_.Kind -eq 'Native' -and (
+                          ($_.Hive.ToString() -eq 'CurrentUser' -and
+                              [string]$_.SubPath -notmatch '^(?i)Software\\Classes\\WOW6432Node\\') -or
+                          ($_.Hive.ToString() -eq 'ClassesRoot' -and
+                              [string]$_.SubPath -notmatch '^(?i)WOW6432Node\\')
+                      )
+                  })
+              Assert-Equal 0 $hkcrWowBadUserTargets.Count 'HKCR WOW6432Node delete targets must use the literal WOW6432Node stores.'
+              $machineRegTargets = @(ConvertTo-WmtRegExeKeyDeleteTargets -Path "HKLM:\SOFTWARE\Classes\$hkcrName")
+              $machineRegBadTargets = @($machineRegTargets | Where-Object {
+                      [string]$_.RegPath -like 'HKEY_CURRENT_USER*' -or
+                      [string]$_.RegPath -like 'HKEY_CLASSES_ROOT*'
+                  })
+              Assert-Equal 0 $machineRegBadTargets.Count 'HKLM class reg.exe delete targets must not reach HKCU or the merged HKCR view.'
+              $machineWowRegTargets = @(ConvertTo-WmtRegExeKeyDeleteTargets -Path "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName")
+              $machineWowRegBadTargets = @($machineWowRegTargets | Where-Object {
+                      [string]$_.RegPath -like 'HKEY_CURRENT_USER*' -or
+                      [string]$_.RegPath -like 'HKEY_CLASSES_ROOT*'
+                  })
+              Assert-Equal 0 $machineWowRegBadTargets.Count 'HKLM Classes WOW6432Node reg.exe delete targets must not reach HKCU or the merged HKCR view.'
+              $hkcrWowRegTargets = @(ConvertTo-WmtRegExeKeyDeleteTargets -Path "HKCR:\WOW6432Node\$wowRest")
+              $hkcrWowBadUserRegTargets = @($hkcrWowRegTargets | Where-Object {
+                      ([string]$_.RegPath -like 'HKEY_CURRENT_USER\Software\Classes\*' -and
+                          [string]$_.RegPath -notlike 'HKEY_CURRENT_USER\Software\Classes\WOW6432Node\*') -or
+                      ([string]$_.RegPath -like 'HKEY_CLASSES_ROOT\*' -and
+                          [string]$_.RegPath -notlike 'HKEY_CLASSES_ROOT\WOW6432Node\*')
+                  })
+              Assert-Equal 0 $hkcrWowBadUserRegTargets.Count 'HKCR WOW6432Node reg.exe delete targets must use the literal WOW6432Node stores.'
+
+              # Backing up a per-user WOW6432Node class key must serialize only
+              # that physical store; the same-named non-WOW key is a separate
+              # registration and must not be touched or restored by this item.
               New-Item -Path $hkcrWowPlainPath -Force | Out-Null
               New-Item -Path $hkcrWowPath -Force | Out-Null
               Set-ItemProperty -LiteralPath $hkcrWowPlainPath -Name 'PlainValue' -Value 'plain-data'
@@ -699,7 +845,7 @@ jobs:
               Assert-True ([bool]$hkcrWowResult.Success) "HKCU WOW6432Node key backup failed: $($hkcrWowResult.Detail)"
               $hkcrWowContent = Get-Content -LiteralPath $hkcrWowBackup -Raw -Encoding Unicode
               Assert-True ($hkcrWowContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrWowSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) 'HKCU WOW6432Node key backup did not serialize the WOW6432Node class key.'
-              Assert-True ($hkcrWowContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrWowPlainSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) 'HKCU WOW6432Node key backup did not serialize the non-WOW class key.'
+              Assert-True ($hkcrWowContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrWowPlainSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -lt 0) 'HKCU WOW6432Node key backup must not serialize the non-WOW class key.'
               Remove-Item -LiteralPath $hkcrWowPath -Recurse -Force
               Remove-Item -LiteralPath $hkcrWowPlainPath -Recurse -Force
               Assert-Equal 0 (Invoke-TestRegImport -Path $hkcrWowBackup) 'reg.exe could not import the HKCU WOW6432Node key backup.'
@@ -710,13 +856,7 @@ jobs:
               finally {
                   $hkcrWowRestored.Close()
               }
-              $hkcrWowPlainRestored = Open-TestRegistryKey -Path $hkcrWowPlainPath
-              try {
-                  Assert-Equal 'plain-data' ([string]$hkcrWowPlainRestored.GetValue('PlainValue')) 'The non-WOW class value was not restored from the HKCU WOW6432Node backup.'
-              }
-              finally {
-                  $hkcrWowPlainRestored.Close()
-              }
+              Assert-True (-not (Test-Path -LiteralPath $hkcrWowPlainPath)) 'The HKCU WOW6432Node backup recreated the non-WOW class key.'
 
               # SetPendingRename previously had no backup branch at all. It must now back
               # up the entire REG_MULTI_SZ value before the worker rewrites it.

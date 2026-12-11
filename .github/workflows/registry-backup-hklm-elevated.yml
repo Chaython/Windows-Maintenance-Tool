@@ -608,9 +608,10 @@ jobs:
                       if ($userRestored) { $userRestored.Close() }
                   }
 
-                  # Selecting the physical machine class path still deletes
-                  # through the merged HKCR view, so the backup must cover the
-                  # per-user class too.
+                  # Selecting the physical machine class path must stay inside
+                  # HKLM. It must not back up or delete the same-named per-user
+                  # class key that the scan never selected. Use the production
+                  # delete helper so this covers the actual registry changes.
                   $machineViewBackupResult = Backup-RegKey -ItemObj ([pscustomobject]@{
                           RegPath   = "HKLM:\$hkcrHklmSub"
                           ValueName = ''
@@ -623,12 +624,28 @@ jobs:
                   if ($machineViewText.IndexOf($machineSection, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
                       throw 'HKLM class-path backup is missing the machine class section.'
                   }
-                  if ($machineViewText.IndexOf($userSection, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-                      throw 'HKLM class-path backup is missing the per-user class section reached through HKCR.'
+                  if ($machineViewText.IndexOf($userSection, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                      throw 'HKLM class-path backup unexpectedly includes the per-user class section.'
                   }
 
-                  [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree($hkcrHklmSub, $false)
-                  [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcrHkcuSub, $false)
+                  $machineDeletePath = "HKLM:\$hkcrHklmSub"
+                  $machineDeleteResult = Remove-RegKeyForced -Path $machineDeletePath -IsKey $true -ValName $null
+                  if (-not $machineDeleteResult) {
+                      throw "Machine class deletion failed: $script:WmtLastRegistryDeleteFailure"
+                  }
+                  if (Test-Path -LiteralPath $machineDeletePath) {
+                      throw 'The selected machine class key still exists after deletion.'
+                  }
+                  $scopeUserKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($hkcrHkcuSub, $false)
+                  try {
+                      if (-not $scopeUserKey -or [string]$scopeUserKey.GetValue('UserValue') -ne 'user-data') {
+                          throw 'Deleting the machine class key changed the per-user class key.'
+                      }
+                  }
+                  finally {
+                      if ($scopeUserKey) { $scopeUserKey.Close() }
+                  }
+
                   $machineViewRestoreExit = Invoke-RegImport -Path $hkcrMachineBackup
                   if ($machineViewRestoreExit -ne 0) {
                       throw "HKLM class-path backup import failed with exit code $machineViewRestoreExit."
@@ -645,13 +662,14 @@ jobs:
                   $userViewRestored = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($hkcrHkcuSub, $false)
                   try {
                       if (-not $userViewRestored -or [string]$userViewRestored.GetValue('UserValue') -ne 'user-data') {
-                          throw 'HKLM class-path backup did not restore the per-user class value reached through HKCR.'
+                          throw 'HKLM class-path deletion or restore changed the per-user class value.'
                       }
                   }
                   finally {
                       if ($userViewRestored) { $userViewRestored.Close() }
                   }
                   $hkcrResult.MachinePathStatus = 'passed'
+                  $hkcrResult.MachineDeleteScopeStatus = 'passed'
                   $hkcrResult.Status = 'passed'
               }
               finally {

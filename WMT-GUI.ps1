@@ -25922,32 +25922,43 @@ $addNative = {
 
 & $addProvider $normalized
 
+# HKCR is a merged view, not a physical store. Only HKCR findings may expand
+# across both the machine and per-user class stores. A finding that names a
+# physical HKLM/HKCU/HKU path must stay inside that hive: adding HKCR aliases
+# for machine class paths used to delete a same-named per-user registration
+# that the scan never selected. The Registry32 view of HKCU\Software\Classes
+# resolves to the non-WOW per-user key, so WOW paths must use the literal
+# WOW6432Node path instead of a Registry32 "Software\Classes" alias.
 if ($normalized -match '^(?i)HKCR:\\WOW6432Node\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
+    # Merged 32-bit classes: machine WOW and per-user WOW.
     & $addProvider "HKLM:\SOFTWARE\WOW6432Node\Classes\$rest"
     & $addProvider "HKLM:\SOFTWARE\Classes\WOW6432Node\$rest"
     & $addProvider "HKCU:\Software\Classes\WOW6432Node\$rest"
-    & $addNative ([Microsoft.Win32.RegistryHive]::ClassesRoot) ([Microsoft.Win32.RegistryView]::Registry32) $rest "HKCR Registry32"
+    & $addNative ([Microsoft.Win32.RegistryHive]::ClassesRoot) ([Microsoft.Win32.RegistryView]::Default) "WOW6432Node\$rest" "HKCR WOW6432Node default"
     & $addNative ([Microsoft.Win32.RegistryHive]::LocalMachine) ([Microsoft.Win32.RegistryView]::Registry32) "SOFTWARE\Classes\$rest" "HKLM Classes Registry32"
     & $addNative ([Microsoft.Win32.RegistryHive]::LocalMachine) ([Microsoft.Win32.RegistryView]::Registry64) "SOFTWARE\WOW6432Node\Classes\$rest" "HKLM physical WOW6432Node Classes"
-    & $addNative ([Microsoft.Win32.RegistryHive]::CurrentUser) ([Microsoft.Win32.RegistryView]::Registry32) "Software\Classes\$rest" "HKCU Classes Registry32"
-    & $addNative ([Microsoft.Win32.RegistryHive]::CurrentUser) ([Microsoft.Win32.RegistryView]::Registry64) "Software\Classes\WOW6432Node\$rest" "HKCU physical WOW6432Node Classes"
+    & $addNative ([Microsoft.Win32.RegistryHive]::CurrentUser) ([Microsoft.Win32.RegistryView]::Default) "Software\Classes\WOW6432Node\$rest" "HKCU WOW6432Node Classes"
 }
-elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\WOW6432Node\\Classes\\(?<Rest>.+)$') {
+elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\(?:WOW6432Node\\Classes|Classes\\WOW6432Node)\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
-    & $addProvider "HKCR:\WOW6432Node\$rest"
+    # Physical 32-bit machine class store only. Both paths below are aliases of
+    # the same store; do not add HKCR/HKCU targets.
+    & $addProvider "HKLM:\SOFTWARE\WOW6432Node\Classes\$rest"
+    & $addProvider "HKLM:\SOFTWARE\Classes\WOW6432Node\$rest"
     & $addNative ([Microsoft.Win32.RegistryHive]::LocalMachine) ([Microsoft.Win32.RegistryView]::Registry32) "SOFTWARE\Classes\$rest" "HKLM Classes Registry32"
     & $addNative ([Microsoft.Win32.RegistryHive]::LocalMachine) ([Microsoft.Win32.RegistryView]::Registry64) "SOFTWARE\WOW6432Node\Classes\$rest" "HKLM physical WOW6432Node Classes"
-    & $addNative ([Microsoft.Win32.RegistryHive]::ClassesRoot) ([Microsoft.Win32.RegistryView]::Registry32) $rest "HKCR Registry32"
 }
 elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
-    & $addProvider "HKCR:\$rest"
+    # Physical 64-bit machine class store only. Deleting through HKCR here
+    # would also remove the per-user class registration with the same name.
+    & $addProvider "HKLM:\SOFTWARE\Classes\$rest"
     & $addNative ([Microsoft.Win32.RegistryHive]::LocalMachine) ([Microsoft.Win32.RegistryView]::Registry64) "SOFTWARE\Classes\$rest" "HKLM Classes Registry64"
-    & $addNative ([Microsoft.Win32.RegistryHive]::ClassesRoot) ([Microsoft.Win32.RegistryView]::Registry64) $rest "HKCR Registry64"
 }
 elseif ($normalized -match '^(?i)HKCR:\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
+    # Merged 64-bit classes: machine non-WOW and per-user non-WOW.
     & $addProvider "HKLM:\SOFTWARE\Classes\$rest"
     & $addProvider "HKCU:\Software\Classes\$rest"
     & $addNative ([Microsoft.Win32.RegistryHive]::ClassesRoot) ([Microsoft.Win32.RegistryView]::Default) $rest "HKCR default"
@@ -25969,9 +25980,6 @@ elseif ($normalized -match '^(?i)HKCU:\\(?<Rest>.+)$') {
     & $addNative ([Microsoft.Win32.RegistryHive]::CurrentUser) ([Microsoft.Win32.RegistryView]::Default) $rest "HKCU default"
     if ([Environment]::Is64BitOperatingSystem) {
         & $addNative ([Microsoft.Win32.RegistryHive]::CurrentUser) ([Microsoft.Win32.RegistryView]::Registry64) $rest "HKCU Registry64"
-        if ($rest -match '^(?i)Software\\Classes\\WOW6432Node\\(?<WowRest>.+)$') {
-            & $addNative ([Microsoft.Win32.RegistryHive]::CurrentUser) ([Microsoft.Win32.RegistryView]::Registry32) "Software\Classes\$($Matches.WowRest)" "HKCU Registry32 redirected"
-        }
     }
 }
 elseif ($normalized -match '^(?i)HKU:\\(?<Rest>.+)$') {
@@ -26379,10 +26387,10 @@ $addPath = {
 }
 
 # Backup every physical store touched by the delete-target expansion. A class
-# path is often deleted through more than one alias (for example, HKLM\SOFTWARE\
-# Classes and the merged HKCR view), and the alias can reach the per-user class
-# store as well. Deriving the backup list from the same expansion avoids a
-# restore that only covers the machine half.
+# path is often deleted through more than one physical alias, so deriving the
+# backup list from the same expansion keeps the backup and the actual deletion
+# in sync. Physical HKLM/HKCU findings no longer expand into HKCR, so their
+# backups stay inside the selected hive.
 foreach ($target in @(ConvertTo-WmtRegistryDeleteTargetSet -Path $Path)) {
     if ($null -eq $target) { continue }
 
@@ -26412,14 +26420,18 @@ foreach ($target in @(ConvertTo-WmtRegistryDeleteTargetSet -Path $Path)) {
 
     switch ([string]$target.Hive) {
         'ClassesRoot' {
-            if ($target.View -eq [Microsoft.Win32.RegistryView]::Registry32) {
-                if ($subPath -match '^(?i)WOW6432Node\\(?<Rest>.+)$') { $subPath = [string]$Matches.Rest }
-                & $addPath "HKCU:\Software\Classes\$subPath"
-                & $addPath "HKLM:\SOFTWARE\WOW6432Node\Classes\$subPath"
+            # HKCR ignores KEY_WOW64_32KEY for a bare class name; the 32-bit
+            # view is addressed with the literal WOW6432Node subkey. Mirror
+            # exactly what a merged-view target can delete.
+            if ($subPath -match '^(?i)WOW6432Node\\(?<Rest>.+)$') {
+                $wowRest = [string]$Matches.Rest
+                & $addPath "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest"
+                & $addPath "HKLM:\SOFTWARE\WOW6432Node\Classes\$wowRest"
+                & $addPath "HKCU:\Software\Classes\WOW6432Node\$wowRest"
             }
             else {
-                & $addPath "HKCU:\Software\Classes\$subPath"
                 & $addPath "HKLM:\SOFTWARE\Classes\$subPath"
+                & $addPath "HKCU:\Software\Classes\$subPath"
             }
         }
         'LocalMachine' {
@@ -26432,13 +26444,9 @@ foreach ($target in @(ConvertTo-WmtRegistryDeleteTargetSet -Path $Path)) {
             }
         }
         'CurrentUser' {
-            if ($target.View -eq [Microsoft.Win32.RegistryView]::Registry32 -and
-                $subPath -match '^(?i)Software\\Classes\\WOW6432Node\\(?<Rest>.+)$') {
-                & $addPath "HKCU:\Software\Classes\$([string]$Matches.Rest)"
-            }
-            else {
-                & $addPath "HKCU:\$subPath"
-            }
+            # HKCU\Software\Classes is not redirected by KEY_WOW64_32KEY from a
+            # 64-bit process, so do not translate a plain path into WOW.
+            & $addPath "HKCU:\$subPath"
         }
         'Users' {
             & $addPath "HKU:\$subPath"
@@ -26519,34 +26527,24 @@ $normalized = $normalized -replace '^HKEY_USERS\\', 'HKU:\'
 $baseRegPath = Convert-WmtRegistryPathToRegExePath -Path $normalized
 Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath $baseRegPath -View $null
 
+# Keep the reg.exe fallback in lockstep with ConvertTo-WmtRegistryDeleteTargetSet:
+# physical HKLM/HKCU findings stay inside their hive, and the 32-bit class view is
+# addressed with literal WOW6432Node paths rather than a bare HKCR /reg:32 name.
 if ($normalized -match '^(?i)HKCR:\\WOW6432Node\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\$rest" -View "32"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$rest" -View "32"
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Classes\$rest" -View "64"
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WOW6432Node\$rest" -View "64"
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CURRENT_USER\Software\Classes\WOW6432Node\$rest" -View "64"
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\WOW6432Node\$rest" -View "64"
 }
-elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\WOW6432Node\\Classes\\(?<Rest>.+)$') {
+elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\(?:WOW6432Node\\Classes|Classes\\WOW6432Node)\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$rest" -View "32"
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Classes\$rest" -View "64"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\$rest" -View "32"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\WOW6432Node\$rest" -View "64"
-}
-elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes\\WOW6432Node\\(?<Rest>.+)$') {
-    $rest = $Matches.Rest
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WOW6432Node\$rest" -View "64"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Classes\$rest" -View "64"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$rest" -View "32"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\WOW6432Node\$rest" -View "64"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\$rest" -View "32"
 }
 elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$rest" -View "64"
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CLASSES_ROOT\$rest" -View "64"
 }
 elseif ($normalized -match '^(?i)HKLM:\\SOFTWARE\\WOW6432Node\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
@@ -26558,7 +26556,6 @@ elseif ($normalized -match '^(?i)HKLM:\\(?<Rest>.+)$') {
 }
 elseif ($normalized -match '^(?i)HKCU:\\Software\\Classes\\WOW6432Node\\(?<Rest>.+)$') {
     $rest = $Matches.Rest
-    Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CURRENT_USER\Software\Classes\$rest" -View "32"
     Add-WmtRegExeTarget -Targets $targets -Seen $seen -RegPath "HKEY_CURRENT_USER\Software\Classes\WOW6432Node\$rest" -View "64"
 }
 elseif ($normalized -match '^(?i)HKCU:\\(?<Rest>.+)$') {
@@ -26803,6 +26800,10 @@ $SetDeleteFailure = {
 try {
     if ([string]::IsNullOrWhiteSpace([string]$Path)) {
         & $SetDeleteFailure "Registry path was blank, so WMT skipped deletion."
+        return $false
+    }
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        & $SetDeleteFailure "Registry cleanup requires a 64-bit WMT process on 64-bit Windows, so registry views cannot target the wrong class store. No registry changes were made."
         return $false
     }
 
@@ -27719,6 +27720,9 @@ try {
         }
 
         try {
+            if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+                throw "Registry cleanup requires a 64-bit WMT process on 64-bit Windows, so registry views cannot target the wrong class store. Launch the 64-bit WindowsMaintenanceTool.exe, or run the script with %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe."
+            }
             if ($CleanupRestorePoint) {
                 $CleanupSync.Status = "Creating system restore point (this can take a minute)..."
                 Add-WmtCleanupWorkerLog "Creating system restore point before cleanup..."
