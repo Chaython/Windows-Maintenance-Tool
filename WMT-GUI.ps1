@@ -26972,55 +26972,482 @@ catch {
 }
 }
 
-function Backup-RegKey {
-param($ItemObj, $FilePath)
-$path = $ItemObj.RegPath; $targetValue = $ItemObj.ValueName; $type = $ItemObj.Type
-if ([string]::IsNullOrWhiteSpace($path)) { return }
-$comBackupParent = if ($type -eq "Key") { ConvertTo-WmtComClassParentPath -Path $path } else { $null }
-if (-not [string]::IsNullOrWhiteSpace($comBackupParent)) { $path = $comBackupParent }
-$regKeyPath = Convert-WmtRegistryPathToRegExePath -Path $path
-if ([string]::IsNullOrWhiteSpace($regKeyPath)) { return }
-$providerPath = ([string]$path).Trim() -replace "^Registry::", "" -replace "^Computer\\", ""
-$providerPath = $providerPath -replace "^HKEY_LOCAL_MACHINE\\", "Registry::HKEY_LOCAL_MACHINE\"
-$providerPath = $providerPath -replace "^HKEY_CURRENT_USER\\", "Registry::HKEY_CURRENT_USER\"
-$providerPath = $providerPath -replace "^HKEY_CLASSES_ROOT\\", "Registry::HKEY_CLASSES_ROOT\"
-$providerPath = $providerPath -replace "^HKEY_USERS\\", "Registry::HKEY_USERS\"
-$providerPath = $providerPath -replace "^HKLM:?\\", "Registry::HKEY_LOCAL_MACHINE\"
-$providerPath = $providerPath -replace "^HKCU:?\\", "Registry::HKEY_CURRENT_USER\"
-$providerPath = $providerPath -replace "^HKCR:?\\", "Registry::HKEY_CLASSES_ROOT\"
-$providerPath = $providerPath -replace "^HKU:?\\", "Registry::HKEY_USERS\"
-$sb = [System.Text.StringBuilder]::new(); [void]$sb.AppendLine("[$regKeyPath]")
+function ConvertTo-WmtRegFileHexString {
+param([byte[]]$Bytes)
+if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
+$sb = [System.Text.StringBuilder]::new($Bytes.Length * 3)
+for ($i = 0; $i -lt $Bytes.Length; $i++) {
+    if ($i -gt 0) { [void]$sb.Append(',') }
+    [void]$sb.Append($Bytes[$i].ToString('x2'))
+}
+return $sb.ToString()
+}
+
+function Get-WmtRegFileStringBytes {
+param([string]$Text)
+if ($null -eq $Text) { $Text = '' }
+$bytes = [System.Text.Encoding]::Unicode.GetBytes($Text)
+$result = [byte[]]::new($bytes.Length + 2)
+[Array]::Copy($bytes, $result, $bytes.Length)
+return ,$result
+}
+
+function Get-WmtRegFileMultiStringBytes {
+param([string[]]$Values)
+$stream = [System.IO.MemoryStream]::new()
 try {
-    if ($type -eq "Key" -or $type -eq "SetValue") {
-        $tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_RegBackup_{0}.reg" -f ([guid]::NewGuid().ToString("N")))
-        try {
-            & reg.exe export $regKeyPath $tmpFile /y | Out-Null
-            if (Test-Path -LiteralPath $tmpFile) {
-                $content = Get-Content -LiteralPath $tmpFile -Raw -Encoding Unicode
-                $content = $content -replace "^\uFEFF?Windows Registry Editor Version 5\.00\r?\n\r?\n", ""
-                if (-not [string]::IsNullOrWhiteSpace($content)) {
-                    Add-Content -Path $FilePath -Value $content -Encoding Unicode
-                    return
-                }
+    foreach ($value in @($Values)) {
+        if ($null -eq $value) { $value = '' }
+        $bytes = [System.Text.Encoding]::Unicode.GetBytes([string]$value)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.WriteByte(0)
+        $stream.WriteByte(0)
+    }
+    $stream.WriteByte(0)
+    $stream.WriteByte(0)
+    return ,$stream.ToArray()
+}
+finally {
+    $stream.Dispose()
+}
+}
+
+function ConvertTo-WmtRegFileQuotedString {
+param([string]$Text)
+if ($null -eq $Text) { $Text = '' }
+return '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+function ConvertTo-WmtRegFileValueName {
+param([string]$Name)
+if ([string]::IsNullOrEmpty($Name)) { return '@' }
+if ($Name -match '[\x00-\x08\x0A-\x1F]') { throw 'Registry value name contains characters that a .reg backup cannot represent.' }
+return '"' + $Name.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+function ConvertTo-WmtRegistryValueRegFileLine {
+param($Key, [string]$ValueName)
+$result = [pscustomobject]@{ Status = 'Error'; Line = $null; Detail = '' }
+try {
+    if ($ValueName -match '[\x00-\x08\x0A-\x1F]') {
+        $result.Status = 'UnsafeName'
+        $result.Detail = 'Registry value name contains characters that a .reg backup cannot represent.'
+        return $result
+    }
+
+    $kind = $Key.GetValueKind($ValueName)
+    $raw = $Key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $nameText = ConvertTo-WmtRegFileValueName -Name $ValueName
+    $encoded = $null
+
+    switch ($kind) {
+        ([Microsoft.Win32.RegistryValueKind]::String) {
+            # Tabs survive quoted strings; newlines and other C0 controls do
+            # not survive reg.exe import. hex(1) preserves REG_SZ exactly.
+            $text = [string]$raw
+            if ($text -match '[\x00-\x08\x0A-\x1F]') {
+                $bytes = Get-WmtRegFileStringBytes -Text $text
+                $encoded = 'hex(1):' + (ConvertTo-WmtRegFileHexString -Bytes $bytes)
+            }
+            else {
+                $encoded = ConvertTo-WmtRegFileQuotedString -Text $text
             }
         }
-        catch {}
-        finally {
-            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        ([Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            $bytes = Get-WmtRegFileStringBytes -Text ([string]$raw)
+            $encoded = 'hex(2):' + (ConvertTo-WmtRegFileHexString -Bytes $bytes)
+        }
+        ([Microsoft.Win32.RegistryValueKind]::DWord) {
+            $encoded = 'dword:{0:x8}' -f [int]$raw
+        }
+        ([Microsoft.Win32.RegistryValueKind]::QWord) {
+            $bytes = [BitConverter]::GetBytes([long]$raw)
+            $encoded = 'hex(b):' + (ConvertTo-WmtRegFileHexString -Bytes $bytes)
+        }
+        ([Microsoft.Win32.RegistryValueKind]::Binary) {
+            $encoded = 'hex:' + (ConvertTo-WmtRegFileHexString -Bytes ([byte[]]$raw))
+        }
+        ([Microsoft.Win32.RegistryValueKind]::MultiString) {
+            $bytes = Get-WmtRegFileMultiStringBytes -Values ([string[]]$raw)
+            $encoded = 'hex(7):' + (ConvertTo-WmtRegFileHexString -Bytes $bytes)
+        }
+        ([Microsoft.Win32.RegistryValueKind]::None) {
+            $encoded = 'hex(0):' + (ConvertTo-WmtRegFileHexString -Bytes ([byte[]]$raw))
+        }
+        default {
+            $result.Status = 'Unsupported'
+            $result.Detail = "Registry value kind $kind is not supported by the native backup serializer."
+            return $result
         }
     }
-    elseif ($type -eq "Value") {
-        $val = Get-ItemProperty -Path $providerPath -Name $targetValue -ErrorAction SilentlyContinue
-        if ($val) { 
-            $vData = $val.$targetValue
-            if ($vData -is [string]) { $vData = '"' + ($vData -replace '\\', '\\' -replace '"', '\"') + '"' } 
-            elseif ($vData -is [int]) { $vData = "dword:{0:x8}" -f $vData }
-            [void]$sb.AppendLine("`"$targetValue`"=$vData") 
-        }
-    }
-    [void]$sb.AppendLine(""); Add-Content -Path $FilePath -Value $sb.ToString() -Encoding Unicode
+
+    $result.Status = 'Ok'
+    $result.Line = "$nameText=$encoded"
+    return $result
 }
-catch {}
+catch {
+    $result.Status = 'Error'
+    $result.Detail = $_.Exception.Message
+    return $result
+}
+}
+
+function Get-WmtRegistryValueRegFileText {
+param([string]$Path, $ValueName)
+$result = [pscustomobject]@{ Status = 'Error'; Section = $null; Line = $null; ValueName = $null; Detail = '' }
+try {
+    $parts = Convert-WmtRegistryPath -Path $Path
+    if (-not $parts -or [string]::IsNullOrWhiteSpace($parts.SubPath)) {
+        $result.Detail = 'Registry path could not be normalized for a value backup.'
+        return $result
+    }
+
+    $apiName = if ($null -eq $ValueName -or [string]$ValueName -eq '(Default)') { '' } else { [string]$ValueName }
+    $baseKey = $null
+    $key = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($parts.Hive, [Microsoft.Win32.RegistryView]::Default)
+        $key = $baseKey.OpenSubKey($parts.SubPath, $false)
+        if (-not $key) {
+            $result.Status = 'MissingKey'
+            return $result
+        }
+
+        $actualName = $null
+        foreach ($candidate in @($key.GetValueNames())) {
+            if ([string]::Equals([string]$candidate, $apiName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $actualName = [string]$candidate
+                break
+            }
+        }
+        if ($null -eq $actualName) {
+            $result.Status = 'MissingValue'
+            return $result
+        }
+
+        $lineResult = ConvertTo-WmtRegistryValueRegFileLine -Key $key -ValueName $actualName
+        if ($lineResult.Status -ne 'Ok') {
+            $result.Status = $lineResult.Status
+            $result.Detail = $lineResult.Detail
+            return $result
+        }
+
+        $result.Status = 'Ok'
+        $result.Section = '[' + [string]$key.Name + ']'
+        $result.Line = $lineResult.Line
+        $result.ValueName = $actualName
+        return $result
+    }
+    finally {
+        if ($key) { $key.Close() }
+        if ($baseKey) { $baseKey.Close() }
+    }
+}
+catch {
+    $result.Status = 'Error'
+    $result.Detail = $_.Exception.Message
+    return $result
+}
+}
+
+function Get-WmtRegistryKeyRegFileText {
+param([string]$Path)
+$result = [pscustomobject]@{ Status = 'Error'; Section = $null; Text = $null; Detail = '' }
+try {
+    $parts = Convert-WmtRegistryPath -Path $Path
+    if (-not $parts -or [string]::IsNullOrWhiteSpace($parts.SubPath)) {
+        $result.Detail = 'Registry path could not be normalized for a key backup.'
+        return $result
+    }
+
+    $baseKey = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($parts.Hive, [Microsoft.Win32.RegistryView]::Default)
+        $probe = $baseKey.OpenSubKey($parts.SubPath, $false)
+        if (-not $probe) {
+            $result.Status = 'MissingKey'
+            return $result
+        }
+        try {
+            $rootName = [string]$probe.Name
+        }
+        finally {
+            $probe.Close()
+        }
+
+        $sb = [System.Text.StringBuilder]::new()
+        $stack = [System.Collections.Generic.Stack[string]]::new()
+        $stack.Push([string]$parts.SubPath)
+        while ($stack.Count -gt 0) {
+            $subPath = $stack.Pop()
+            $key = $null
+            try {
+                $key = $baseKey.OpenSubKey($subPath, $false)
+                if (-not $key) {
+                    throw "Registry key disappeared while creating the backup: $subPath"
+                }
+
+                $keyName = [string]$key.Name
+                if ($keyName -match '[\x00-\x1F]') {
+                    $result.Status = 'UnsafeName'
+                    $result.Detail = "Registry key name contains characters that a .reg backup cannot represent: $keyName"
+                    return $result
+                }
+                [void]$sb.AppendLine("[$keyName]")
+
+                foreach ($valueName in @($key.GetValueNames())) {
+                    $lineResult = ConvertTo-WmtRegistryValueRegFileLine -Key $key -ValueName ([string]$valueName)
+                    if ($lineResult.Status -eq 'UnsafeName') {
+                        $result.Status = 'UnsafeName'
+                        $result.Detail = $lineResult.Detail
+                        return $result
+                    }
+                    if ($lineResult.Status -ne 'Ok') {
+                        throw $lineResult.Detail
+                    }
+                    [void]$sb.AppendLine($lineResult.Line)
+                }
+                [void]$sb.AppendLine('')
+
+                $children = @($key.GetSubKeyNames())
+                [array]::Reverse($children)
+                foreach ($child in $children) {
+                    $childSubPath = if ([string]::IsNullOrEmpty($subPath)) { $child } else { "$subPath\$child" }
+                    $stack.Push($childSubPath)
+                }
+            }
+            finally {
+                if ($key) { $key.Close() }
+            }
+        }
+
+        $result.Status = 'Ok'
+        $result.Section = "[$rootName]"
+        $result.Text = $sb.ToString()
+        return $result
+    }
+    finally {
+        if ($baseKey) { $baseKey.Close() }
+    }
+}
+catch {
+    $result.Status = 'Error'
+    $result.Detail = $_.Exception.Message
+    return $result
+}
+}
+
+function Get-WmtRegistryKeyRegFileTextViaRegExe {
+param([string]$Path)
+$result = [pscustomobject]@{ Status = 'Error'; Section = $null; Text = $null; Detail = '' }
+$regKeyPath = Convert-WmtRegistryPathToRegExePath -Path $Path
+if ([string]::IsNullOrWhiteSpace($regKeyPath)) {
+    $result.Detail = 'Registry path could not be normalized for a reg.exe backup.'
+    return $result
+}
+
+$tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_RegBackup_{0}.reg" -f ([guid]::NewGuid().ToString('N')))
+try {
+    $regExePath = @(Get-WmtRegExeCandidatePaths) | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace([string]$regExePath)) { $regExePath = 'reg.exe' }
+
+    $oldErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $regExePath export $regKeyPath $tmpFile /y 2>$null | Out-Null
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $oldErrorActionPreference
+    }
+
+    if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $tmpFile -PathType Leaf)) {
+        $result.Detail = "reg.exe export failed for $regKeyPath (exit $exitCode)."
+        return $result
+    }
+
+    $content = Get-Content -LiteralPath $tmpFile -Raw -Encoding Unicode
+    $content = $content -replace "^\uFEFF?Windows Registry Editor Version 5\.00\r?\n\r?\n", ""
+    if ([string]::IsNullOrWhiteSpace($content)) {
+        $result.Detail = "reg.exe export produced an empty backup for $regKeyPath."
+        return $result
+    }
+
+    $result.Status = 'Ok'
+    $result.Section = "[$regKeyPath]"
+    $result.Text = $content
+    return $result
+}
+catch {
+    $result.Detail = $_.Exception.Message
+    return $result
+}
+finally {
+    Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+}
+}
+
+function Backup-RegKey {
+param($ItemObj, $FilePath)
+$result = [pscustomobject]@{ Success = $false; Written = $false; Missing = $false; Detail = '' }
+try {
+    if ($null -eq $ItemObj) {
+        $result.Detail = 'Backup item was null.'
+        return $result
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$FilePath)) {
+        $result.Detail = 'Backup file path was blank.'
+        return $result
+    }
+
+    $path = [string]$ItemObj.RegPath
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        $result.Detail = 'Registry path was blank.'
+        return $result
+    }
+
+    $targetValue = if ($ItemObj.PSObject.Properties['ValueName']) { $ItemObj.ValueName } else { $null }
+    $type = if ($ItemObj.PSObject.Properties['Type']) { [string]$ItemObj.Type } else { '' }
+
+    $backupPath = $path.Trim()
+    if ($type -eq 'Key') {
+        $comBackupParent = ConvertTo-WmtComClassParentPath -Path $backupPath
+        if (-not [string]::IsNullOrWhiteSpace($comBackupParent)) { $backupPath = $comBackupParent }
+    }
+    $backupPath = $backupPath.TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($backupPath)) {
+        $result.Detail = 'Registry backup path was blank after normalization.'
+        return $result
+    }
+
+    $sectionPath = Convert-WmtRegistryPathToRegExePath -Path $backupPath
+    if ([string]::IsNullOrWhiteSpace($sectionPath)) {
+        $result.Detail = 'Registry path could not be converted to a .reg path.'
+        return $result
+    }
+    $sectionPath = $sectionPath.TrimEnd('\')
+
+    $isKeyBackup = ($type -eq 'Key' -or $type -eq 'SetValue')
+    if (-not $isKeyBackup -and $type -notin @('Value', 'SetPendingRename') -and $null -eq $targetValue) {
+        $isKeyBackup = $true
+    }
+
+    $content = $null
+    $expectedValuePattern = $null
+    $usedFallback = $false
+
+    if ($isKeyBackup) {
+        $keyResult = Get-WmtRegistryKeyRegFileText -Path $backupPath
+        if ($keyResult.Status -eq 'MissingKey') {
+            $result.Success = $true
+            $result.Missing = $true
+            $result.Detail = 'Registry key no longer exists.'
+            return $result
+        }
+        if ($keyResult.Status -eq 'UnsafeName') {
+            $result.Detail = $keyResult.Detail
+            return $result
+        }
+        if ($keyResult.Status -ne 'Ok') {
+            $nativeDetail = if ([string]::IsNullOrWhiteSpace([string]$keyResult.Detail)) { 'native key export failed' } else { [string]$keyResult.Detail }
+            $keyResult = Get-WmtRegistryKeyRegFileTextViaRegExe -Path $backupPath
+            $usedFallback = $true
+            if ($keyResult.Status -ne 'Ok') {
+                $result.Detail = "$nativeDetail; reg.exe fallback failed: $($keyResult.Detail)"
+                return $result
+            }
+        }
+        $content = [string]$keyResult.Text
+    }
+    else {
+        $valueResult = Get-WmtRegistryValueRegFileText -Path $backupPath -ValueName $targetValue
+        if ($valueResult.Status -eq 'UnsafeName') {
+            $result.Detail = $valueResult.Detail
+            return $result
+        }
+        if ($valueResult.Status -eq 'MissingKey' -or $valueResult.Status -eq 'MissingValue') {
+            $result.Success = $true
+            $result.Missing = $true
+            $result.Detail = if ($valueResult.Status -eq 'MissingKey') { 'Registry key no longer exists.' } else { 'Registry value no longer exists.' }
+            return $result
+        }
+        if ($valueResult.Status -eq 'Ok') {
+            $content = [string]$valueResult.Section + "`r`n" + [string]$valueResult.Line + "`r`n`r`n"
+            $expectedValuePattern = if ([string]::IsNullOrEmpty([string]$valueResult.ValueName)) {
+                '@='
+            }
+            else {
+                '"' + ([string]$valueResult.ValueName).Replace('\', '\\').Replace('"', '\"') + '"='
+            }
+        }
+        else {
+            $nativeDetail = if ([string]::IsNullOrWhiteSpace([string]$valueResult.Detail)) { 'native value export failed' } else { [string]$valueResult.Detail }
+            $keyResult = Get-WmtRegistryKeyRegFileTextViaRegExe -Path $backupPath
+            $usedFallback = $true
+            if ($keyResult.Status -ne 'Ok') {
+                $result.Detail = "$nativeDetail; whole-key reg.exe fallback failed: $($keyResult.Detail)"
+                return $result
+            }
+            $content = [string]$keyResult.Text
+            $expectedValuePattern = if ([string]::IsNullOrEmpty([string]$targetValue) -or [string]$targetValue -eq '(Default)') {
+                '@='
+            }
+            else {
+                '"' + ([string]$targetValue).Replace('\', '\\').Replace('"', '\"') + '"='
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($content)) {
+        $result.Detail = 'Backup content was empty.'
+        return $result
+    }
+    if ($content.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $result.Detail = "Backup content did not contain the expected registry section [$sectionPath]."
+        return $result
+    }
+    if (-not [string]::IsNullOrWhiteSpace($expectedValuePattern) -and
+        $content.IndexOf($expectedValuePattern, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $result.Detail = 'Backup content did not contain the expected registry value.'
+        return $result
+    }
+
+    $beforeLength = 0
+    if (Test-Path -LiteralPath $FilePath -PathType Leaf) {
+        $beforeLength = (Get-Item -LiteralPath $FilePath).Length
+    }
+    Add-Content -LiteralPath $FilePath -Value $content -Encoding Unicode
+    $afterLength = (Get-Item -LiteralPath $FilePath).Length
+    if ($afterLength -le $beforeLength) {
+        $result.Detail = 'Backup file did not grow after appending the verified content.'
+        return $result
+    }
+
+    $written = Get-Content -LiteralPath $FilePath -Raw -Encoding Unicode
+    if ($written.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $result.Detail = 'Backup file did not contain the expected registry section after writing.'
+        return $result
+    }
+    if (-not [string]::IsNullOrWhiteSpace($expectedValuePattern) -and
+        $written.IndexOf($expectedValuePattern, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $result.Detail = 'Backup file did not contain the expected registry value after writing.'
+        return $result
+    }
+
+    $result.Success = $true
+    $result.Written = $true
+    if ($usedFallback) {
+        $result.Detail = 'Backup used the reg.exe fallback.'
+    }
+    return $result
+}
+catch {
+    $result.Success = $false
+    $result.Written = $false
+    $result.Missing = $false
+    $result.Detail = $_.Exception.Message
+    return $result
+}
 }
 
 function Start-WmtRegistryCleanupBackground {
@@ -27119,6 +27546,15 @@ $functionNames = @(
     "Remove-WmtRegistryKeyRegExe",
     "Remove-WmtDefenderExclusion",
     "Remove-RegKeyForced",
+    "ConvertTo-WmtRegFileHexString",
+    "Get-WmtRegFileStringBytes",
+    "Get-WmtRegFileMultiStringBytes",
+    "ConvertTo-WmtRegFileQuotedString",
+    "ConvertTo-WmtRegFileValueName",
+    "ConvertTo-WmtRegistryValueRegFileLine",
+    "Get-WmtRegistryValueRegFileText",
+    "Get-WmtRegistryKeyRegFileText",
+    "Get-WmtRegistryKeyRegFileTextViaRegExe",
     "Backup-RegKey",
     "ConvertTo-Int",
     "Invoke-WmtCliText"
@@ -27234,25 +27670,30 @@ try {
 
             $appendVerifiedBackup = {
                 param([string]$TempBackupFile)
-                if ([string]::IsNullOrWhiteSpace($TempBackupFile) -or -not (Test-Path -LiteralPath $TempBackupFile -PathType Leaf -ErrorAction SilentlyContinue)) { return }
+                if ([string]::IsNullOrWhiteSpace($TempBackupFile) -or -not (Test-Path -LiteralPath $TempBackupFile -PathType Leaf -ErrorAction SilentlyContinue)) { return $false }
                 try {
                     $content = Get-Content -LiteralPath $TempBackupFile -Raw -Encoding Unicode
                     $content = $content -replace '^\uFEFF?Windows Registry Editor Version 5\.00\r?\n\r?\n', ''
-                    if (-not [string]::IsNullOrWhiteSpace($content)) {
-                        if (-not $backupState.Created) {
-                            Set-Content -Path $bkFile -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
-                            $backupState.Created = $true
-                        }
-                        Add-Content -Path $bkFile -Value $content -Encoding Unicode
-                        $backupState.Count++
+                    if ([string]::IsNullOrWhiteSpace($content)) { return $false }
+
+                    if (-not $backupState.Created) {
+                        Set-Content -Path $bkFile -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
+                        $backupState.Created = $true
                     }
+                    $beforeLength = if (Test-Path -LiteralPath $bkFile -PathType Leaf) { (Get-Item -LiteralPath $bkFile).Length } else { 0 }
+                    Add-Content -Path $bkFile -Value $content -Encoding Unicode
+                    $afterLength = (Get-Item -LiteralPath $bkFile).Length
+                    if ($afterLength -le $beforeLength) { throw 'The consolidated backup file did not grow after appending the item backup.' }
+                    $backupState.Count++
+                    return $true
                 }
                 catch {
                     try {
                         & $ensureSkippedRegistryLog
-                        Add-Content -Path $skipLogFile -Value @("[$(Get-Date -Format o)] Backup append failed", "Detail: $($_.Exception.Message)", "") -Encoding UTF8
+                        Add-Content -Path $skipLogFile -Value @("[$(Get-Date -Format o)] Backup append failed", "Detail: $($_.Exception.Message)", "Item backup retained: $TempBackupFile", "") -Encoding UTF8
                     }
                     catch {}
+                    return $false
                 }
             }
 
@@ -27272,16 +27713,60 @@ try {
                     continue
                 }
 
+                $isUpdateAction = ($item.Type -in @("SetValue", "SetPendingRename"))
+                $pendingRenameFailure = $null
+
                 $uid = "$($item.RegPath):$($item.ValueName)"
                 $itemBackupFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_RegistryItemBackup_{0}.reg" -f ([guid]::NewGuid().ToString("N")))
                 $shouldAppendItemBackup = $false
-                if ($backedUpKeys.Add($uid)) {
+                $backupTargetMissing = $false
+                $backupFailure = $null
+                $keepItemBackupFile = $false
+                if (-not $backedUpKeys.Contains($uid)) {
                     Set-Content -Path $itemBackupFile -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
-                    Backup-RegKey -ItemObj $item -FilePath $itemBackupFile
-                    $shouldAppendItemBackup = $true
+                    $backupResult = $null
+                    try {
+                        $backupResult = Backup-RegKey -ItemObj $item -FilePath $itemBackupFile
+                    }
+                    catch {
+                        $backupFailure = $_.Exception.Message
+                    }
+
+                    if ($null -eq $backupResult -or -not $backupResult.Success) {
+                        if ([string]::IsNullOrWhiteSpace($backupFailure)) {
+                            if ($backupResult -and -not [string]::IsNullOrWhiteSpace([string]$backupResult.Detail)) {
+                                $backupFailure = [string]$backupResult.Detail
+                            }
+                            else {
+                                $backupFailure = "Backup helper returned no usable result."
+                            }
+                        }
+                    }
+                    elseif ($backupResult.Missing) {
+                        if ($isUpdateAction) {
+                            $backupFailure = "Target registry key no longer exists; the update was skipped before any change."
+                        }
+                        else {
+                            $backupTargetMissing = $true
+                        }
+                    }
+                    elseif ($backupResult.Written) {
+                        $shouldAppendItemBackup = $true
+                    }
+                    else {
+                        $backupFailure = "Backup helper reported success without writing a verified backup."
+                    }
                 }
 
-                $isUpdateAction = ($item.Type -in @("SetValue", "SetPendingRename"))
+                if (-not [string]::IsNullOrWhiteSpace($backupFailure)) {
+                    $skipped++
+                    Add-WmtCleanupWorkerLog "Backup failed; item not changed: $($item.DisplayKey) - $backupFailure"
+                    & $writeSkippedRegistryLog $item "Backup failed" $backupFailure
+                    Remove-Item -LiteralPath $itemBackupFile -Force -ErrorAction SilentlyContinue
+                    $CleanupSync.Progress = [Math]::Min(100, (ConvertTo-Int ($index * 100 / $total) 0))
+                    continue
+                }
+
                 if ($isUpdateAction) {
                     Add-WmtCleanupWorkerLog "Updating: $($item.DisplayKey)"
                 }
@@ -27289,7 +27774,6 @@ try {
                     Add-WmtCleanupWorkerLog "Removing: $($item.DisplayKey)"
                 }
 
-                $pendingRenameFailure = $null
                 $isDefenderApiRemoval = (
                     [string]$item.Problem -eq "Invalid Defender Exclusion" -and
                     [string]$item.RegPath -match '^(?i)(?:HKLM:\\|HKEY_LOCAL_MACHINE\\|Registry::HKEY_LOCAL_MACHINE\\)SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\'
@@ -27325,16 +27809,31 @@ try {
                 }
 
                 if ($success) {
-                    $fixed++
-                    if ($shouldAppendItemBackup) { & $appendVerifiedBackup $itemBackupFile }
-                    if ($isDefenderApiRemoval) {
-                        Add-WmtCleanupWorkerLog "Removed Defender exclusion via Remove-MpPreference: $($item.DisplayKey)"
-                    }
-                    elseif ($isUpdateAction) {
-                        Add-WmtCleanupWorkerLog "Updated: $($item.RegPath)\$($item.ValueName)"
+                    if ($backupTargetMissing) {
+                        $skipped++
+                        Add-WmtCleanupWorkerLog "Already absent (no change): $($item.DisplayKey)"
                     }
                     else {
-                        Add-WmtCleanupWorkerLog "Removed: $($item.RegPath)"
+                        $fixed++
+                        if ($shouldAppendItemBackup) {
+                            $backupAppended = & $appendVerifiedBackup $itemBackupFile
+                            if ($backupAppended) {
+                                [void]$backedUpKeys.Add($uid)
+                            }
+                            else {
+                                $keepItemBackupFile = $true
+                                Add-WmtCleanupWorkerLog "WARNING: the item was changed but its backup could not be added to the consolidated file. Recoverable item backup retained at: $itemBackupFile"
+                            }
+                        }
+                        if ($isDefenderApiRemoval) {
+                            Add-WmtCleanupWorkerLog "Removed Defender exclusion via Remove-MpPreference: $($item.DisplayKey)"
+                        }
+                        elseif ($isUpdateAction) {
+                            Add-WmtCleanupWorkerLog "Updated: $($item.RegPath)\$($item.ValueName)"
+                        }
+                        else {
+                            Add-WmtCleanupWorkerLog "Removed: $($item.RegPath)"
+                        }
                     }
                 }
                 else {
@@ -27362,7 +27861,9 @@ try {
                     }
                 }
 
-                Remove-Item -LiteralPath $itemBackupFile -Force -ErrorAction SilentlyContinue
+                if (-not $keepItemBackupFile) {
+                    Remove-Item -LiteralPath $itemBackupFile -Force -ErrorAction SilentlyContinue
+                }
                 $CleanupSync.Progress = [Math]::Min(100, (ConvertTo-Int ($index * 100 / $total) 0))
             }
 
