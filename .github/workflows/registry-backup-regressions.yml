@@ -97,6 +97,7 @@ jobs:
               'Get-WmtRegistryKeyRegFileTextViaRegExe',
               'Test-WmtRegistryValueExists',
               'Remove-WmtRegistryValueNative',
+              'Set-WmtRegistryValueNative',
               'Test-WmtRegistryKeyExistsNative',
               'Remove-WmtRegistryKeyNative',
               'Grant-WmtRegistryKeyFullControlNative',
@@ -110,7 +111,8 @@ jobs:
               'Remove-WmtRegistryValueRegExe',
               'Invoke-WmtRegExeDeleteImportFallback',
               'Remove-RegKeyForced',
-              'Backup-RegKey'
+              'Backup-RegKey',
+              'ConvertTo-Int'
           )
           foreach ($name in $requiredFunctions) {
               Invoke-Expression (Get-ProductionFunctionText -Name $name)
@@ -427,6 +429,110 @@ jobs:
               finally {
                   $baseKey.Close()
                   Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
+          function Test-UpdateBackupOrdering {
+              # Backups are appended before each change. If an update runs before
+              # a whole-key snapshot of the same tree, that snapshot records the
+              # new value and a consolidated restore can overwrite the original.
+              $suffix = [guid]::NewGuid().ToString('N')
+              $subPath = "Software\WMT_UpdateOrder_$suffix"
+              $testPath = "HKCU:\$subPath"
+              $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                  [Microsoft.Win32.RegistryHive]::CurrentUser,
+                  [Microsoft.Win32.RegistryView]::Default
+              )
+              $newItem = {
+                  param([string]$Type, [string]$ValueName, [string]$NewData)
+                  return [pscustomobject]@{
+                      Problem    = 'Registry backup regression item'
+                      Action     = if ($Type -eq 'SetValue') { 'Update value' } else { 'Delete key' }
+                      Type       = $Type
+                      DisplayKey = $testPath
+                      RegPath    = $testPath
+                      ValueName  = $ValueName
+                      Data       = ''
+                      WhyFlagged = 'Synthetic test fixture'
+                      NewData    = $NewData
+                  }
+              }
+              $writeOriginalValues = {
+                  $key = $baseKey.CreateSubKey($subPath)
+                  try {
+                      $key.SetValue('A', 'original-a', [Microsoft.Win32.RegistryValueKind]::String)
+                      $key.SetValue('B', 'original-b', [Microsoft.Win32.RegistryValueKind]::String)
+                  }
+                  finally { $key.Close() }
+              }
+              $readValues = {
+                  $key = $baseKey.OpenSubKey($subPath, $false)
+                  if (-not $key) { return $null }
+                  try {
+                      return [pscustomobject]@{
+                          A = [string]$key.GetValue('A')
+                          B = [string]$key.GetValue('B')
+                      }
+                  }
+                  finally { $key.Close() }
+              }
+              try {
+                  Remove-Item -LiteralPath $testPath -Recurse -Force -ErrorAction SilentlyContinue
+                  & $writeOriginalValues
+
+                  # A key delete must run before the update can rewrite a value
+                  # inside that tree, and its snapshot must contain originals.
+                  $deleteOutcome = Invoke-TestCleanupWorker -Items @(
+                      (& $newItem 'SetValue' 'A' 'changed-a'),
+                      (& $newItem 'Key' $null $null)
+                  )
+                  [void]$workerBackupDirectories.Add($deleteOutcome.Directory)
+                  Assert-Equal 1 ([int]$deleteOutcome.Result.Fixed) 'The key delete did not complete before the update.'
+                  Assert-Equal 1 ([int]$deleteOutcome.Result.Skipped) 'The update was not skipped after its key was deleted.'
+                  $deleteBackup = [string]$deleteOutcome.Result.BackupFile
+                  Assert-True (-not [string]::IsNullOrWhiteSpace($deleteBackup) -and (Test-Path -LiteralPath $deleteBackup -PathType Leaf)) 'The key delete did not retain its consolidated backup.'
+                  $deleteBackupText = Get-Content -LiteralPath $deleteBackup -Raw -Encoding Unicode
+                  Assert-True ($deleteBackupText -match '"A"="original-a"') 'The key snapshot recorded the updated value instead of the original.'
+                  Assert-Equal 0 (Invoke-TestRegImport -Path $deleteBackup) 'The key-delete backup could not be restored.'
+                  $restored = & $readValues
+                  Assert-True ($null -ne $restored) 'The key was not restored from the key-delete backup.'
+                  if ($restored) {
+                      Assert-Equal 'original-a' $restored.A 'The updated value was not restored to its original data.'
+                      Assert-Equal 'original-b' $restored.B 'An unrelated value was damaged by the key-delete backup.'
+                  }
+
+                  # Two updates in one key: each backup must capture only its own
+                  # original value, not a whole-key snapshot of the first update.
+                  Remove-Item -LiteralPath $testPath -Recurse -Force -ErrorAction SilentlyContinue
+                  & $writeOriginalValues
+                  $updateOutcome = Invoke-TestCleanupWorker -Items @(
+                      (& $newItem 'SetValue' 'A' 'changed-a'),
+                      (& $newItem 'SetValue' 'B' 'changed-b')
+                  )
+                  [void]$workerBackupDirectories.Add($updateOutcome.Directory)
+                  Assert-Equal 2 ([int]$updateOutcome.Result.Fixed) 'The two value updates did not both complete.'
+                  $updated = & $readValues
+                  Assert-True ($null -ne $updated) 'The key disappeared during the value updates.'
+                  if ($updated) {
+                      Assert-Equal 'changed-a' $updated.A 'The first value update was not applied.'
+                      Assert-Equal 'changed-b' $updated.B 'The second value update was not applied.'
+                  }
+                  $updateBackup = [string]$updateOutcome.Result.BackupFile
+                  Assert-True (-not [string]::IsNullOrWhiteSpace($updateBackup) -and (Test-Path -LiteralPath $updateBackup -PathType Leaf)) 'The value updates did not retain a consolidated backup.'
+                  $updateBackupText = Get-Content -LiteralPath $updateBackup -Raw -Encoding Unicode
+                  Assert-True ($updateBackupText -match '"A"="original-a"') 'The first update backup did not capture the original value.'
+                  Assert-True ($updateBackupText -match '"B"="original-b"') 'The second update backup did not capture the original value.'
+                  Assert-Equal 0 (Invoke-TestRegImport -Path $updateBackup) 'The update backup could not be restored.'
+                  $restored = & $readValues
+                  Assert-True ($null -ne $restored) 'The key was not restored from the update backup.'
+                  if ($restored) {
+                      Assert-Equal 'original-a' $restored.A 'Restoring the update backup did not revert the first value.'
+                      Assert-Equal 'original-b' $restored.B 'Restoring the update backup did not revert the second value.'
+                  }
+              }
+              finally {
+                  $baseKey.Close()
+                  Remove-Item -LiteralPath $testPath -Recurse -Force -ErrorAction SilentlyContinue
               }
           }
 
@@ -891,6 +997,7 @@ jobs:
               Test-HivePathNormalization
               Test-ScopedHkcuDeletion
               Test-DefaultValueDeletion
+              Test-UpdateBackupOrdering
               Test-WorkerHelperInjection
               Test-RegExeDeleteFallbackSafety
               Test-PendingRenamePairEncoding

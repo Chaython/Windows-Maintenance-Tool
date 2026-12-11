@@ -27620,7 +27620,10 @@ try {
         return $result
     }
 
-    $isKeyBackup = ($type -eq 'Key' -or $type -eq 'SetValue')
+    # A SetValue changes exactly one value. Backing up only that value keeps
+    # later key snapshots from capturing the rewritten data, and it restores
+    # the original kind/data without exporting unrelated values.
+    $isKeyBackup = ($type -eq 'Key')
     if (-not $isKeyBackup -and $type -notin @('Value', 'SetPendingRename') -and $null -eq $targetValue) {
         $isKeyBackup = $true
     }
@@ -27952,6 +27955,23 @@ try {
                 }
             }
             $itemsToClean = @($CleanupItems | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.RegPath) })
+
+            # Append-before-change makes backup order semantic. A whole-key
+            # snapshot taken after an earlier value update would contain the new
+            # value and would overwrite the original when the consolidated
+            # backup is restored. Process every deletion first, then perform
+            # value updates, so key snapshots always see the pre-cleanup tree.
+            $orderedCleanupItems = [System.Collections.Generic.List[object]]::new()
+            foreach ($cleanupItem in $itemsToClean) {
+                if ($cleanupItem.Type -in @('SetValue', 'SetPendingRename')) { continue }
+                [void]$orderedCleanupItems.Add($cleanupItem)
+            }
+            foreach ($cleanupItem in $itemsToClean) {
+                if ($cleanupItem.Type -notin @('SetValue', 'SetPendingRename')) { continue }
+                [void]$orderedCleanupItems.Add($cleanupItem)
+            }
+            $itemsToClean = @($orderedCleanupItems)
+
             if (-not (Test-Path -LiteralPath $CleanupBackupDirectory -PathType Container -ErrorAction SilentlyContinue)) {
                 New-Item -Path $CleanupBackupDirectory -ItemType Directory -Force | Out-Null
             }
