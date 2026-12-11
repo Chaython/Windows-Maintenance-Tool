@@ -570,6 +570,8 @@ jobs:
               Assert-True ($source -match [regex]::Escape('The requested system restore point could not be created, so no registry changes were made.')) 'Cleanup no longer aborts when the requested restore point fails.'
               Assert-True ($source -match [regex]::Escape('Already absent (no change):')) 'The cleanup worker no longer reports already-absent targets separately.'
               Assert-True ($source -match [regex]::Escape('Registry cleanup requires a 64-bit WMT process on 64-bit Windows')) 'Registry cleanup no longer fails closed in a 32-bit process.'
+              Assert-True ($source -match [regex]::Escape('DeepClean_Backup_{0}_{1}.reg')) 'The consolidated backup filename no longer includes a per-run token.'
+              Assert-True ($source -match [regex]::Escape('DeepClean_Skipped_{0}_{1}.log')) 'The skipped log filename no longer includes a per-run token.'
 
               $removeForcedText = Get-ProductionFunctionText -Name 'Remove-RegKeyForced'
               foreach ($classAlias in @('Classes\\WOW6432Node', 'WOW6432Node\\Classes')) {
@@ -1456,6 +1458,7 @@ jobs:
               Assert-Equal 1 ([int]$workerOutcome.Result.Skipped) 'The worker did not count the already-absent item as skipped.'
               Assert-Equal 1 ([int]$workerOutcome.Result.BackupCount) 'The worker did not append exactly one verified item backup.'
               Assert-True (Test-Path -LiteralPath ([string]$workerOutcome.Result.BackupFile) -PathType Leaf) 'The worker did not create a consolidated backup.'
+              Assert-True ([regex]::IsMatch([System.IO.Path]::GetFileName([string]$workerOutcome.Result.BackupFile), '^DeepClean_Backup_\d{8}_\d{6}_[0-9a-f]{8}\.reg$')) 'The consolidated backup filename is not unique per run.'
               $workerBackupText = Get-Content -LiteralPath ([string]$workerOutcome.Result.BackupFile) -Raw -Encoding Unicode
               Assert-True ($workerBackupText -match '^Windows Registry Editor Version 5\.00') 'The consolidated backup is missing its .reg header.'
               Assert-True ($workerBackupText -match '"RemoveMe"=') 'The consolidated backup is missing the removed value.'

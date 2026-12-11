@@ -27976,9 +27976,13 @@ try {
                 New-Item -Path $CleanupBackupDirectory -ItemType Directory -Force | Out-Null
             }
 
+            # The timestamp is only second-resolution. Include a per-run token so
+            # a second cleanup (or another WMT instance) started in the same
+            # second cannot overwrite an existing backup or skip log.
             $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-            $bkFile = Join-Path $CleanupBackupDirectory ("DeepClean_Backup_{0}.reg" -f $timestamp)
-            $skipLogFile = Join-Path $CleanupBackupDirectory ("DeepClean_Skipped_{0}.log" -f $timestamp)
+            $runToken = [guid]::NewGuid().ToString("N").Substring(0, 8)
+            $bkFile = Join-Path $CleanupBackupDirectory ("DeepClean_Backup_{0}_{1}.reg" -f $timestamp, $runToken)
+            $skipLogFile = Join-Path $CleanupBackupDirectory ("DeepClean_Skipped_{0}_{1}.log" -f $timestamp, $runToken)
             $fixed = 0
             $skipped = 0
             $backupAppendFailures = 0
