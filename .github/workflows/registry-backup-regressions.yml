@@ -421,6 +421,34 @@ jobs:
               }
           }
 
+          function Test-RegExeDeleteFallbackSafety {
+              # The .reg deletion fallback writes section lines from registry key
+              # paths. A control character in a key name must never be able to
+              # inject a second deletion line for a key the user did not select.
+              $script:DeleteImportFileContent = $null
+              function Get-WmtRegExeCandidatePaths { return @('Invoke-TestDeleteImportCapture') }
+              function Invoke-TestDeleteImportCapture {
+                  param([string]$Action, [string]$FilePath)
+                  if ($Action -eq 'import') {
+                      $script:DeleteImportFileContent = Get-Content -LiteralPath $FilePath -Raw -Encoding Unicode
+                  }
+              }
+
+              $safePath = 'HKEY_CLASSES_ROOT\CLSID\{11111111-1111-1111-1111-111111111111}'
+              $unsafeNewlinePath = "HKEY_CLASSES_ROOT\CLSID\{22222222-2222-2222-2222-222222222222}\Bad`r`n[-HKEY_CURRENT_USER\Software\WMT_ShouldNotBeDeleted"
+              $unsafeTabPath = "HKEY_CLASSES_ROOT\CLSID\{33333333-3333-3333-3333-333333333333}\Bad`tName"
+              $fallbackResult = Invoke-WmtRegExeDeleteImportFallback -RegTargets @(
+                  [pscustomobject]@{ RegPath = $safePath; View = $null }
+                  [pscustomobject]@{ RegPath = $unsafeNewlinePath; View = $null }
+                  [pscustomobject]@{ RegPath = $unsafeTabPath; View = $null }
+              )
+              Assert-True ([bool]$fallbackResult) 'The delete-import fallback did not run for a safe class target.'
+              Assert-True ($null -ne $script:DeleteImportFileContent) 'The delete-import fallback did not import a file.'
+              Assert-True ($script:DeleteImportFileContent -match [regex]::Escape("[-$safePath]")) 'The safe class target was not written to the delete-import file.'
+              Assert-True ($script:DeleteImportFileContent -notmatch 'ShouldNotBeDeleted') 'An unsafe key name injected an extra deletion line into the delete-import file.'
+              Assert-True ($script:DeleteImportFileContent -notmatch 'Bad\tName') 'A key name containing a tab was written to the delete-import file.'
+          }
+
           function Test-RestorePointVerification {
               Assert-True (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(1, 2, 3)) 'A new restore point sequence was not detected.'
               Assert-True (-not (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(1, 2))) 'An unchanged restore point list was accepted as a new restore point.'
@@ -785,6 +813,7 @@ jobs:
               Test-HivePathNormalization
               Test-ScopedHkcuDeletion
               Test-WorkerHelperInjection
+              Test-RegExeDeleteFallbackSafety
               Test-RestorePointVerification
 
               Write-TestRegistryValues -SubPath $subPath

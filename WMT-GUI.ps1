@@ -26634,6 +26634,10 @@ $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer
 foreach ($target in @($RegTargets)) {
     if ($null -eq $target -or [string]::IsNullOrWhiteSpace([string]$target.RegPath)) { continue }
     $path = ([string]$target.RegPath).Trim()
+    # A key name containing a line break would inject a second .reg section and
+    # could make reg.exe delete a key that was never selected. Fail closed and
+    # leave that target to the direct deletion paths instead.
+    if ($path -match '[\x00-\x1F]') { continue }
     if ($path -match '^(?i)HKEY_CLASSES_ROOT\\WOW6432Node\\|^HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\|^HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\|^HKEY_CURRENT_USER\\Software\\Classes\\|^HKEY_CLASSES_ROOT\\CLSID\\') {
         if ($seen.Add($path)) { [void]$deletePaths.Add($path) }
     }
@@ -28340,7 +28344,7 @@ $cleanupTimer.Add_Tick({
                 $finalMsg += "`n`nBackup: $($result.BackupFile)"
             }
             elseif ([int]$result.Fixed -gt 0) {
-                $finalMsg += "`n`nBackup: no consolidated backup was created; see the retained-backup warning below."
+                $finalMsg += "`n`nBackup: no consolidated backup file is available; see the skipped log for details."
             }
             else {
                 $finalMsg += "`n`nBackup: not created because nothing was successfully changed."
@@ -28349,7 +28353,7 @@ $cleanupTimer.Add_Tick({
                 $finalMsg += "`nSkipped log: $($result.SkippedLogFile)"
             }
             if ($result.PSObject.Properties['BackupAppendFailures'] -and [int]$result.BackupAppendFailures -gt 0) {
-                $finalMsg += "`n`nWarning: $([int]$result.BackupAppendFailures) changed item backup(s) could not be added to the consolidated file. Recoverable item backups were retained; their paths are in the skipped log."
+                $finalMsg += "`n`nWarning: $([int]$result.BackupAppendFailures) item backup(s) could not be added to the consolidated file. Those items were left unchanged. Recoverable item backups were retained; their paths are in the skipped log."
             }
             Show-WmtMessageBox -Message $finalMsg -Title "Result" -Image Information | Out-Null
         }
