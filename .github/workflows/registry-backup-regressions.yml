@@ -380,6 +380,56 @@ jobs:
               }
           }
 
+          function Test-DefaultValueDeletion {
+              # The cleaner labels an unnamed default value "(Default)". Backup
+              # already serializes it as @=, so deletion must resolve the same
+              # label to the empty API value name instead of silently no-oping.
+              $suffix = [guid]::NewGuid().ToString('N')
+              $subPath = "Software\WMT_DefaultDelete_$suffix"
+              $path = "HKCU:\$subPath"
+              $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                  [Microsoft.Win32.RegistryHive]::CurrentUser,
+                  [Microsoft.Win32.RegistryView]::Default
+              )
+              try {
+                  Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+                  $key = $baseKey.CreateSubKey($subPath)
+                  try {
+                      $key.SetValue('', 'default-data', [Microsoft.Win32.RegistryValueKind]::String)
+                      $key.SetValue('Keep', 'keep-data', [Microsoft.Win32.RegistryValueKind]::String)
+                  }
+                  finally { $key.Close() }
+
+                  $deleted = Remove-RegKeyForced -Path $path -IsKey $false -ValName '(Default)'
+                  Assert-True ([bool]$deleted) "Default-value delete failed: $script:WmtLastRegistryDeleteFailure"
+                  $key = $baseKey.OpenSubKey($subPath, $false)
+                  try {
+                      Assert-True ($null -eq $key.GetValue('', $null)) 'The unnamed default value still exists after a (Default) delete.'
+                      Assert-Equal 'keep-data' ([string]$key.GetValue('Keep')) 'Deleting the default value changed a sibling value.'
+                  }
+                  finally { $key.Close() }
+
+                  # The reg.exe fallback must use /ve for the unnamed default
+                  # value. Passing an empty /v argument would consume /f as the
+                  # value name and wait for interactive confirmation.
+                  $key = $baseKey.OpenSubKey($subPath, $true)
+                  try { $key.SetValue('', 'fallback-data', [Microsoft.Win32.RegistryValueKind]::String) }
+                  finally { $key.Close() }
+                  $fallbackDeleted = Remove-WmtRegistryValueRegExe -Path $path -ValueName ''
+                  Assert-True ([bool]$fallbackDeleted) 'The reg.exe default-value fallback did not report success.'
+                  $key = $baseKey.OpenSubKey($subPath, $false)
+                  try {
+                      Assert-True ($null -eq $key.GetValue('', $null)) 'The reg.exe fallback did not delete the unnamed default value.'
+                      Assert-Equal 'keep-data' ([string]$key.GetValue('Keep')) 'The reg.exe default-value fallback changed a sibling value.'
+                  }
+                  finally { $key.Close() }
+              }
+              finally {
+                  $baseKey.Close()
+                  Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
           function Test-WorkerHelperInjection {
               $functionNamesMatch = [regex]::Match(
                   $source,
@@ -840,6 +890,7 @@ jobs:
           try {
               Test-HivePathNormalization
               Test-ScopedHkcuDeletion
+              Test-DefaultValueDeletion
               Test-WorkerHelperInjection
               Test-RegExeDeleteFallbackSafety
               Test-PendingRenamePairEncoding

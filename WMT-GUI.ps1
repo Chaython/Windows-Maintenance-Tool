@@ -25561,6 +25561,11 @@ param(
 )
 if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ValueName) { return $false }
 
+# The cleaner displays an unnamed default value as (Default). The backup
+# serializer already maps that label to the empty API value name, so the
+# existence check and deletion paths must use the same mapping.
+if ($ValueName -eq '(Default)') { $ValueName = '' }
+
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { return $false }
 
@@ -25591,6 +25596,9 @@ param(
     [string]$ValueName
 )
 if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ValueName) { return $false }
+
+# (Default) is WMT's display label for the unnamed default value.
+if ($ValueName -eq '(Default)') { $ValueName = '' }
 
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { return $false }
@@ -26268,6 +26276,9 @@ param(
 )
 if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ValueName) { return $false }
 
+# (Default) is WMT's display label for the unnamed default value.
+if ($ValueName -eq '(Default)') { $ValueName = '' }
+
 $parts = Convert-WmtRegistryPath -Path $Path
 if (-not $parts) { return $false }
 
@@ -26306,12 +26317,23 @@ param(
 )
 if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ValueName) { return $false }
 
+# (Default) is WMT's display label for the unnamed default value.
+if ($ValueName -eq '(Default)') { $ValueName = '' }
+
 $regPath = Convert-WmtRegistryPathToRegExePath -Path $Path
 if ([string]::IsNullOrWhiteSpace($regPath)) { return $false }
 
+# reg.exe rejects an empty /v argument and would consume /f as the value name,
+# then wait for an interactive confirmation. Use /ve for the default value and
+# always pass /f as its own argument.
+$regArgs = @('delete', $regPath)
+if ([string]::IsNullOrEmpty($ValueName)) { $regArgs += '/ve' }
+else { $regArgs += @('/v', $ValueName) }
+$regArgs += '/f'
+
 foreach ($regExe in @(Get-WmtRegExeCandidatePaths)) {
     try {
-        & $regExe delete $regPath /v $ValueName /f 1>$null 2>$null
+        & $regExe @regArgs 1>$null 2>$null
         if ($LASTEXITCODE -eq 0 -or -not (Test-WmtRegistryValueExists -Path $Path -ValueName $ValueName)) { return $true }
     }
     catch {}
