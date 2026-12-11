@@ -26149,10 +26149,10 @@ namespace WmtRegistryNative
             return items.ToArray();
         }
 
-        public static bool WritePairs(string valueName, string[] pairs)
+        public static byte[] EncodePairs(string[] pairs)
         {
             if (pairs == null || pairs.Length == 0 || (pairs.Length & 1) != 0)
-                return false;
+                return null;
 
             StringBuilder data = new StringBuilder();
 
@@ -26162,9 +26162,9 @@ namespace WmtRegistryNative
                 string destination = pairs[i + 1] ?? String.Empty;
 
                 if (String.IsNullOrEmpty(source))
-                    return false;
+                    return null;
                 if (source.IndexOf('\0') >= 0 || destination.IndexOf('\0') >= 0)
-                    return false;
+                    return null;
 
                 data.Append(source);
                 data.Append('\0');
@@ -26172,13 +26172,26 @@ namespace WmtRegistryNative
                 data.Append('\0');
             }
 
-            // A non-empty final destination needs the extra MultiSZ terminator.
-            // An empty final destination already ends in the required double-NUL
-            // sequence: source terminator + empty destination terminator.
-            if (!String.IsNullOrEmpty(pairs[pairs.Length - 1]))
-                data.Append('\0');
+            // The final NUL terminates the MultiSZ list itself. It is required
+            // even when the last destination is empty: a delete-at-reboot pair
+            // is source + NUL + empty destination + NUL + list terminator NUL.
+            data.Append('\0');
 
-            byte[] bytes = Encoding.Unicode.GetBytes(data.ToString());
+            return Encoding.Unicode.GetBytes(data.ToString());
+        }
+
+        public static string[] DecodePairs(byte[] data)
+        {
+            if (data == null)
+                return new string[0];
+            return ParsePairs(data, data.Length);
+        }
+
+        public static bool WritePairs(string valueName, string[] pairs)
+        {
+            byte[] bytes = EncodePairs(pairs);
+            if (bytes == null)
+                return false;
 
             UIntPtr key = UIntPtr.Zero;
             int openResult = RegOpenKeyEx(

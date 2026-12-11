@@ -449,6 +449,34 @@ jobs:
               Assert-True ($script:DeleteImportFileContent -notmatch 'Bad\tName') 'A key name containing a tab was written to the delete-import file.'
           }
 
+          function Test-PendingRenamePairEncoding {
+              $pendingClassSource = $null
+              $pendingClassNode = $ast.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                      $candidate.Value -like '*public static class PendingRenameMultiSz*'
+                  }, $true)
+              if ($pendingClassNode) { $pendingClassSource = [string]$pendingClassNode.Value }
+              Assert-True (-not [string]::IsNullOrWhiteSpace($pendingClassSource)) 'The pending-rename native helper source could not be located.'
+              Add-Type -TypeDefinition $pendingClassSource -ErrorAction Stop
+
+              # A delete-at-reboot pair must encode source + NUL + empty
+              # destination + NUL + list terminator NUL. Omitting the final NUL
+              # would make the rewritten value end after the source string.
+              $deleteOnly = [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('del-src', ''))
+              Assert-True ($null -ne $deleteOnly) 'A delete-at-reboot pair was rejected by the pending-rename encoder.'
+              Assert-Equal "del-src`0`0`0" ([System.Text.Encoding]::Unicode.GetString($deleteOnly)) 'A final delete-at-reboot pair was not terminated with the required extra NUL.'
+              $deleteDecoded = [WmtRegistryNative.PendingRenameMultiSz]::DecodePairs($deleteOnly)
+              Assert-True (Test-StringArraysEqual ([string[]]@('del-src', '')) ([string[]]$deleteDecoded)) 'The encoded delete-at-reboot pair did not round-trip.'
+
+              $mixed = [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('rename-src', 'rename-dst', 'del-src', ''))
+              $mixedDecoded = [WmtRegistryNative.PendingRenameMultiSz]::DecodePairs($mixed)
+              Assert-True (Test-StringArraysEqual ([string[]]@('rename-src', 'rename-dst', 'del-src', '')) ([string[]]$mixedDecoded)) 'A mixed pending-rename list did not round-trip.'
+
+              Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('odd-source', 'x', 'unpaired'))) 'An unpaired pending-rename list was accepted.'
+              Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('', 'empty-source'))) 'An empty pending-rename source was accepted.'
+          }
+
           function Test-RestorePointVerification {
               Assert-True (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(1, 2, 3)) 'A new restore point sequence was not detected.'
               Assert-True (-not (Test-WmtRestorePointCreated -BeforeSequences @(1, 2) -AfterSequences @(1, 2))) 'An unchanged restore point list was accepted as a new restore point.'
@@ -814,6 +842,7 @@ jobs:
               Test-ScopedHkcuDeletion
               Test-WorkerHelperInjection
               Test-RegExeDeleteFallbackSafety
+              Test-PendingRenamePairEncoding
               Test-RestorePointVerification
 
               Write-TestRegistryValues -SubPath $subPath
