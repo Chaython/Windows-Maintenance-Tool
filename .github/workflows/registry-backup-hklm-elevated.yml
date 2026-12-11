@@ -554,8 +554,10 @@ jobs:
               $hkcrHklmSub = "SOFTWARE\Classes\$hkcrName"
               $hkcrHkcuSub = "Software\Classes\$hkcrName"
               $hkcrBackup = Join-Path $evidenceDirectory ("HKCR_Dual_{0}.reg" -f $hkcrName)
+              $hkcrMachineBackup = Join-Path $evidenceDirectory ("HKLM_Class_Dual_{0}.reg" -f $hkcrName)
               Set-Content -LiteralPath $hkcrBackup -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
-              $hkcrResult = [ordered]@{ Name = $hkcrName; Backup = $hkcrBackup; Status = 'not-run' }
+              Set-Content -LiteralPath $hkcrMachineBackup -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
+              $hkcrResult = [ordered]@{ Name = $hkcrName; Backup = $hkcrBackup; MachinePathBackup = $hkcrMachineBackup; Status = 'not-run' }
               try {
                   $machineKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($hkcrHklmSub)
                   try { $machineKey.SetValue('MachineValue', 'machine-data', [Microsoft.Win32.RegistryValueKind]::String) } finally { $machineKey.Close() }
@@ -605,12 +607,58 @@ jobs:
                   finally {
                       if ($userRestored) { $userRestored.Close() }
                   }
+
+                  # Selecting the physical machine class path still deletes
+                  # through the merged HKCR view, so the backup must cover the
+                  # per-user class too.
+                  $machineViewBackupResult = Backup-RegKey -ItemObj ([pscustomobject]@{
+                          RegPath   = "HKLM:\$hkcrHklmSub"
+                          ValueName = ''
+                          Type      = 'Key'
+                      }) -FilePath $hkcrMachineBackup
+                  if (-not $machineViewBackupResult.Success -or -not $machineViewBackupResult.Written) {
+                      throw "HKLM class-path backup failed: $($machineViewBackupResult.Detail)"
+                  }
+                  $machineViewText = Get-Content -LiteralPath $hkcrMachineBackup -Raw -Encoding Unicode
+                  if ($machineViewText.IndexOf($machineSection, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                      throw 'HKLM class-path backup is missing the machine class section.'
+                  }
+                  if ($machineViewText.IndexOf($userSection, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                      throw 'HKLM class-path backup is missing the per-user class section reached through HKCR.'
+                  }
+
+                  [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree($hkcrHklmSub, $false)
+                  [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcrHkcuSub, $false)
+                  $machineViewRestoreExit = Invoke-RegImport -Path $hkcrMachineBackup
+                  if ($machineViewRestoreExit -ne 0) {
+                      throw "HKLM class-path backup import failed with exit code $machineViewRestoreExit."
+                  }
+                  $machineViewRestored = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($hkcrHklmSub, $false)
+                  try {
+                      if (-not $machineViewRestored -or [string]$machineViewRestored.GetValue('MachineValue') -ne 'machine-data') {
+                          throw 'HKLM class-path backup did not restore the machine class value.'
+                      }
+                  }
+                  finally {
+                      if ($machineViewRestored) { $machineViewRestored.Close() }
+                  }
+                  $userViewRestored = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($hkcrHkcuSub, $false)
+                  try {
+                      if (-not $userViewRestored -or [string]$userViewRestored.GetValue('UserValue') -ne 'user-data') {
+                          throw 'HKLM class-path backup did not restore the per-user class value reached through HKCR.'
+                      }
+                  }
+                  finally {
+                      if ($userViewRestored) { $userViewRestored.Close() }
+                  }
+                  $hkcrResult.MachinePathStatus = 'passed'
                   $hkcrResult.Status = 'passed'
               }
               finally {
                   try { [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree($hkcrHklmSub, $false) } catch {}
                   try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcrHkcuSub, $false) } catch {}
                   Remove-Item -LiteralPath $hkcrBackup -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $hkcrMachineBackup -Force -ErrorAction SilentlyContinue
               }
               $result.HkcrDualView = $hkcrResult
               Write-Log 'HKCR dual-view backup/restore passed.'

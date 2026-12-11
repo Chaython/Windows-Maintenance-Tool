@@ -88,6 +88,7 @@ jobs:
               'Get-WmtRegistryValueRegFileText',
               'Get-WmtRegistryKeyRegFileText',
               'Get-WmtRegistryKeyRegFileTextViaRegExe',
+              'ConvertTo-WmtRegistryDeleteTargetSet',
               'ConvertTo-WmtRegistryBackupPaths',
               'Backup-RegKey'
           )
@@ -304,6 +305,7 @@ jobs:
                       'Get-WmtRegistryValueRegFileText',
                       'Get-WmtRegistryKeyRegFileText',
                       'Get-WmtRegistryKeyRegFileTextViaRegExe',
+                      'ConvertTo-WmtRegistryDeleteTargetSet',
                       'ConvertTo-WmtRegistryBackupPaths',
                       'ConvertTo-WmtRegistryValueRegFileLine',
                       'Backup-RegKey'
@@ -459,6 +461,11 @@ jobs:
           $hkcrName = "WMT_BackupRegression_HKCR_$rootSuffix"
           $hkcrHkcuSubPath = "Software\Classes\$hkcrName"
           $hkcrHkcuPath = "HKCU:\$hkcrHkcuSubPath"
+          $hkcrWowName = "WMT_BackupRegression_HKCUWow_$rootSuffix"
+          $hkcrWowPlainSubPath = "Software\Classes\$hkcrWowName"
+          $hkcrWowSubPath = "Software\Classes\WOW6432Node\$hkcrWowName"
+          $hkcrWowPlainPath = "HKCU:\$hkcrWowPlainSubPath"
+          $hkcrWowPath = "HKCU:\$hkcrWowSubPath"
           $backupFiles = [System.Collections.Generic.List[string]]::new()
           $workerBackupDirectories = [System.Collections.Generic.List[string]]::new()
 
@@ -648,12 +655,68 @@ jobs:
                   $hkcrRestored.Close()
               }
 
-              # 32-bit HKCR classes map to three physical class locations.
+              # 32-bit HKCR classes can touch four physical class locations: the
+              # 32-bit machine classes, the machine WOW6432Node classes, the
+              # per-user WOW6432Node classes, and the per-user non-WOW classes via
+              # the 32-bit HKCR alias.
               $wowRest = 'CLSID\{00000000-0000-0000-0000-000000000000}'
               $wowPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKCR:\WOW6432Node\$wowRest")
               Assert-True ($wowPaths -contains "HKLM:\SOFTWARE\WOW6432Node\Classes\$wowRest") 'HKCR WOW6432Node backup is missing the 32-bit HKLM class key.'
               Assert-True ($wowPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest") 'HKCR WOW6432Node backup is missing the redirected HKLM class key.'
               Assert-True ($wowPaths -contains "HKCU:\Software\Classes\WOW6432Node\$wowRest") 'HKCR WOW6432Node backup is missing the per-user WOW6432Node class key.'
+              Assert-True ($wowPaths -contains "HKCU:\Software\Classes\$wowRest") 'HKCR WOW6432Node backup is missing the per-user 32-bit class key.'
+
+              # Class keys under HKLM are deleted through the merged HKCR view as
+              # well, so their per-user counterpart must be in the backup.
+              $machineClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKLM:\SOFTWARE\Classes\$hkcrName")
+              Assert-True ($machineClassPaths -contains "HKLM:\SOFTWARE\Classes\$hkcrName") 'HKLM class backup is missing the machine class key.'
+              Assert-True ($machineClassPaths -contains "HKCU:\Software\Classes\$hkcrName") 'HKLM class backup is missing the per-user class key reached through HKCR.'
+              $machineWowClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName")
+              Assert-True ($machineWowClassPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName") 'HKLM WOW6432Node class backup is missing the machine key.'
+              Assert-True ($machineWowClassPaths -contains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") 'HKLM WOW6432Node class backup is missing the per-user key reached through HKCR.'
+              $machine32ClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKLM:\SOFTWARE\WOW6432Node\Classes\$hkcrName")
+              Assert-True ($machine32ClassPaths -contains "HKLM:\SOFTWARE\WOW6432Node\Classes\$hkcrName") '32-bit HKLM class backup is missing the machine key.'
+              Assert-True ($machine32ClassPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$hkcrName") '32-bit HKLM class backup is missing the redirected machine key.'
+              Assert-True ($machine32ClassPaths -contains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") '32-bit HKLM class backup is missing the per-user WOW6432Node key.'
+              Assert-True ($machine32ClassPaths -contains "HKCU:\Software\Classes\$hkcrName") '32-bit HKLM class backup is missing the per-user 32-bit key.'
+              $userWowClassPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKCU:\Software\Classes\WOW6432Node\$hkcrName")
+              Assert-True ($userWowClassPaths -contains "HKCU:\Software\Classes\WOW6432Node\$hkcrName") 'HKCU WOW6432Node class backup is missing the per-user WOW6432Node key.'
+              Assert-True ($userWowClassPaths -contains "HKCU:\Software\Classes\$hkcrName") 'HKCU WOW6432Node class backup is missing the per-user 32-bit key.'
+
+              # A per-user 32-bit class key is also visible through the non-WOW
+              # per-user store. A real backup/restore round-trip must preserve both.
+              New-Item -Path $hkcrWowPlainPath -Force | Out-Null
+              New-Item -Path $hkcrWowPath -Force | Out-Null
+              Set-ItemProperty -LiteralPath $hkcrWowPlainPath -Name 'PlainValue' -Value 'plain-data'
+              Set-ItemProperty -LiteralPath $hkcrWowPath -Name 'WowValue' -Value 'wow-data'
+              $hkcrWowBackup = New-TestBackupFile
+              [void]$backupFiles.Add($hkcrWowBackup)
+              $hkcrWowResult = Backup-RegKey -ItemObj ([pscustomobject]@{
+                      RegPath   = "HKCU:\$hkcrWowSubPath"
+                      ValueName = ''
+                      Type      = 'Key'
+                  }) -FilePath $hkcrWowBackup
+              Assert-True ([bool]$hkcrWowResult.Success) "HKCU WOW6432Node key backup failed: $($hkcrWowResult.Detail)"
+              $hkcrWowContent = Get-Content -LiteralPath $hkcrWowBackup -Raw -Encoding Unicode
+              Assert-True ($hkcrWowContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrWowSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) 'HKCU WOW6432Node key backup did not serialize the WOW6432Node class key.'
+              Assert-True ($hkcrWowContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrWowPlainSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) 'HKCU WOW6432Node key backup did not serialize the non-WOW class key.'
+              Remove-Item -LiteralPath $hkcrWowPath -Recurse -Force
+              Remove-Item -LiteralPath $hkcrWowPlainPath -Recurse -Force
+              Assert-Equal 0 (Invoke-TestRegImport -Path $hkcrWowBackup) 'reg.exe could not import the HKCU WOW6432Node key backup.'
+              $hkcrWowRestored = Open-TestRegistryKey -Path $hkcrWowPath
+              try {
+                  Assert-Equal 'wow-data' ([string]$hkcrWowRestored.GetValue('WowValue')) 'The WOW6432Node class value was not restored.'
+              }
+              finally {
+                  $hkcrWowRestored.Close()
+              }
+              $hkcrWowPlainRestored = Open-TestRegistryKey -Path $hkcrWowPlainPath
+              try {
+                  Assert-Equal 'plain-data' ([string]$hkcrWowPlainRestored.GetValue('PlainValue')) 'The non-WOW class value was not restored from the HKCU WOW6432Node backup.'
+              }
+              finally {
+                  $hkcrWowPlainRestored.Close()
+              }
 
               # SetPendingRename previously had no backup branch at all. It must now back
               # up the entire REG_MULTI_SZ value before the worker rewrites it.
@@ -882,6 +945,8 @@ jobs:
           finally {
               try { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               try { Remove-Item -LiteralPath $hkcrHkcuPath -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+              try { Remove-Item -LiteralPath $hkcrWowPlainPath -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+              try { Remove-Item -LiteralPath $hkcrWowPath -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               try { Remove-Item -LiteralPath $unsafeRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               try { Remove-Item -LiteralPath $workerBase -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               foreach ($file in $backupFiles) {

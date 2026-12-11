@@ -26378,27 +26378,72 @@ $addPath = {
     }
 }
 
-$normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
-$normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
-$normalized = $normalized -replace '^HKEY_CURRENT_USER\\', 'HKCU:\'
-$normalized = $normalized -replace '^HKEY_CLASSES_ROOT\\', 'HKCR:\'
-$normalized = $normalized -replace '^HKEY_USERS\\', 'HKU:\'
+# Backup every physical store touched by the delete-target expansion. A class
+# path is often deleted through more than one alias (for example, HKLM\SOFTWARE\
+# Classes and the merged HKCR view), and the alias can reach the per-user class
+# store as well. Deriving the backup list from the same expansion avoids a
+# restore that only covers the machine half.
+foreach ($target in @(ConvertTo-WmtRegistryDeleteTargetSet -Path $Path)) {
+    if ($null -eq $target) { continue }
 
-if ($normalized -match '^(?i)HKCR:\\(?<Rest>.+)$') {
-    $rest = ([string]$Matches.Rest).TrimEnd('\')
-    if ($rest -match '^(?i)WOW6432Node\\(?<WowRest>.+)$') {
-        $wowRest = [string]$Matches.WowRest
-        & $addPath "HKLM:\SOFTWARE\WOW6432Node\Classes\$wowRest"
-        & $addPath "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest"
-        & $addPath "HKCU:\Software\Classes\WOW6432Node\$wowRest"
+    if ($target.Kind -eq 'Provider') {
+        $providerPath = ([string]$target.Path).Trim()
+        if ($providerPath -match '^(?i)HKCR:\\(?<Rest>.+)$') {
+            $rest = ([string]$Matches.Rest).TrimEnd('\')
+            if ($rest -match '^(?i)WOW6432Node\\(?<WowRest>.+)$') {
+                $wowRest = [string]$Matches.WowRest
+                & $addPath "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest"
+                & $addPath "HKCU:\Software\Classes\WOW6432Node\$wowRest"
+            }
+            else {
+                & $addPath "HKLM:\SOFTWARE\Classes\$rest"
+                & $addPath "HKCU:\Software\Classes\$rest"
+            }
+        }
+        else {
+            & $addPath $providerPath
+        }
+        continue
     }
-    else {
-        & $addPath "HKLM:\SOFTWARE\Classes\$rest"
-        & $addPath "HKCU:\Software\Classes\$rest"
+
+    if ($target.Kind -ne 'Native') { continue }
+    $subPath = ([string]$target.SubPath).TrimStart('\')
+    if ([string]::IsNullOrWhiteSpace($subPath)) { continue }
+
+    switch ([string]$target.Hive) {
+        'ClassesRoot' {
+            if ($target.View -eq [Microsoft.Win32.RegistryView]::Registry32) {
+                if ($subPath -match '^(?i)WOW6432Node\\(?<Rest>.+)$') { $subPath = [string]$Matches.Rest }
+                & $addPath "HKCU:\Software\Classes\$subPath"
+                & $addPath "HKLM:\SOFTWARE\WOW6432Node\Classes\$subPath"
+            }
+            else {
+                & $addPath "HKCU:\Software\Classes\$subPath"
+                & $addPath "HKLM:\SOFTWARE\Classes\$subPath"
+            }
+        }
+        'LocalMachine' {
+            if ($target.View -eq [Microsoft.Win32.RegistryView]::Registry32 -and
+                $subPath -match '^(?i)SOFTWARE\\(?<Rest>.+)$') {
+                & $addPath "HKLM:\SOFTWARE\WOW6432Node\$([string]$Matches.Rest)"
+            }
+            else {
+                & $addPath "HKLM:\$subPath"
+            }
+        }
+        'CurrentUser' {
+            if ($target.View -eq [Microsoft.Win32.RegistryView]::Registry32 -and
+                $subPath -match '^(?i)Software\\Classes\\WOW6432Node\\(?<Rest>.+)$') {
+                & $addPath "HKCU:\Software\Classes\$([string]$Matches.Rest)"
+            }
+            else {
+                & $addPath "HKCU:\$subPath"
+            }
+        }
+        'Users' {
+            & $addPath "HKU:\$subPath"
+        }
     }
-}
-else {
-    & $addPath $normalized
 }
 
 return $paths
