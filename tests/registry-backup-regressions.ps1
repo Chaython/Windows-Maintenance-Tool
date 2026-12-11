@@ -369,6 +369,60 @@ function Invoke-TestCleanupWorker {
     }
 }
 
+function Invoke-TestCleanupWorkerInRunspace {
+    param([object[]]$Items)
+    $backupDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_WorkerRunspace_{0}" -f ([guid]::NewGuid().ToString('N')))
+    New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($name in @(Get-CleanupWorkerFunctionNames)) {
+        $command = Get-Command -Name $name -CommandType Function -ErrorAction Stop
+        [void]$iss.Commands.Add(
+            [System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($name, $command.Definition)
+        )
+    }
+
+    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+    $runspace.ApartmentState = 'STA'
+    $runspace.ThreadOptions = 'ReuseThread'
+    $runspace.Open()
+
+    $sync = [hashtable]::Synchronized(@{
+            Logs        = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+            Status      = 'Starting registry cleanup...'
+            Progress    = 0
+            IsCompleted = $false
+            Error       = $null
+            Result      = $null
+        })
+
+    $ps = $null
+    try {
+        $runspace.SessionStateProxy.SetVariable('CleanupSync', $sync)
+        $runspace.SessionStateProxy.SetVariable('CleanupItems', @($Items))
+        $runspace.SessionStateProxy.SetVariable('CleanupBackupDirectory', $backupDirectory)
+        $runspace.SessionStateProxy.SetVariable('CleanupRestorePoint', $false)
+
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $runspace
+        [void]$ps.AddScript((Get-CleanupWorkerScriptBlock).ToString())
+        [void]$ps.Invoke()
+    }
+    finally {
+        if ($ps) { $ps.Dispose() }
+        try { $runspace.Close() } catch {}
+        try { $runspace.Dispose() } catch {}
+    }
+
+    if ($sync.Error) { throw "The runspace cleanup worker failed: $($sync.Error)" }
+    return [pscustomobject]@{
+        Sync      = $sync
+        Directory = $backupDirectory
+        Result    = $sync.Result
+        LogText   = (@($sync.Logs) -join [Environment]::NewLine)
+    }
+}
+
 $rootSuffix = [guid]::NewGuid().ToString('N')
 $subPath = "Software\WMT_BackupRegression_$rootSuffix"
 $testRoot = "HKCU:\$subPath"
@@ -643,6 +697,26 @@ try {
     Assert-True ($workerBackupText -match '"RemoveMe"=') 'The consolidated backup is missing the removed value.'
     Assert-True ($null -eq (Get-ItemProperty -LiteralPath $goodRoot -Name 'RemoveMe' -ErrorAction SilentlyContinue)) 'The worker did not remove the selected value.'
     Assert-True ($workerOutcome.LogText -match 'Already absent \(no change\):') 'The worker did not log the already-absent item separately.'
+
+    # Run the worker again through a dedicated runspace with the exact
+    # InitialSessionState function entries production uses. This proves the
+    # helper injection list is complete across the runspace boundary.
+    $runspaceRoot = Join-Path $workerBase 'Runspace'
+    $runspaceAbsentRoot = Join-Path $workerBase 'RunspaceAbsent'
+    New-Item -Path $runspaceRoot -Force | Out-Null
+    Set-ItemProperty -LiteralPath $runspaceRoot -Name 'RemoveViaRunspace' -Value 'runspace value'
+    $runspaceOutcome = Invoke-TestCleanupWorkerInRunspace -Items @(
+        (New-TestCleanupItem -RegPath $runspaceRoot -ValueName 'RemoveViaRunspace' -Type 'Value')
+        (New-TestCleanupItem -RegPath $runspaceAbsentRoot -Type 'Key')
+    )
+    [void]$workerBackupDirectories.Add($runspaceOutcome.Directory)
+    Assert-Equal 1 ([int]$runspaceOutcome.Result.Fixed) 'The runspace worker did not change exactly one selected value.'
+    Assert-Equal 1 ([int]$runspaceOutcome.Result.Skipped) 'The runspace worker did not skip the already-absent key.'
+    Assert-Equal 1 ([int]$runspaceOutcome.Result.BackupCount) 'The runspace worker did not append exactly one verified backup.'
+    Assert-True ($null -eq (Get-ItemProperty -LiteralPath $runspaceRoot -Name 'RemoveViaRunspace' -ErrorAction SilentlyContinue)) 'The runspace worker did not remove the selected value.'
+    $runspaceBackupText = Get-Content -LiteralPath ([string]$runspaceOutcome.Result.BackupFile) -Raw -Encoding Unicode
+    Assert-True ($runspaceBackupText -match '"RemoveViaRunspace"=') 'The runspace backup is missing the removed value.'
+    Assert-True ($runspaceOutcome.LogText -match 'Already absent \(no change\):') 'The runspace worker did not report the already-absent item.'
 
     # A failed backup must block the first change, but must not poison the
     # dedupe set: the duplicate item has to take a fresh backup and succeed.
