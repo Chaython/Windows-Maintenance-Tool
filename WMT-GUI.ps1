@@ -24895,53 +24895,53 @@ function Test-WmtRegistryFindingAutoSelected {
 
     $problem = [string]$Item.Problem
     $type = [string]$Item.Type
-    $reviewOnlyPatterns = @(
-        '^ActiveX Issue$',
-        '^Protected ActiveX Issue$',
-        '^Unused Extension$',
-        '^Missing App Path$',
-        '^Invalid App Command',
-        '^Missing Uninstaller$',
-        '^Obsolete App Module Cache$',
-        '^Empty User Software Key$',
-        '^Invalid Shell Extension$',
-        '^Invalid Explorer Namespace$',
-        '^Invalid Font Entry$',
-        '^Orphaned TaskCache',
-        '^Invalid User Shell Command$',
-        '^Orphaned Service$',
-        '^Missing HelpDir$',
-        '^Missing TypeLib Path$',
-        '^Invalid Default Icon$',
-        '^Missing Shared Ref$',
-        '^Invalid Context Menu Command$',
-        '^Orphaned Context Menu Delegate$',
-        '^Invalid Protocol Handler$',
-        '^Orphaned Protocol CLSID$',
-        '^Orphaned (InprocServer32|LocalServer32|LocalServer)$',
-        '^Missing AppPath Executable$',
-        '^Ghosted USB Device$',
-        '^Invalid Drive Letter Reference$',
-        '^Invalid EventLog (Message|Category|Parameter) DLL$',
-        '^Orphaned AppID$',
-        '^Missing Sound File$',
-        '^Invalid Mic Permission Package$',
-        '^Invalid Window Placement$',
-        '^Invalid Print (Monitor|Processor) DLL$',
-        '^Invalid (LSA Security|Authentication) Package DLL$',
-        '^Stale BAM/DAM Entry$',
-        '^Invalid Defender Exclusion$',
-        '^Invalid (Keyboard|IME) Layout DLL$',
-        '^Invalid App (Recovery|Restart) Entry$',
-        '^Broken Autoplay Handler$',
-        '^Invalid Pending (File )?Rename$',
-        '^Invalid Network Provider (DLL|Path)$',
-        '^Orphaned (COM\+|DCOM) Application$'
-    )
-
-    foreach ($pattern in $reviewOnlyPatterns) {
-        if ($problem -match $pattern) { return $false }
+    if ($null -eq $script:WmtRegistryReviewOnlyRegex) {
+        $reviewOnlyPatterns = @(
+            '^ActiveX Issue$',
+            '^Protected ActiveX Issue$',
+            '^Unused Extension$',
+            '^Missing App Path$',
+            '^Invalid App Command',
+            '^Missing Uninstaller$',
+            '^Obsolete App Module Cache$',
+            '^Empty User Software Key$',
+            '^Invalid Shell Extension$',
+            '^Invalid Explorer Namespace$',
+            '^Invalid Font Entry$',
+            '^Orphaned TaskCache',
+            '^Invalid User Shell Command$',
+            '^Orphaned Service$',
+            '^Missing HelpDir$',
+            '^Missing TypeLib Path$',
+            '^Invalid Default Icon$',
+            '^Missing Shared Ref$',
+            '^Invalid Context Menu Command$',
+            '^Orphaned Context Menu Delegate$',
+            '^Invalid Protocol Handler$',
+            '^Orphaned Protocol CLSID$',
+            '^Orphaned (InprocServer32|LocalServer32|LocalServer)$',
+            '^Missing AppPath Executable$',
+            '^Ghosted USB Device$',
+            '^Invalid Drive Letter Reference$',
+            '^Invalid EventLog (Message|Category|Parameter) DLL$',
+            '^Orphaned AppID$',
+            '^Missing Sound File$',
+            '^Invalid Mic Permission Package$',
+            '^Invalid Window Placement$',
+            '^Invalid Print (Monitor|Processor) DLL$',
+            '^Invalid (LSA Security|Authentication) Package DLL$',
+            '^Stale BAM/DAM Entry$',
+            '^Invalid Defender Exclusion$',
+            '^Invalid (Keyboard|IME) Layout DLL$',
+            '^Invalid App (Recovery|Restart) Entry$',
+            '^Broken Autoplay Handler$',
+            '^Invalid Pending (File )?Rename$',
+            '^Invalid Network Provider (DLL|Path)$',
+            '^Orphaned (COM\+|DCOM) Application$'
+        )
+        $script:WmtRegistryReviewOnlyRegex = [regex]::new(($reviewOnlyPatterns -join '|'), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     }
+    if ($script:WmtRegistryReviewOnlyRegex.IsMatch($problem)) { return $false }
 
     if ($type -eq "Key" -and $problem -ne "Obsolete Notify Icon") {
         return $false
@@ -27745,6 +27745,14 @@ if ($Action -eq "DeepClean") {
             )
             $RegistrySystemRoot = [Environment]::GetEnvironmentVariable("SystemRoot")
             if ([string]::IsNullOrWhiteSpace($RegistrySystemRoot)) { $RegistrySystemRoot = "$env:SystemDrive\Windows" }
+            $RegistryIs64BitOS = [Environment]::Is64BitOperatingSystem
+            $RegistryProgramFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+            $RegistryCommonProgramFilesX86 = [Environment]::GetEnvironmentVariable("CommonProgramFiles(x86)")
+            $RegistryProgramFiles64 = [Environment]::GetEnvironmentVariable("ProgramFiles")
+            $RegistryCommonProgramFiles64 = [Environment]::GetEnvironmentVariable("CommonProgramFiles")
+            $RegistryCommon64Pattern = if (-not [string]::IsNullOrWhiteSpace($RegistryCommonProgramFiles64)) { "^(?i)$([regex]::Escape($RegistryCommonProgramFiles64))\\(?<Rest>.+)$" } else { $null }
+            $RegistryProgramFiles64Pattern = if (-not [string]::IsNullOrWhiteSpace($RegistryProgramFiles64)) { "^(?i)$([regex]::Escape($RegistryProgramFiles64))\\(?<Rest>.+)$" } else { $null }
+            $RegistrySystem32Pattern = "^(?i)$([regex]::Escape($RegistrySystemRoot))\\System32\\(?<SubPath>.+)$"
             $RegistryProtectedWindowsFolders = @(
                 foreach ($folder in [string[]]@("System32", "SysWOW64", "Sysnative", "WinSxS", "servicing", "SystemApps", "Microsoft.NET", "Fonts")) {
                     Join-Path $RegistrySystemRoot $folder
@@ -27846,22 +27854,55 @@ if ($Action -eq "DeepClean") {
                 if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
 
                 $rawPathText = ([string]$Path).Trim()
-                $expanded = [Environment]::ExpandEnvironmentVariables($rawPathText)
-                $expanded = $expanded -replace '^(?i)\\\?\?\\', ''
-                $expanded = $expanded -replace '^(?i)\\\\\?\\', ''
+                if ($rawPathText.IndexOf('%') -ge 0) {
+                    $expanded = [Environment]::ExpandEnvironmentVariables($rawPathText)
+                }
+                else {
+                    $expanded = $rawPathText
+                }
+                if ($expanded.StartsWith('\\??\', [System.StringComparison]::Ordinal)) { $expanded = $expanded.Substring(5) }
+                elseif ($expanded.StartsWith('\\?\', [System.StringComparison]::Ordinal)) { $expanded = $expanded.Substring(4) }
 
                 $systemRoot = $RegistrySystemRoot
-                if ($expanded -match '^(?i)\\SystemRoot\\(?<SubPath>.+)$') {
-                    $expanded = Join-Path $systemRoot $Matches.SubPath
+                if ($expanded.Length -gt 12 -and $expanded.StartsWith('\SystemRoot\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $expanded = Join-Path $systemRoot $expanded.Substring(12)
                 }
-                elseif ($expanded -match '^(?i)System32\\(?<SubPath>.+)$') {
-                    $expanded = Join-Path (Join-Path $systemRoot "System32") $Matches.SubPath
+                elseif ($expanded.Length -gt 9 -and $expanded.StartsWith('System32\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $expanded = Join-Path (Join-Path $systemRoot "System32") $expanded.Substring(9)
                 }
 
-                if ($expanded -match "%.*%" -or $expanded -match "\$\(.*\)") { return $false }
+                $firstPercent = $expanded.IndexOf('%')
+                $dollarParen = $expanded.IndexOf('$(')
+                if (($firstPercent -ge 0 -and $expanded.IndexOf('%', $firstPercent + 1) -ge 0) -or
+                    ($dollarParen -ge 0 -and $expanded.IndexOf(')', $dollarParen + 2) -ge 0)) { return $false }
 
                 $cacheKey = "$([string]$RegistryView)`0$expanded"
-                if ($RegistryPathExistsCache.ContainsKey($cacheKey)) { return $RegistryPathExistsCache[$cacheKey] }
+                $cachedResult = $false
+                if ($RegistryPathExistsCache.TryGetValue($cacheKey, [ref]$cachedResult)) { return $cachedResult }
+
+                # Fast path: a rooted local drive path that File/Directory.Exists can
+                # confirm avoids the much slower PowerShell provider pipeline. Only a
+                # definitive "exists" is returned here; anything else (including ACL
+                # denials and WindowsApps aliases) falls through to the provider logic.
+                $fastProbeAllowed = $true
+                if ($RegistryIs64BitOS -and [string]$RegistryView -eq "Registry32" -and $rawPathText.IndexOf('%') -ge 0) {
+                    if ($rawPathText.IndexOf('%CommonProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        $rawPathText.IndexOf('%ProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $fastProbeAllowed = $false
+                    }
+                }
+                if ($fastProbeAllowed -and $expanded.Length -ge 3 -and $expanded[1] -eq ':' -and $expanded[2] -eq '\') {
+                    $driveLetter = $expanded[0]
+                    if (($driveLetter -ge 'A' -and $driveLetter -le 'Z') -or ($driveLetter -ge 'a' -and $driveLetter -le 'z')) {
+                        try {
+                            if ([System.IO.File]::Exists($expanded) -or [System.IO.Directory]::Exists($expanded)) {
+                                $RegistryPathExistsCache[$cacheKey] = $true
+                                return $true
+                            }
+                        }
+                        catch {}
+                    }
+                }
 
                 $probeCandidates = [System.Collections.Generic.List[string]]::new()
                 $seenCandidates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -27873,13 +27914,13 @@ if ($Action -eq "DeepClean") {
                     if ($seenCandidates.Add($candidateText)) { [void]$probeCandidates.Add($candidateText) }
                 }
                 $useDefaultExpandedCandidate = $true
-                if ([Environment]::Is64BitOperatingSystem -and [string]$RegistryView -eq "Registry32") {
-                    $commonProgramFilesX86 = [Environment]::GetEnvironmentVariable("CommonProgramFiles(x86)")
+                if ($RegistryIs64BitOS -and [string]$RegistryView -eq "Registry32") {
+                    $commonProgramFilesX86 = $RegistryCommonProgramFilesX86
                     if (-not [string]::IsNullOrWhiteSpace($commonProgramFilesX86) -and $rawPathText -match '(?i)%CommonProgramFiles%\\(?<Rest>.+)$') {
                         & $addProbeCandidate (Join-Path $commonProgramFilesX86 $Matches.Rest)
                         $useDefaultExpandedCandidate = $false
                     }
-                    $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+                    $programFilesX86 = $RegistryProgramFilesX86
                     if (-not [string]::IsNullOrWhiteSpace($programFilesX86) -and $rawPathText -match '(?i)%ProgramFiles%\\(?<Rest>.+)$') {
                         & $addProbeCandidate (Join-Path $programFilesX86 $Matches.Rest)
                         $useDefaultExpandedCandidate = $false
@@ -27890,17 +27931,17 @@ if ($Action -eq "DeepClean") {
                     # C:\Program Files\Common Files, even though the 32-bit COM server normally
                     # resolves to C:\Program Files (x86)\Common Files. Probe both forms to avoid
                     # false ActiveX findings for legacy DAO/OLE DB registrations.
-                    $commonProgramFiles64 = [Environment]::GetEnvironmentVariable("CommonProgramFiles")
+                    $commonProgramFiles64 = $RegistryCommonProgramFiles64
                     if (-not [string]::IsNullOrWhiteSpace($commonProgramFiles64) -and -not [string]::IsNullOrWhiteSpace($commonProgramFilesX86)) {
-                        $common64Pattern = "^(?i)$([regex]::Escape($commonProgramFiles64))\\(?<Rest>.+)$"
+                        $common64Pattern = $RegistryCommon64Pattern
                         if ($rawPathText -match $common64Pattern -or $expanded -match $common64Pattern) {
                             & $addProbeCandidate (Join-Path $commonProgramFilesX86 $Matches.Rest)
                         }
                     }
 
-                    $programFiles64 = [Environment]::GetEnvironmentVariable("ProgramFiles")
+                    $programFiles64 = $RegistryProgramFiles64
                     if (-not [string]::IsNullOrWhiteSpace($programFiles64) -and -not [string]::IsNullOrWhiteSpace($programFilesX86)) {
-                        $pf64Pattern = "^(?i)$([regex]::Escape($programFiles64))\\(?<Rest>.+)$"
+                        $pf64Pattern = $RegistryProgramFiles64Pattern
                         if ($rawPathText -match $pf64Pattern -or $expanded -match $pf64Pattern) {
                             & $addProbeCandidate (Join-Path $programFilesX86 $Matches.Rest)
                         }
@@ -27908,9 +27949,8 @@ if ($Action -eq "DeepClean") {
                 }
                 if ($useDefaultExpandedCandidate) { & $addProbeCandidate $expanded }
 
-                if ([Environment]::Is64BitOperatingSystem) {
-                    $system32Pattern = "^(?i)$([regex]::Escape($systemRoot))\\System32\\(?<SubPath>.+)$"
-                    if ($expanded -match $system32Pattern) {
+                if ($RegistryIs64BitOS) {
+                    if ($expanded -match $RegistrySystem32Pattern) {
                         if ([string]$RegistryView -eq "Registry32") {
                             $wow64Candidate = (Join-Path (Join-Path $systemRoot "SysWOW64") $Matches.SubPath).Trim()
                             if ($seenCandidates.Add($wow64Candidate)) { [void]$probeCandidates.Add($wow64Candidate) }
@@ -28838,6 +28878,27 @@ if ($Action -eq "DeepClean") {
                         )
 
                         if ([string]::IsNullOrWhiteSpace($Clsid) -or [string]::IsNullOrWhiteSpace($RawServerPath)) { return }
+
+                        # Fast path: a plain value (no embedded quoting/arguments) that
+                        # already resolves to an existing file cannot produce a finding.
+                        # Exclude the Registry32 %ProgramFiles% remap cases so the 32-bit
+                        # x86-only probe behavior below is preserved exactly.
+                        $fastCandidate = $false
+                        if ($RawServerPath.IndexOf('"') -lt 0) {
+                            if ($RawServerPath.Length -ge 3 -and $RawServerPath[1] -eq ':' -and $RawServerPath[2] -eq '\') {
+                                $rawDrive = $RawServerPath[0]
+                                if (($rawDrive -ge 'A' -and $rawDrive -le 'Z') -or ($rawDrive -ge 'a' -and $rawDrive -le 'z')) { $fastCandidate = $true }
+                            }
+                            elseif ($RawServerPath[0] -eq '%') { $fastCandidate = $true }
+                            elseif ($RawServerPath.StartsWith('\SystemRoot\', [System.StringComparison]::OrdinalIgnoreCase) -or $RawServerPath.StartsWith('System32\', [System.StringComparison]::OrdinalIgnoreCase)) { $fastCandidate = $true }
+                        }
+                        if ($fastCandidate) {
+                            $skipFastProbe = $RegistryIs64BitOS -and [string]$RegistryView -eq "Registry32" -and $RawServerPath.IndexOf('%') -ge 0 -and
+                            ($RawServerPath.IndexOf('%CommonProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $RawServerPath.IndexOf('%ProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                            if (-not $skipFastProbe) {
+                                if (Test-PathExists -Path $RawServerPath -RegistryView $RegistryView) { return }
+                            }
+                        }
                         if (Test-IsWhitelisted $RawServerPath) { return }
 
                         if ($ServerSubKey -eq "LocalServer32") {
@@ -30666,23 +30727,45 @@ if ($Action -eq "DeepClean") {
                                             $serverKey = $clsidKey.OpenSubKey($serverType, $false)
                                             if (-not $serverKey) { continue }
 
-                                            $serverPath = [string]$serverKey.GetValue($null, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                            $clean = Get-RealExePath $serverPath
-                                            if ($clean -and $clean -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $view)) {
-                                                $missingPath = Get-WmtMissingRegistryPathTarget -RawValue $serverPath -RegistryView $view
-                                                if ($missingPath) {
-                                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{
-                                                            Problem    = "Orphaned $serverType"
-                                                            Data       = $missingPath
-                                                            DisplayKey = "$clsid ($viewLabel)"
-                                                            RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "CLSID\$clsid\$serverType" -View $view)
-                                                            ValueName  = $null
-                                                            Type       = "Key"
-                                                            Details    = "COM server $serverType points to a missing file in the $viewLabel registry view."
-                                                        })
+                                            try {
+                                                $serverPath = [string]$serverKey.GetValue($null, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+
+                                                # Fast path: a plain value (no quoting/arguments/resource
+                                                # index) that already resolves to an existing file cannot
+                                                # produce a finding, so skip normalization and re-probes.
+                                                $fastCandidate = $false
+                                                if ($serverPath -and $serverPath.IndexOf('"') -lt 0 -and $serverPath -notmatch ',\s*-?\d+\s*$') {
+                                                    if ($serverPath.Length -ge 3 -and $serverPath[1] -eq ':' -and $serverPath[2] -eq '\') {
+                                                        $rawDrive = $serverPath[0]
+                                                        if (($rawDrive -ge 'A' -and $rawDrive -le 'Z') -or ($rawDrive -ge 'a' -and $rawDrive -le 'z')) { $fastCandidate = $true }
+                                                    }
+                                                    elseif ($serverPath[0] -eq '%') { $fastCandidate = $true }
+                                                    elseif ($serverPath.StartsWith('\SystemRoot\', [System.StringComparison]::OrdinalIgnoreCase) -or $serverPath.StartsWith('System32\', [System.StringComparison]::OrdinalIgnoreCase)) { $fastCandidate = $true }
+                                                }
+                                                if ($fastCandidate -and -not ($RegistryIs64BitOS -and [string]$view -eq "Registry32" -and $serverPath.IndexOf('%') -ge 0 -and
+                                                        ($serverPath.IndexOf('%CommonProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $serverPath.IndexOf('%ProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0))) {
+                                                    if (Test-PathExists -Path $serverPath -RegistryView $view) { continue }
+                                                }
+
+                                                $clean = Get-RealExePath $serverPath
+                                                if ($clean -and $clean -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $view)) {
+                                                    $missingPath = Get-WmtMissingRegistryPathTarget -RawValue $serverPath -RegistryView $view
+                                                    if ($missingPath) {
+                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                                Problem    = "Orphaned $serverType"
+                                                                Data       = $missingPath
+                                                                DisplayKey = "$clsid ($viewLabel)"
+                                                                RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "CLSID\$clsid\$serverType" -View $view)
+                                                                ValueName  = $null
+                                                                Type       = "Key"
+                                                                Details    = "COM server $serverType points to a missing file in the $viewLabel registry view."
+                                                            })
+                                                    }
                                                 }
                                             }
-                                            $serverKey.Close()
+                                            finally {
+                                                $serverKey.Close()
+                                            }
                                         }
                                     }
                                     catch {}
@@ -31074,7 +31157,22 @@ if ($Action -eq "DeepClean") {
                                                 }
                                             }
 
-                                            # 3) PATH search via Get-Command — catches anything registered on system PATH
+                                            # 3) If the AppID has a DllSurrogate value, the binary may
+                                            #    be an out-of-process surrogate — valid without a file.
+                                            #    Run content checks before the PATH search: they make
+                                            #    the PATH result irrelevant, so skipping the expensive
+                                            #    Get-Command lookup cannot change the outcome.
+                                            if (-not $binaryFound) {
+                                                if ($null -ne $appIdKey.GetValue("DllSurrogate", $null)) { continue }
+                                            }
+
+                                            # 4) If the AppID key has ANY values or subkeys, it likely
+                                            #    has meaningful DCOM/activation config — skip it.
+                                            if (-not $binaryFound) {
+                                                if ($appIdKey.GetValueNames().Count -gt 0 -or $appIdKey.GetSubKeyNames().Count -gt 0) { continue }
+                                            }
+
+                                            # 5) PATH search via Get-Command — catches anything registered on system PATH
                                             if (-not $binaryFound) {
                                                 try {
                                                     if (Test-Path "env:PATH") {
@@ -31084,18 +31182,6 @@ if ($Action -eq "DeepClean") {
                                                         }
                                                     }
                                                 } catch {}
-                                            }
-
-                                            # 4) If the AppID has a DllSurrogate value, the binary may
-                                            #    be an out-of-process surrogate — valid without a file.
-                                            if (-not $binaryFound) {
-                                                if ($null -ne $appIdKey.GetValue("DllSurrogate", $null)) { continue }
-                                            }
-
-                                            # 5) If the AppID key has ANY values or subkeys, it likely
-                                            #    has meaningful DCOM/activation config — skip it.
-                                            if (-not $binaryFound) {
-                                                if ($appIdKey.GetValueNames().Count -gt 0 -or $appIdKey.GetSubKeyNames().Count -gt 0) { continue }
                                             }
 
                                             if (-not $binaryFound) {
@@ -32615,7 +32701,7 @@ if ($Action -eq "DeepClean") {
                     return
                 }
 
-                $rawSelection = Show-RegistryCleaner -ScanResults ($findings | Select-Object *)
+                $rawSelection = Show-RegistryCleaner -ScanResults $findings
 
                 $toDelete = @()
                 if ($rawSelection) {
