@@ -26363,6 +26363,47 @@ if ($normalized -match '^(?<Parent>.+?\\CLSID\\\{[0-9A-Fa-f-]+\})\\(?<Server>InP
 return $null
 }
 
+function ConvertTo-WmtRegistryBackupPaths {
+param([string]$Path)
+$paths = [System.Collections.Generic.List[string]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+if ([string]::IsNullOrWhiteSpace($Path)) { return $paths }
+
+$addPath = {
+    param([string]$Candidate)
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return }
+    $trimmed = ([string]$Candidate).Trim().TrimEnd('\')
+    if (-not [string]::IsNullOrWhiteSpace($trimmed) -and $seen.Add($trimmed)) {
+        [void]$paths.Add($trimmed)
+    }
+}
+
+$normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
+$normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
+$normalized = $normalized -replace '^HKEY_CURRENT_USER\\', 'HKCU:\'
+$normalized = $normalized -replace '^HKEY_CLASSES_ROOT\\', 'HKCR:\'
+$normalized = $normalized -replace '^HKEY_USERS\\', 'HKU:\'
+
+if ($normalized -match '^(?i)HKCR:\\(?<Rest>.+)$') {
+    $rest = ([string]$Matches.Rest).TrimEnd('\')
+    if ($rest -match '^(?i)WOW6432Node\\(?<WowRest>.+)$') {
+        $wowRest = [string]$Matches.WowRest
+        & $addPath "HKLM:\SOFTWARE\WOW6432Node\Classes\$wowRest"
+        & $addPath "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest"
+        & $addPath "HKCU:\Software\Classes\WOW6432Node\$wowRest"
+    }
+    else {
+        & $addPath "HKLM:\SOFTWARE\Classes\$rest"
+        & $addPath "HKCU:\Software\Classes\$rest"
+    }
+}
+else {
+    & $addPath $normalized
+}
+
+return $paths
+}
+
 function Invoke-WmtRegExeDeleteImportFallback {
 param([object[]]$RegTargets)
 if ($null -eq $RegTargets -or $RegTargets.Count -eq 0) { return $false }
@@ -27320,96 +27361,120 @@ try {
         return $result
     }
 
-    $sectionPath = Convert-WmtRegistryPathToRegExePath -Path $backupPath
-    if ([string]::IsNullOrWhiteSpace($sectionPath)) {
-        $result.Detail = 'Registry path could not be converted to a .reg path.'
+    $backupPaths = @(ConvertTo-WmtRegistryBackupPaths -Path $backupPath)
+    if ($backupPaths.Count -eq 0) {
+        $result.Detail = 'Registry path could not be expanded into physical backup targets.'
         return $result
     }
-    $sectionPath = $sectionPath.TrimEnd('\')
 
     $isKeyBackup = ($type -eq 'Key' -or $type -eq 'SetValue')
     if (-not $isKeyBackup -and $type -notin @('Value', 'SetPendingRename') -and $null -eq $targetValue) {
         $isKeyBackup = $true
     }
 
-    $content = $null
-    $expectedValuePattern = $null
+    $contentParts = [System.Collections.Generic.List[string]]::new()
+    $sectionPaths = [System.Collections.Generic.List[string]]::new()
+    $expectedValuePatterns = [System.Collections.Generic.List[string]]::new()
     $usedFallback = $false
+    $foundBackupTarget = $false
 
-    if ($isKeyBackup) {
-        $keyResult = Get-WmtRegistryKeyRegFileText -Path $backupPath
-        if ($keyResult.Status -eq 'MissingKey') {
-            $result.Success = $true
-            $result.Missing = $true
-            $result.Detail = 'Registry key no longer exists.'
+    foreach ($singleBackupPath in $backupPaths) {
+        $sectionPath = Convert-WmtRegistryPathToRegExePath -Path $singleBackupPath
+        if ([string]::IsNullOrWhiteSpace($sectionPath)) {
+            $result.Detail = 'Registry path could not be converted to a .reg path.'
             return $result
         }
-        if ($keyResult.Status -eq 'UnsafeName') {
-            $result.Detail = $keyResult.Detail
-            return $result
-        }
-        if ($keyResult.Status -ne 'Ok') {
-            $nativeDetail = if ([string]::IsNullOrWhiteSpace([string]$keyResult.Detail)) { 'native key export failed' } else { [string]$keyResult.Detail }
-            $keyResult = Get-WmtRegistryKeyRegFileTextViaRegExe -Path $backupPath
-            $usedFallback = $true
-            if ($keyResult.Status -ne 'Ok') {
-                $result.Detail = "$nativeDetail; reg.exe fallback failed: $($keyResult.Detail)"
+        $sectionPath = $sectionPath.TrimEnd('\')
+
+        if ($isKeyBackup) {
+            $keyResult = Get-WmtRegistryKeyRegFileText -Path $singleBackupPath
+            if ($keyResult.Status -eq 'MissingKey') { continue }
+            if ($keyResult.Status -eq 'UnsafeName') {
+                $result.Detail = $keyResult.Detail
                 return $result
             }
-        }
-        $content = [string]$keyResult.Text
-    }
-    else {
-        $valueResult = Get-WmtRegistryValueRegFileText -Path $backupPath -ValueName $targetValue
-        if ($valueResult.Status -eq 'UnsafeName') {
-            $result.Detail = $valueResult.Detail
-            return $result
-        }
-        if ($valueResult.Status -eq 'MissingKey' -or $valueResult.Status -eq 'MissingValue') {
-            $result.Success = $true
-            $result.Missing = $true
-            $result.Detail = if ($valueResult.Status -eq 'MissingKey') { 'Registry key no longer exists.' } else { 'Registry value no longer exists.' }
-            return $result
-        }
-        if ($valueResult.Status -eq 'Ok') {
-            $content = [string]$valueResult.Section + "`r`n" + [string]$valueResult.Line + "`r`n`r`n"
-            $expectedValuePattern = if ([string]::IsNullOrEmpty([string]$valueResult.ValueName)) {
-                '@='
+            if ($keyResult.Status -ne 'Ok') {
+                $nativeDetail = if ([string]::IsNullOrWhiteSpace([string]$keyResult.Detail)) { 'native key export failed' } else { [string]$keyResult.Detail }
+                $keyResult = Get-WmtRegistryKeyRegFileTextViaRegExe -Path $singleBackupPath
+                $usedFallback = $true
+                if ($keyResult.Status -ne 'Ok') {
+                    $result.Detail = "$nativeDetail; reg.exe fallback failed for $($singleBackupPath): $($keyResult.Detail)"
+                    return $result
+                }
             }
-            else {
-                '"' + ([string]$valueResult.ValueName).Replace('\', '\\').Replace('"', '\"') + '"='
-            }
+            $part = [string]$keyResult.Text
         }
         else {
-            $nativeDetail = if ([string]::IsNullOrWhiteSpace([string]$valueResult.Detail)) { 'native value export failed' } else { [string]$valueResult.Detail }
-            $keyResult = Get-WmtRegistryKeyRegFileTextViaRegExe -Path $backupPath
-            $usedFallback = $true
-            if ($keyResult.Status -ne 'Ok') {
-                $result.Detail = "$nativeDetail; whole-key reg.exe fallback failed: $($keyResult.Detail)"
+            $valueResult = Get-WmtRegistryValueRegFileText -Path $singleBackupPath -ValueName $targetValue
+            if ($valueResult.Status -eq 'UnsafeName') {
+                $result.Detail = $valueResult.Detail
                 return $result
             }
-            $content = [string]$keyResult.Text
-            $expectedValuePattern = if ([string]::IsNullOrEmpty([string]$targetValue) -or [string]$targetValue -eq '(Default)') {
-                '@='
+            if ($valueResult.Status -eq 'MissingKey' -or $valueResult.Status -eq 'MissingValue') { continue }
+            if ($valueResult.Status -eq 'Ok') {
+                $part = [string]$valueResult.Section + "`r`n" + [string]$valueResult.Line + "`r`n`r`n"
+                $valuePattern = if ([string]::IsNullOrEmpty([string]$valueResult.ValueName)) {
+                    '@='
+                }
+                else {
+                    '"' + ([string]$valueResult.ValueName).Replace('\', '\\').Replace('"', '\"') + '"='
+                }
+                if (-not $expectedValuePatterns.Contains($valuePattern)) { [void]$expectedValuePatterns.Add($valuePattern) }
             }
             else {
-                '"' + ([string]$targetValue).Replace('\', '\\').Replace('"', '\"') + '"='
+                $nativeDetail = if ([string]::IsNullOrWhiteSpace([string]$valueResult.Detail)) { 'native value export failed' } else { [string]$valueResult.Detail }
+                $keyResult = Get-WmtRegistryKeyRegFileTextViaRegExe -Path $singleBackupPath
+                $usedFallback = $true
+                if ($keyResult.Status -ne 'Ok') {
+                    $result.Detail = "$nativeDetail; whole-key reg.exe fallback failed for $($singleBackupPath): $($keyResult.Detail)"
+                    return $result
+                }
+                $part = [string]$keyResult.Text
+                $valuePattern = if ([string]::IsNullOrEmpty([string]$targetValue) -or [string]$targetValue -eq '(Default)') {
+                    '@='
+                }
+                else {
+                    '"' + ([string]$targetValue).Replace('\', '\\').Replace('"', '\"') + '"='
+                }
+                if (-not $expectedValuePatterns.Contains($valuePattern)) { [void]$expectedValuePatterns.Add($valuePattern) }
             }
         }
+
+        if ([string]::IsNullOrWhiteSpace($part)) { continue }
+        if ($part.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $result.Detail = "Backup content did not contain the expected registry section [$sectionPath]."
+            return $result
+        }
+
+        $foundBackupTarget = $true
+        [void]$sectionPaths.Add($sectionPath)
+        [void]$contentParts.Add($part.TrimEnd())
     }
+
+    if (-not $foundBackupTarget) {
+        $result.Success = $true
+        $result.Missing = $true
+        $result.Detail = if ($isKeyBackup) { 'Registry key no longer exists.' } else { 'Registry value no longer exists.' }
+        return $result
+    }
+
+    $content = (($contentParts -join "`r`n`r`n") + "`r`n`r`n")
 
     if ([string]::IsNullOrWhiteSpace($content)) {
         $result.Detail = 'Backup content was empty.'
         return $result
     }
-    if ($content.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        $result.Detail = "Backup content did not contain the expected registry section [$sectionPath]."
-        return $result
+    foreach ($sectionPath in $sectionPaths) {
+        if ($content.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $result.Detail = "Backup content did not contain the expected registry section [$sectionPath]."
+            return $result
+        }
     }
-    if (-not [string]::IsNullOrWhiteSpace($expectedValuePattern) -and
-        $content.IndexOf($expectedValuePattern, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        $result.Detail = 'Backup content did not contain the expected registry value.'
-        return $result
+    foreach ($expectedValuePattern in $expectedValuePatterns) {
+        if ($content.IndexOf($expectedValuePattern, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $result.Detail = 'Backup content did not contain the expected registry value.'
+            return $result
+        }
     }
 
     $beforeLength = 0
@@ -27424,14 +27489,17 @@ try {
     }
 
     $written = Get-Content -LiteralPath $FilePath -Raw -Encoding Unicode
-    if ($written.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        $result.Detail = 'Backup file did not contain the expected registry section after writing.'
-        return $result
+    foreach ($sectionPath in $sectionPaths) {
+        if ($written.IndexOf("[$sectionPath]", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $result.Detail = 'Backup file did not contain the expected registry section after writing.'
+            return $result
+        }
     }
-    if (-not [string]::IsNullOrWhiteSpace($expectedValuePattern) -and
-        $written.IndexOf($expectedValuePattern, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        $result.Detail = 'Backup file did not contain the expected registry value after writing.'
-        return $result
+    foreach ($expectedValuePattern in $expectedValuePatterns) {
+        if ($written.IndexOf($expectedValuePattern, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $result.Detail = 'Backup file did not contain the expected registry value after writing.'
+            return $result
+        }
     }
 
     $result.Success = $true
@@ -27555,6 +27623,7 @@ $functionNames = @(
     "Get-WmtRegistryValueRegFileText",
     "Get-WmtRegistryKeyRegFileText",
     "Get-WmtRegistryKeyRegFileTextViaRegExe",
+    "ConvertTo-WmtRegistryBackupPaths",
     "Backup-RegKey",
     "ConvertTo-Int",
     "Invoke-WmtCliText"
@@ -27613,7 +27682,9 @@ try {
                     Add-WmtCleanupWorkerLog "Restore Point created."
                 }
                 catch {
-                    Add-WmtCleanupWorkerLog "Restore Point failed (Disabled?). Continuing..."
+                    $restorePointError = $_.Exception.Message
+                    Add-WmtCleanupWorkerLog "Restore Point failed; aborting before any registry changes. $restorePointError"
+                    throw "The requested system restore point could not be created, so no registry changes were made. Choose 'Clean With .reg Backup Only' to continue without a restore point. Details: $restorePointError"
                 }
             }
             $itemsToClean = @($CleanupItems | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.RegPath) })
@@ -27626,6 +27697,7 @@ try {
             $skipLogFile = Join-Path $CleanupBackupDirectory ("DeepClean_Skipped_{0}.log" -f $timestamp)
             $fixed = 0
             $skipped = 0
+            $backupAppendFailures = 0
             $backedUpKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $backupState = [pscustomobject]@{ Created = $false; Count = 0 }
             $skipLogState = [pscustomobject]@{ Created = $false }
@@ -27684,6 +27756,29 @@ try {
                     Add-Content -Path $bkFile -Value $content -Encoding Unicode
                     $afterLength = (Get-Item -LiteralPath $bkFile).Length
                     if ($afterLength -le $beforeLength) { throw 'The consolidated backup file did not grow after appending the item backup.' }
+
+                    # Verify the exact bytes that were appended, not just that the
+                    # file grew. A partial or interleaved append would otherwise look
+                    # successful even though the consolidated backup was corrupt.
+                    $appendedBytes = [byte[]]::new([int]($afterLength - $beforeLength))
+                    $stream = $null
+                    try {
+                        $stream = [System.IO.File]::Open($bkFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        [void]$stream.Seek([long]$beforeLength, [System.IO.SeekOrigin]::Begin)
+                        $read = 0
+                        while ($read -lt $appendedBytes.Length) {
+                            $chunk = $stream.Read($appendedBytes, $read, $appendedBytes.Length - $read)
+                            if ($chunk -le 0) { break }
+                            $read += $chunk
+                        }
+                    }
+                    finally {
+                        if ($stream) { $stream.Dispose() }
+                    }
+                    if ($read -ne $appendedBytes.Length) { throw 'The consolidated backup file ended before the appended item backup could be read back.' }
+                    $appendedText = [System.Text.Encoding]::Unicode.GetString($appendedBytes, 0, $read)
+                    if ($appendedText.Trim() -ne $content.Trim()) { throw 'The consolidated backup file did not contain the exact appended item backup.' }
+
                     $backupState.Count++
                     return $true
                 }
@@ -27822,6 +27917,7 @@ try {
                             }
                             else {
                                 $keepItemBackupFile = $true
+                                $backupAppendFailures++
                                 Add-WmtCleanupWorkerLog "WARNING: the item was changed but its backup could not be added to the consolidated file. Recoverable item backup retained at: $itemBackupFile"
                             }
                         }
@@ -27884,11 +27980,12 @@ try {
             $CleanupSync.Progress = 100
             $CleanupSync.Status = "Registry cleanup complete."
             $CleanupSync.Result = [pscustomobject]@{
-                Fixed          = $fixed
-                Skipped        = $skipped
-                BackupFile     = if ($backupState.Count -gt 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
-                SkippedLogFile = if ($skipLogState.Created -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) { $skipLogFile } else { $null }
-                BackupCount    = $backupState.Count
+                Fixed                = $fixed
+                Skipped              = $skipped
+                BackupFile           = if ($backupState.Count -gt 0 -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
+                SkippedLogFile       = if ($skipLogState.Created -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) { $skipLogFile } else { $null }
+                BackupCount          = $backupState.Count
+                BackupAppendFailures = $backupAppendFailures
             }
             Add-WmtCleanupWorkerLog "Registry cleanup finished. Fixed: $fixed. Skipped: $skipped."
         }
@@ -27999,11 +28096,17 @@ $cleanupTimer.Add_Tick({
             if (-not [string]::IsNullOrWhiteSpace([string]$result.BackupFile)) {
                 $finalMsg += "`n`nBackup: $($result.BackupFile)"
             }
+            elseif ([int]$result.Fixed -gt 0) {
+                $finalMsg += "`n`nBackup: no consolidated backup was created; see the retained-backup warning below."
+            }
             else {
                 $finalMsg += "`n`nBackup: not created because nothing was successfully changed."
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$result.SkippedLogFile)) {
                 $finalMsg += "`nSkipped log: $($result.SkippedLogFile)"
+            }
+            if ($result.PSObject.Properties['BackupAppendFailures'] -and [int]$result.BackupAppendFailures -gt 0) {
+                $finalMsg += "`n`nWarning: $([int]$result.BackupAppendFailures) changed item backup(s) could not be added to the consolidated file. Recoverable item backups were retained; their paths are in the skipped log."
             }
             Show-WmtMessageBox -Message $finalMsg -Title "Result" -Image Information | Out-Null
         }
@@ -28151,9 +28254,19 @@ if ($Action -eq "BackupHKLM") {
         param($BackupDirectory)
         if (-not (Test-Path -LiteralPath $BackupDirectory)) { New-Item -Path $BackupDirectory -ItemType Directory -Force | Out-Null }
         $bkFile = Join-Path $BackupDirectory ("HKLM_Backup_{0}.reg" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
-        $out = @(& reg.exe export "HKLM" $bkFile /y 2>&1)
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bkFile)) {
-            throw "HKLM backup failed. reg.exe exit code: $LASTEXITCODE`n$((@($out) -join "`n"))"
+        $oldErrorActionPreference = $ErrorActionPreference
+        $out = @()
+        $exitCode = 0
+        try {
+            $ErrorActionPreference = 'Continue'
+            $out = @(& reg.exe export "HKLM" $bkFile /y 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $oldErrorActionPreference
+        }
+        if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $bkFile)) {
+            throw "HKLM backup failed. reg.exe exit code: $exitCode`n$((@($out) -join "`n"))"
         }
         [PSCustomObject]@{ BackupFile = $bkFile }
     } -ArgumentList $bkDir -OnComplete $backupDone | Out-Null
@@ -28184,8 +28297,20 @@ if ($Action -eq "Restore") {
     Invoke-WmtUiBackgroundCommand -ShowProgress -Name "RegistryRestoreHKLM" -Msg "Importing registry backup..." -SuppressResultLog -Sb {
         param($BackupFile)
         if (-not (Test-Path -LiteralPath $BackupFile)) { throw "Backup file not found: $BackupFile" }
-        $out = @(& reg.exe import $BackupFile 2>&1)
-        if ($LASTEXITCODE -ne 0) { throw "Registry restore failed. reg.exe exit code: $LASTEXITCODE`n$((@($out) -join "`n"))" }
+        $oldErrorActionPreference = $ErrorActionPreference
+        $out = @()
+        $exitCode = 0
+        try {
+            # reg.exe writes its success message to stderr. Keep that message from
+            # becoming a NativeCommandError when the caller uses ErrorActionPreference=Stop.
+            $ErrorActionPreference = 'Continue'
+            $out = @(& reg.exe import $BackupFile 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $oldErrorActionPreference
+        }
+        if ($exitCode -ne 0) { throw "Registry restore failed. reg.exe exit code: $exitCode`n$((@($out) -join "`n"))" }
         [PSCustomObject]@{ BackupFile = $BackupFile }
     } -ArgumentList $restoreFile -OnComplete $restoreDone | Out-Null
     return

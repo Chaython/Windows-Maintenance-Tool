@@ -545,6 +545,75 @@ jobs:
               }
 
               Write-Log 'Exact snapshot comparison passed for both trees.'
+
+              # HKCR is a merged view. A HKCR deletion expands to both the
+              # machine and per-user class stores, so the backup must serialize
+              # both physical stores and importing it must restore both. This is
+              # the elevated counterpart to the HKCU-only regression test.
+              $hkcrName = 'WMT_HkcrDual_' + [guid]::NewGuid().ToString('N')
+              $hkcrHklmSub = "SOFTWARE\Classes\$hkcrName"
+              $hkcrHkcuSub = "Software\Classes\$hkcrName"
+              $hkcrBackup = Join-Path $evidenceDirectory ("HKCR_Dual_{0}.reg" -f $hkcrName)
+              Set-Content -LiteralPath $hkcrBackup -Value "Windows Registry Editor Version 5.00`r`n`r`n" -Encoding Unicode
+              $hkcrResult = [ordered]@{ Name = $hkcrName; Backup = $hkcrBackup; Status = 'not-run' }
+              try {
+                  $machineKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($hkcrHklmSub)
+                  try { $machineKey.SetValue('MachineValue', 'machine-data', [Microsoft.Win32.RegistryValueKind]::String) } finally { $machineKey.Close() }
+                  $userKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcrHkcuSub)
+                  try { $userKey.SetValue('UserValue', 'user-data', [Microsoft.Win32.RegistryValueKind]::String) } finally { $userKey.Close() }
+
+                  $hkcrBackupResult = Backup-RegKey -ItemObj ([pscustomobject]@{
+                          RegPath   = "HKCR:\$hkcrName"
+                          ValueName = ''
+                          Type      = 'Key'
+                      }) -FilePath $hkcrBackup
+                  if (-not $hkcrBackupResult.Success -or -not $hkcrBackupResult.Written) {
+                      throw "HKCR dual-view backup failed: $($hkcrBackupResult.Detail)"
+                  }
+                  $hkcrText = Get-Content -LiteralPath $hkcrBackup -Raw -Encoding Unicode
+                  $machineSection = '[HKEY_LOCAL_MACHINE\' + $hkcrHklmSub + ']'
+                  $userSection = '[HKEY_CURRENT_USER\' + $hkcrHkcuSub + ']'
+                  if ($hkcrText.IndexOf($machineSection, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                      throw 'HKCR dual-view backup is missing the machine class section.'
+                  }
+                  if ($hkcrText.IndexOf($userSection, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                      throw 'HKCR dual-view backup is missing the per-user class section.'
+                  }
+
+                  [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree($hkcrHklmSub, $false)
+                  [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcrHkcuSub, $false)
+                  $hkcrRestoreExit = Invoke-RegImport -Path $hkcrBackup
+                  if ($hkcrRestoreExit -ne 0) {
+                      throw "HKCR dual-view backup import failed with exit code $hkcrRestoreExit."
+                  }
+
+                  $machineRestored = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($hkcrHklmSub, $false)
+                  try {
+                      if (-not $machineRestored -or [string]$machineRestored.GetValue('MachineValue') -ne 'machine-data') {
+                          throw 'HKCR dual-view backup did not restore the machine class value.'
+                      }
+                  }
+                  finally {
+                      if ($machineRestored) { $machineRestored.Close() }
+                  }
+                  $userRestored = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($hkcrHkcuSub, $false)
+                  try {
+                      if (-not $userRestored -or [string]$userRestored.GetValue('UserValue') -ne 'user-data') {
+                          throw 'HKCR dual-view backup did not restore the per-user class value.'
+                      }
+                  }
+                  finally {
+                      if ($userRestored) { $userRestored.Close() }
+                  }
+                  $hkcrResult.Status = 'passed'
+              }
+              finally {
+                  try { [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree($hkcrHklmSub, $false) } catch {}
+                  try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcrHkcuSub, $false) } catch {}
+                  Remove-Item -LiteralPath $hkcrBackup -Force -ErrorAction SilentlyContinue
+              }
+              $result.HkcrDualView = $hkcrResult
+              Write-Log 'HKCR dual-view backup/restore passed.'
               $validationPassed = $true
           }
           catch {

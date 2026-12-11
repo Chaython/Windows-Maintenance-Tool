@@ -88,6 +88,7 @@ jobs:
               'Get-WmtRegistryValueRegFileText',
               'Get-WmtRegistryKeyRegFileText',
               'Get-WmtRegistryKeyRegFileTextViaRegExe',
+              'ConvertTo-WmtRegistryBackupPaths',
               'Backup-RegKey'
           )
           foreach ($name in $requiredFunctions) {
@@ -303,6 +304,7 @@ jobs:
                       'Get-WmtRegistryValueRegFileText',
                       'Get-WmtRegistryKeyRegFileText',
                       'Get-WmtRegistryKeyRegFileTextViaRegExe',
+                      'ConvertTo-WmtRegistryBackupPaths',
                       'ConvertTo-WmtRegistryValueRegFileLine',
                       'Backup-RegKey'
                   )) {
@@ -311,6 +313,9 @@ jobs:
 
               Assert-True ($source -match [regex]::Escape('Backup failed; item not changed:')) 'The cleanup worker no longer fails closed when a backup fails.'
               Assert-True ($source -match [regex]::Escape('if ([string]::IsNullOrWhiteSpace($content)) { return $false }')) 'The consolidated backup appender no longer rejects empty content.'
+              Assert-True ($source -match [regex]::Escape('The consolidated backup file did not contain the exact appended item backup.')) 'The consolidated backup appender no longer verifies the exact appended bytes.'
+              Assert-True ($source -match [regex]::Escape('BackupAppendFailures')) 'The cleanup result no longer surfaces retained item backups.'
+              Assert-True ($source -match [regex]::Escape('The requested system restore point could not be created, so no registry changes were made.')) 'Cleanup no longer aborts when the requested restore point fails.'
               Assert-True ($source -match [regex]::Escape('Already absent (no change):')) 'The cleanup worker no longer reports already-absent targets separately.'
           }
 
@@ -451,6 +456,9 @@ jobs:
           $testRoot = "HKCU:\$subPath"
           $unsafeRoot = "HKCU:\Software\WMT_UnsafeName_$rootSuffix"
           $workerBase = "HKCU:\Software\WMT_WorkerRegression_$rootSuffix"
+          $hkcrName = "WMT_BackupRegression_HKCR_$rootSuffix"
+          $hkcrHkcuSubPath = "Software\Classes\$hkcrName"
+          $hkcrHkcuPath = "HKCU:\$hkcrHkcuSubPath"
           $backupFiles = [System.Collections.Generic.List[string]]::new()
           $workerBackupDirectories = [System.Collections.Generic.List[string]]::new()
 
@@ -561,6 +569,91 @@ jobs:
               finally {
                   $restored.Close()
               }
+
+              # HKCR is a merged view. Cleanup expands an HKCR deletion to the
+              # physical HKCU\Software\Classes and HKLM\SOFTWARE\Classes keys, so a
+              # backup written as HKEY_CLASSES_ROOT would not restore a per-user class
+              # (reg.exe imports HKEY_CLASSES_ROOT into HKLM). The serializer must
+              # write the physical class keys instead.
+              $hkcrBase = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Default)
+              try {
+                  $hkcrKey = $hkcrBase.CreateSubKey($hkcrHkcuSubPath)
+                  try {
+                      $hkcrKey.SetValue('ClassValue', 'class-data', [Microsoft.Win32.RegistryValueKind]::String)
+                  }
+                  finally {
+                      $hkcrKey.Close()
+                  }
+              }
+              finally {
+                  $hkcrBase.Close()
+              }
+
+              $hkcrKeyBackup = New-TestBackupFile
+              [void]$backupFiles.Add($hkcrKeyBackup)
+              $hkcrKeyResult = Backup-RegKey -ItemObj ([pscustomobject]@{
+                      RegPath   = "HKCR:\$hkcrName"
+                      ValueName = ''
+                      Type      = 'Key'
+                  }) -FilePath $hkcrKeyBackup
+              Assert-True ([bool]$hkcrKeyResult.Success) "HKCR key backup failed: $($hkcrKeyResult.Detail)"
+              Assert-True ([bool]$hkcrKeyResult.Written) 'HKCR key backup did not report a written backup.'
+              $hkcrKeyContent = Get-Content -LiteralPath $hkcrKeyBackup -Raw -Encoding Unicode
+              Assert-True ($hkcrKeyContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrHkcuSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) 'HKCR key backup did not serialize the physical HKCU class key.'
+              Assert-True ($hkcrKeyContent.IndexOf(('[HKEY_CLASSES_ROOT\' + $hkcrName + ']'), [System.StringComparison]::OrdinalIgnoreCase) -lt 0) 'HKCR key backup still emitted a merged HKEY_CLASSES_ROOT section.'
+              Remove-Item -LiteralPath $hkcrHkcuPath -Recurse -Force
+              Assert-Equal 0 (Invoke-TestRegImport -Path $hkcrKeyBackup) 'reg.exe could not import the HKCR key backup into its physical HKCU class key.'
+              $hkcrRestored = Open-TestRegistryKey -Path $hkcrHkcuPath
+              try {
+                  Assert-Equal 'class-data' ([string]$hkcrRestored.GetValue('ClassValue')) 'The per-user class value was not restored by the HKCR key backup.'
+              }
+              finally {
+                  $hkcrRestored.Close()
+              }
+
+              # A single-value HKCR cleanup has the same merged-view problem.
+              $hkcrBase = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Default)
+              try {
+                  $hkcrKey = $hkcrBase.OpenSubKey($hkcrHkcuSubPath, $true)
+                  try {
+                      $hkcrKey.SetValue('ClassOnlyValue', 'class-only-data', [Microsoft.Win32.RegistryValueKind]::String)
+                  }
+                  finally {
+                      $hkcrKey.Close()
+                  }
+              }
+              finally {
+                  $hkcrBase.Close()
+              }
+
+              $hkcrValueBackup = New-TestBackupFile
+              [void]$backupFiles.Add($hkcrValueBackup)
+              $hkcrValueResult = Backup-RegKey -ItemObj ([pscustomobject]@{
+                      RegPath   = "HKCR:\$hkcrName"
+                      ValueName = 'ClassOnlyValue'
+                      Type      = 'Value'
+                  }) -FilePath $hkcrValueBackup
+              Assert-True ([bool]$hkcrValueResult.Success) "HKCR value backup failed: $($hkcrValueResult.Detail)"
+              Assert-True ([bool]$hkcrValueResult.Written) 'HKCR value backup did not report a written backup.'
+              $hkcrValueContent = Get-Content -LiteralPath $hkcrValueBackup -Raw -Encoding Unicode
+              Assert-True ($hkcrValueContent.IndexOf(('[HKEY_CURRENT_USER\' + $hkcrHkcuSubPath + ']'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) 'HKCR value backup did not serialize the physical HKCU class key.'
+              Assert-True ($hkcrValueContent.IndexOf(('[HKEY_CLASSES_ROOT\' + $hkcrName + ']'), [System.StringComparison]::OrdinalIgnoreCase) -lt 0) 'HKCR value backup still emitted a merged HKEY_CLASSES_ROOT section.'
+              Remove-ItemProperty -LiteralPath $hkcrHkcuPath -Name 'ClassOnlyValue' -Force
+              Assert-Equal 0 (Invoke-TestRegImport -Path $hkcrValueBackup) 'reg.exe could not import the HKCR value backup into its physical HKCU class key.'
+              $hkcrRestored = Open-TestRegistryKey -Path $hkcrHkcuPath
+              try {
+                  Assert-Equal 'class-only-data' ([string]$hkcrRestored.GetValue('ClassOnlyValue')) 'The per-user class value was not restored by the HKCR value backup.'
+              }
+              finally {
+                  $hkcrRestored.Close()
+              }
+
+              # 32-bit HKCR classes map to three physical class locations.
+              $wowRest = 'CLSID\{00000000-0000-0000-0000-000000000000}'
+              $wowPaths = @(ConvertTo-WmtRegistryBackupPaths -Path "HKCR:\WOW6432Node\$wowRest")
+              Assert-True ($wowPaths -contains "HKLM:\SOFTWARE\WOW6432Node\Classes\$wowRest") 'HKCR WOW6432Node backup is missing the 32-bit HKLM class key.'
+              Assert-True ($wowPaths -contains "HKLM:\SOFTWARE\Classes\WOW6432Node\$wowRest") 'HKCR WOW6432Node backup is missing the redirected HKLM class key.'
+              Assert-True ($wowPaths -contains "HKCU:\Software\Classes\WOW6432Node\$wowRest") 'HKCR WOW6432Node backup is missing the per-user WOW6432Node class key.'
 
               # SetPendingRename previously had no backup branch at all. It must now back
               # up the entire REG_MULTI_SZ value before the worker rewrites it.
@@ -788,6 +881,7 @@ jobs:
           }
           finally {
               try { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+              try { Remove-Item -LiteralPath $hkcrHkcuPath -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               try { Remove-Item -LiteralPath $unsafeRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               try { Remove-Item -LiteralPath $workerBase -Recurse -Force -ErrorAction SilentlyContinue } catch {}
               foreach ($file in $backupFiles) {
