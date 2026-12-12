@@ -23512,7 +23512,7 @@ function Invoke-CleanerMlWinreg {
 
     $regPath = [string]$Rule.Path
     if ([string]::IsNullOrWhiteSpace($regPath)) { return }
-    $regPath = [Environment]::ExpandEnvironmentVariables($regPath) -replace '/', '\\'
+    $regPath = [Environment]::ExpandEnvironmentVariables($regPath) -replace '/', '\'
 
     if ($regPath -notmatch '^(HKEY_|Registry::)') {
         if ($regPath -match '^(HKLM|HKCU|HKCR|HKU|HKCC)\\') {
@@ -23522,6 +23522,10 @@ function Invoke-CleanerMlWinreg {
     }
     if (Test-WmtRegistryHiveRoot -Path $regPath) {
         Write-GuiLog "CleanerML winreg: refused to delete an entire registry hive: $regPath"
+        return
+    }
+    if (Test-WmtRegistrySharedStoreRoot -Path $regPath) {
+        Write-GuiLog "CleanerML winreg: refused to delete an entire shared registry store: $regPath"
         return
     }
 
@@ -25117,6 +25121,7 @@ $registryRows = @(
             DefaultAction      = if ($autoSelected) { "Selected" } else { "Review" }
             Type               = $item.Type
             NewData            = if ($item.PSObject.Properties["NewData"]) { $item.NewData } else { $null }
+            OriginalData       = if ($item.PSObject.Properties["OriginalData"]) { $item.OriginalData } else { $null }
             Details            = $details
             IsReviewOnly       = (-not $autoSelected)
             IsProtected        = ([string]$item.Problem -eq 'Protected ActiveX Issue')
@@ -25363,6 +25368,7 @@ $btnFix.Add_Click({
                             Data          = $orig.Data
                             WhyFlagged    = if ($orig.PSObject.Properties["Details"]) { $orig.Details } else { "" }
                             NewData       = if ($orig.PSObject.Properties["NewData"]) { $orig.NewData } else { $null }
+                            OriginalData  = if ($orig.PSObject.Properties["OriginalData"]) { $orig.OriginalData } else { $null }
                         })
                     }
                 } else {
@@ -25379,6 +25385,7 @@ $btnFix.Add_Click({
                             Data          = $row.Data
                             WhyFlagged    = $row.Details
                             NewData       = $row.NewData
+                            OriginalData  = if ($row.PSObject.Properties["OriginalData"]) { $row.OriginalData } else { $null }
                         })
                 }
             }
@@ -25574,6 +25581,71 @@ $normalized = $normalized.TrimEnd('\')
 return ($normalized -match '^(?i)(?:HKLM|HKCU|HKCR|HKU|HKCC):?$')
 }
 
+function Test-WmtRegistrySharedStoreRoot {
+param([string]$Path)
+if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+
+# These keys are not hive roots, but they are shared stores. Deleting or
+# exporting one recursively would remove every class registration or every
+# setting for a loaded user at once, so they are never valid cleanup targets.
+# Only exact store roots are rejected; normal entries below them still clean.
+$normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
+$normalized = $normalized -replace '^(?i)HKEY_LOCAL_MACHINE\\?', 'HKLM:\'
+$normalized = $normalized -replace '^(?i)HKEY_CURRENT_USER\\?', 'HKCU:\'
+$normalized = $normalized -replace '^(?i)HKEY_CLASSES_ROOT\\?', 'HKCR:\'
+$normalized = $normalized -replace '^(?i)HKEY_USERS\\?', 'HKU:\'
+$normalized = $normalized.TrimEnd('\')
+
+if ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes$') { return $true }
+if ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes\\WOW6432Node$') { return $true }
+if ($normalized -match '^(?i)HKLM:\\SOFTWARE\\WOW6432Node\\Classes$') { return $true }
+if ($normalized -match '^(?i)HKCR:\\WOW6432Node$') { return $true }
+if ($normalized -match '^(?i)HKCU:\\Software\\Classes$') { return $true }
+if ($normalized -match '^(?i)HKCU:\\Software\\Classes\\WOW6432Node$') { return $true }
+# HKU\<sid> is a loaded user's entire hive; its class stores are shared too.
+if ($normalized -match '^(?i)HKU:\\[^\\]+$') { return $true }
+if ($normalized -match '^(?i)HKU:\\[^\\]+\\Software\\Classes$') { return $true }
+if ($normalized -match '^(?i)HKU:\\[^\\]+\\Software\\Classes\\WOW6432Node$') { return $true }
+return $false
+}
+
+function Get-WmtRegistryValueExistenceNative {
+param(
+    [string]$Path,
+    [string]$ValueName
+)
+
+# Tri-state value existence: $true exists, $false confirmed absent, $null
+# unknown because the containing key exists but cannot be read. Values have no
+# ACL of their own, so an unreadable key makes value state unknowable rather
+# than absent.
+if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ValueName) { return $false }
+if ($ValueName -eq '(Default)') { $ValueName = '' }
+
+$parts = Convert-WmtRegistryPath -Path $Path
+if (-not $parts) { return $false }
+
+$baseKey = $null
+$key = $null
+try {
+    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($parts.Hive, [Microsoft.Win32.RegistryView]::Default)
+    $key = $baseKey.OpenSubKey($parts.SubPath, $false)
+    if ($key) {
+        return (@($key.GetValueNames()) -contains $ValueName)
+    }
+    return $false
+}
+catch {
+    $keyExistence = Get-WmtRegistryKeyExistenceNative -Hive $parts.Hive -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $parts.SubPath
+    if ($null -ne $keyExistence -and -not [bool]$keyExistence) { return $false }
+    return $null
+}
+finally {
+    if ($key) { $key.Close() }
+    if ($baseKey) { $baseKey.Close() }
+}
+}
+
 function Test-WmtRegistryValueExists {
 param(
     [string]$Path,
@@ -25586,28 +25658,11 @@ if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ValueName) { return $fals
 # existence check and deletion paths must use the same mapping.
 if ($ValueName -eq '(Default)') { $ValueName = '' }
 
-$parts = Convert-WmtRegistryPath -Path $Path
-if (-not $parts) { return $false }
-
-$views = @([Microsoft.Win32.RegistryView]::Default)
-foreach ($view in $views) {
-    $baseKey = $null
-    $key = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($parts.Hive, $view)
-        $key = $baseKey.OpenSubKey($parts.SubPath, $false)
-        if ($key) {
-            return ($key.GetValueNames() -contains $ValueName)
-        }
-    }
-    catch {}
-    finally {
-        if ($key) { $key.Close() }
-        if ($baseKey) { $baseKey.Close() }
-    }
-}
-
-return $false
+# Conservative contract: only report absent when absence is confirmed. A value
+# inside an unreadable key is unknown, and treating it as absent used to let
+# value deletion report success without deleting anything.
+$existence = Get-WmtRegistryValueExistenceNative -Path $Path -ValueName $ValueName
+return ($null -eq $existence -or [bool]$existence)
 }
 
 function Remove-WmtRegistryValueNative {
@@ -25633,7 +25688,6 @@ foreach ($view in $views) {
         if ($key) {
             $key.DeleteValue($ValueName, $false)
             $key.Close(); $key = $null
-            if (-not (Test-WmtRegistryValueExists -Path $Path -ValueName $ValueName)) { return $true }
         }
     }
     catch {}
@@ -25643,7 +25697,10 @@ foreach ($view in $views) {
     }
 }
 
-return $false
+# Report success only when the absence of the value is confirmed. DeleteValue
+# can fail on an ACL-protected key, and an unreadable key must not look empty.
+$existence = Get-WmtRegistryValueExistenceNative -Path $Path -ValueName $ValueName
+return ($null -ne $existence -and -not [bool]$existence)
 }
 
 function Remove-WmtProtectedBamDamValueNative {
@@ -25791,6 +25848,85 @@ if (-not $valueDeleted) { return $false }
 return (-not (Test-WmtRegistryValueExists -Path $Path -ValueName $ValueName))
 }
 
+function Test-WmtRegistryKeyListedByParentNative {
+param(
+    [Microsoft.Win32.RegistryHive]$Hive,
+    $View,
+    [string]$SubPath
+)
+
+# Opening a key can fail with access denied even though the key exists. In that
+# case the parent's subkey list can still prove presence, because enumerating a
+# parent does not require read access to the child. Returns $true/$false, or
+# $null when even the parent cannot be opened or enumerated.
+if ([string]::IsNullOrWhiteSpace($SubPath)) { return $null }
+
+$trimmed = ([string]$SubPath).Trim('\')
+if ([string]::IsNullOrWhiteSpace($trimmed)) { return $null }
+
+$separator = $trimmed.LastIndexOf('\')
+if ($separator -lt 0) {
+    $parentPath = ''
+    $leafName = $trimmed
+}
+else {
+    $parentPath = $trimmed.Substring(0, $separator)
+    $leafName = $trimmed.Substring($separator + 1)
+}
+if ([string]::IsNullOrWhiteSpace($leafName)) { return $null }
+
+$baseKey = $null
+$parentKey = $null
+try {
+    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
+    if ([string]::IsNullOrWhiteSpace($parentPath)) { $parentKey = $baseKey }
+    else { $parentKey = $baseKey.OpenSubKey($parentPath, $false) }
+    if (-not $parentKey) { return $false }
+
+    foreach ($name in @($parentKey.GetSubKeyNames())) {
+        if ([string]::Equals([string]$name, $leafName, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+catch { return $null }
+finally {
+    if ($parentKey -and -not [object]::ReferenceEquals($parentKey, $baseKey)) { $parentKey.Close() }
+    if ($baseKey) { $baseKey.Close() }
+}
+}
+
+function Get-WmtRegistryKeyExistenceNative {
+param(
+    [Microsoft.Win32.RegistryHive]$Hive,
+    $View,
+    [string]$SubPath
+)
+
+# Tri-state existence: $true exists, $false confirmed absent, $null unknown.
+# OpenSubKey returns $null only when the key is actually absent but throws for
+# ACL-protected keys; those must not be mistaken for a completed deletion.
+if ([string]::IsNullOrWhiteSpace($SubPath)) { return $false }
+
+$trimmed = ([string]$SubPath).Trim('\')
+if ([string]::IsNullOrWhiteSpace($trimmed)) { return $false }
+
+$baseKey = $null
+$key = $null
+try {
+    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
+    $key = $baseKey.OpenSubKey($trimmed, $false)
+    if ($key) { return $true }
+    return $false
+}
+catch {
+    return (Test-WmtRegistryKeyListedByParentNative -Hive $Hive -View $View -SubPath $trimmed)
+}
+finally {
+    if ($key) { $key.Close() }
+    if ($baseKey) { $baseKey.Close() }
+}
+}
+
 function Test-WmtRegistryKeyExistsNative {
 param(
     [Microsoft.Win32.RegistryHive]$Hive,
@@ -25799,20 +25935,11 @@ param(
 )
 if ([string]::IsNullOrWhiteSpace($SubPath)) { return $false }
 
-$baseKey = $null
-$key = $null
-try {
-    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
-    $key = $baseKey.OpenSubKey($SubPath, $false)
-    return ($null -ne $key)
-}
-catch {}
-finally {
-    if ($key) { $key.Close() }
-    if ($baseKey) { $baseKey.Close() }
-}
-
-return $false
+# Conservative contract: only report absent when absence is confirmed. An
+# unreadable or otherwise indeterminate key is treated as present so cleanup
+# cannot report a false success and the remaining-target report stays honest.
+$existence = Get-WmtRegistryKeyExistenceNative -Hive $Hive -View $View -SubPath $SubPath
+return ($null -eq $existence -or [bool]$existence)
 }
 
 function Remove-WmtRegistryKeyNative {
@@ -25827,14 +25954,16 @@ $baseKey = $null
 try {
     $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
     $baseKey.DeleteSubKeyTree($SubPath, $false)
-    return (-not (Test-WmtRegistryKeyExistsNative -Hive $Hive -View $View -SubPath $SubPath))
 }
 catch {}
 finally {
     if ($baseKey) { $baseKey.Close() }
 }
 
-return (-not (Test-WmtRegistryKeyExistsNative -Hive $Hive -View $View -SubPath $SubPath))
+# Report success only when absence is confirmed. DeleteSubKeyTree is silent
+# about ACL failures, so the final existence check is the authority.
+$existence = Get-WmtRegistryKeyExistenceNative -Hive $Hive -View $View -SubPath $SubPath
+return ($null -ne $existence -and -not [bool]$existence)
 }
 
 function Grant-WmtRegistryKeyFullControlNative {
@@ -25923,6 +26052,7 @@ $targets = [System.Collections.Generic.List[object]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $targets }
 if (Test-WmtRegistryHiveRoot -Path $Path) { return $targets }
+if (Test-WmtRegistrySharedStoreRoot -Path $Path) { return $targets }
 
 $normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
 $normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
@@ -26218,6 +26348,11 @@ namespace WmtRegistryNative
 
         public static bool WritePairs(string valueName, string[] pairs)
         {
+            return WritePairs(valueName, pairs, null);
+        }
+
+        public static bool WritePairs(string valueName, string[] pairs, string[] expectedCurrentPairs)
+        {
             byte[] bytes = EncodePairs(pairs);
             if (bytes == null)
                 return false;
@@ -26251,6 +26386,42 @@ namespace WmtRegistryNative
                     return false;
                 if (currentType != REG_MULTI_SZ)
                     return false;
+
+                // Refuse a stale rewrite: when the finding carries the pairs seen
+                // at scan time, Windows must not have added or removed any of them
+                // since then. Otherwise the rewrite would silently discard a new
+                // update/installer operation.
+                if (expectedCurrentPairs != null)
+                {
+                    if (currentSize == 0)
+                        return false;
+
+                    byte[] currentBuffer = new byte[currentSize];
+                    uint readSize = currentSize;
+                    int readResult = RegQueryValueEx(
+                        key,
+                        valueName,
+                        IntPtr.Zero,
+                        out currentType,
+                        currentBuffer,
+                        ref readSize);
+
+                    if (readResult != ERROR_SUCCESS || currentType != REG_MULTI_SZ)
+                        return false;
+
+                    string[] currentPairs = ParsePairs(currentBuffer, checked((int)readSize));
+                    if (currentPairs.Length != expectedCurrentPairs.Length)
+                        return false;
+
+                    for (int i = 0; i < currentPairs.Length; i++)
+                    {
+                        if (!String.Equals(
+                            currentPairs[i] ?? String.Empty,
+                            expectedCurrentPairs[i] ?? String.Empty,
+                            StringComparison.Ordinal))
+                            return false;
+                    }
+                }
 
                 int setResult = RegSetValueEx(
                     key,
@@ -26355,11 +26526,12 @@ $regArgs += '/f'
 foreach ($regExe in @(Get-WmtRegExeCandidatePaths)) {
     try {
         & $regExe @regArgs 1>$null 2>$null
-        if ($LASTEXITCODE -eq 0 -or -not (Test-WmtRegistryValueExists -Path $Path -ValueName $ValueName)) { return $true }
     }
     catch {}
 }
 
+# The exit code alone is not proof: reg.exe can report success without the
+# value being gone. Only a confirmed absence is success.
 return (-not (Test-WmtRegistryValueExists -Path $Path -ValueName $ValueName))
 }
 
@@ -26613,6 +26785,7 @@ $paths = [System.Collections.Generic.List[string]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $paths }
 if (Test-WmtRegistryHiveRoot -Path $Path) { return $paths }
+if (Test-WmtRegistrySharedStoreRoot -Path $Path) { return $paths }
 
 $addPath = {
     param([string]$Candidate)
@@ -26707,6 +26880,7 @@ foreach ($target in @($RegTargets)) {
     # could make reg.exe delete a key that was never selected. Fail closed and
     # leave that target to the direct deletion paths instead.
     if ($path -match '[\x00-\x1F]') { continue }
+    if ((Test-WmtRegistryHiveRoot -Path $path) -or (Test-WmtRegistrySharedStoreRoot -Path $path)) { continue }
     if ($path -match '^(?i)HKEY_CLASSES_ROOT\\WOW6432Node\\|^HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\|^HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\|^HKEY_CURRENT_USER\\Software\\Classes\\|^HKEY_CLASSES_ROOT\\CLSID\\') {
         if ($seen.Add($path)) { [void]$deletePaths.Add($path) }
     }
@@ -26714,6 +26888,8 @@ foreach ($target in @($RegTargets)) {
 if ($deletePaths.Count -eq 0) { return $false }
 
 $tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_RegDelete_{0}.reg" -f ([guid]::NewGuid().ToString('N')))
+$importAttempted = $false
+$importSucceeded = $false
 try {
     $content = [System.Text.StringBuilder]::new()
     [void]$content.AppendLine('Windows Registry Editor Version 5.00')
@@ -26725,7 +26901,12 @@ try {
     [System.IO.File]::WriteAllText($tmpFile, $content.ToString(), [System.Text.Encoding]::Unicode)
 
     foreach ($regExe in @(Get-WmtRegExeCandidatePaths)) {
-        try { & $regExe import $tmpFile 1>$null 2>$null } catch {}
+        try {
+            $importAttempted = $true
+            & $regExe import $tmpFile 1>$null 2>$null
+            if ($LASTEXITCODE -eq 0) { $importSucceeded = $true }
+        }
+        catch {}
     }
 }
 catch {}
@@ -26733,7 +26914,9 @@ finally {
     Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
 }
 
-return $true
+# The caller re-verifies with existence checks; this return value only reports
+# whether an import was actually attempted and reported success.
+return ($importAttempted -and $importSucceeded)
 }
 
 function Add-WmtRegExeTarget {
@@ -26744,6 +26927,8 @@ param(
     [string]$View
 )
 if ([string]::IsNullOrWhiteSpace($RegPath)) { return }
+if (Test-WmtRegistryHiveRoot -Path $RegPath) { return }
+if (Test-WmtRegistrySharedStoreRoot -Path $RegPath) { return }
 $cleanPath = ([string]$RegPath).Trim()
 $cleanView = if ([string]::IsNullOrWhiteSpace($View)) { "" } else { ([string]$View).Trim() }
 $key = "$cleanPath`0$cleanView"
@@ -26759,6 +26944,7 @@ $targets = [System.Collections.Generic.List[object]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $targets }
 if (Test-WmtRegistryHiveRoot -Path $Path) { return $targets }
+if (Test-WmtRegistrySharedStoreRoot -Path $Path) { return $targets }
 
 $normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
 $normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
@@ -26822,6 +27008,7 @@ if ([string]::IsNullOrWhiteSpace($RegPath)) { return $false }
 # implicit view (reg.exe uses Sysnative there), and any native access failure
 # so the observable result stays identical.
 $path = $RegPath.Trim()
+$nativeExistenceUnknown = $false
 if (-not $path.EndsWith('\')) {
     $separator = $path.IndexOf('\')
     if ($separator -lt 0) {
@@ -26846,20 +27033,9 @@ if (-not $path.EndsWith('\')) {
             '64' { [Microsoft.Win32.RegistryView]::Registry64; break }
             default { [Microsoft.Win32.RegistryView]::Default }
         }
-        $baseKey = $null
-        $key = $null
-        try {
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $registryView)
-            $key = $baseKey.OpenSubKey($subPath, $false)
-            return ($null -ne $key)
-        }
-        catch {
-            # Fall through to the reg.exe query below.
-        }
-        finally {
-            if ($key) { $key.Close() }
-            if ($baseKey) { $baseKey.Close() }
-        }
+        $nativeExistence = Get-WmtRegistryKeyExistenceNative -Hive $hive -View $registryView -SubPath $subPath
+        if ($null -ne $nativeExistence) { return [bool]$nativeExistence }
+        $nativeExistenceUnknown = $true
     }
 }
 
@@ -26875,6 +27051,10 @@ foreach ($regExe in @(Get-WmtRegExeCandidatePaths)) {
     catch {}
 }
 
+# An inconclusive native probe means absence is unproven; the failed reg.exe
+# queries may simply have been access-denied. Keep treating the key as present
+# so deletion is still attempted and a possible failure is reported.
+if ($nativeExistenceUnknown) { return $true }
 return $false
 }
 
@@ -26884,6 +27064,8 @@ param(
     [string]$View
 )
 if ([string]::IsNullOrWhiteSpace($RegPath)) { return $false }
+if (Test-WmtRegistryHiveRoot -Path $RegPath) { return $false }
+if (Test-WmtRegistrySharedStoreRoot -Path $RegPath) { return $false }
 
 $regArgs = @('delete', $RegPath, '/f')
 if ($View -eq '32') { $regArgs += '/reg:32' }
@@ -27056,6 +27238,10 @@ try {
     $normalizedPath = $normalizedPath -replace "^HKEY_USERS\\", "HKU:\"
     if (Test-WmtRegistryHiveRoot -Path $normalizedPath) {
         & $SetDeleteFailure "WMT refused to delete an entire registry hive. A cleanup item must name a key below a hive root."
+        return $false
+    }
+    if (Test-WmtRegistrySharedStoreRoot -Path $normalizedPath) {
+        & $SetDeleteFailure "WMT refused to delete an entire shared registry store (class store or loaded-user root). A cleanup item must name an entry below the store root."
         return $false
     }
     & $AddAttempt "normalized=$normalizedPath"
@@ -27648,6 +27834,10 @@ try {
         $result.Detail = 'Refusing to back up an entire registry hive as a cleanup item.'
         return $result
     }
+    if (Test-WmtRegistrySharedStoreRoot -Path $path) {
+        $result.Detail = 'Refusing to back up an entire shared registry store (class store or loaded-user root) as a cleanup item.'
+        return $result
+    }
 
     $targetValue = if ($ItemObj.PSObject.Properties['ValueName']) { $ItemObj.ValueName } else { $null }
     $type = if ($ItemObj.PSObject.Properties['Type']) { [string]$ItemObj.Type } else { '' }
@@ -27901,9 +28091,13 @@ $functionNames = @(
     "Convert-WmtRegistryPath",
     "Convert-WmtRegistryPathToRegExePath",
     "Test-WmtRegistryHiveRoot",
+    "Test-WmtRegistrySharedStoreRoot",
     "Test-WmtRegistryValueExists",
+    "Get-WmtRegistryValueExistenceNative",
     "Remove-WmtRegistryValueNative",
     "Remove-WmtProtectedBamDamValueNative",
+    "Test-WmtRegistryKeyListedByParentNative",
+    "Get-WmtRegistryKeyExistenceNative",
     "Test-WmtRegistryKeyExistsNative",
     "Remove-WmtRegistryKeyNative",
     "Grant-WmtRegistryKeyFullControlNative",
@@ -28257,9 +28451,16 @@ try {
                 elseif ($item.Type -eq "SetPendingRename") {
                     try {
                         $pendingPairs = [string[]]@($item.NewData)
+                        $pendingExpectedPairs = if ($item.PSObject.Properties["OriginalData"] -and $null -ne $item.OriginalData) {
+                            [string[]]@($item.OriginalData)
+                        }
+                        else {
+                            $null
+                        }
                         $success = [WmtRegistryNative.PendingRenameMultiSz]::WritePairs(
                             [string]$item.ValueName,
-                            $pendingPairs
+                            $pendingPairs,
+                            $pendingExpectedPairs
                         )
                         if (-not $success) {
                             $pendingRenameFailure = "Native REG_MULTI_SZ pair rewrite failed verification or the registry value changed type/state before cleanup."
@@ -28600,40 +28801,8 @@ $bkDir = Join-Path (Get-DataPath) "RegistryBackups"
 if (-not (Test-Path $bkDir)) { New-Item -Path $bkDir -ItemType Directory | Out-Null }
 
 # --- PRIVILEGE BOOSTER ---
-# Only adding the type if it doesn't exist to prevent errors on re-run
-if (-not ([System.Management.Automation.PSTypeName]'Win32.TokenManipulator').Type) {
-    Add-Type -TypeDefinition @"
-    using System;
-    using System.Runtime.InteropServices;
-    namespace Win32 {
-        public class TokenManipulator {
-            [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
-            internal static extern bool AdjustTokenPrivileges(IntPtr htok, bool disall, ref TokPriv1Luid newst, int len, IntPtr prev, IntPtr relen);
-            [DllImport("kernel32.dll", ExactSpelling = true)]
-            internal static extern IntPtr GetCurrentProcess();
-            [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
-            internal static extern bool OpenProcessToken(IntPtr h, int acc, ref IntPtr phtok);
-            [DllImport("advapi32.dll", SetLastError = true)]
-            internal static extern bool LookupPrivilegeValue(string host, string name, ref long pluid);
-            [StructLayout(LayoutKind.Sequential, Pack = 1)]
-            internal struct TokPriv1Luid { public int Count; public long Luid; public int Attr; }
-            internal const int SE_PRIVILEGE_ENABLED = 0x00000002;
-            internal const int TOKEN_ADJUST_PRIVILEGES = 0x00000020;
-            internal const int TOKEN_QUERY = 0x00000008;
-            public static bool EnablePrivilege(string privilege) {
-                try {
-                    IntPtr htok = IntPtr.Zero;
-                    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ref htok)) return false;
-                    TokPriv1Luid tp; tp.Count = 1; tp.Attr = SE_PRIVILEGE_ENABLED; tp.Luid = 0;
-                    if (!LookupPrivilegeValue(null, privilege, ref tp.Luid)) return false;
-                    if (!AdjustTokenPrivileges(htok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
-                    return true;
-                } catch { return false; }
-            }
-        }
-    }
-"@
-}
+# The consolidated WmtNativeStartup type is loaded at startup, so this command
+# only needs to enable the two privileges the export/import path relies on.
 try {
     [WmtNativeStartup.TokenManipulator]::EnablePrivilege("SeTakeOwnershipPrivilege") | Out-Null
     [WmtNativeStartup.TokenManipulator]::EnablePrivilege("SeRestorePrivilege") | Out-Null
@@ -33428,6 +33597,7 @@ if ($Action -eq "DeepClean") {
                                 ValueName  = $valName
                                 Type       = $actionType
                                 NewData    = if ($newData.Count -gt 0) { $newData } else { $null }
+                                OriginalData = [string[]]$lines
                                 SafeToFix  = $false
                                 Risk       = "Medium"
                                 Confidence = "Medium"
@@ -33696,6 +33866,7 @@ if ($Action -eq "DeepClean") {
                                 Risk         = if ($first.PSObject.Properties["Risk"]) { [string]$first.Risk } else { "Medium" }
                                 Confidence   = if ($first.PSObject.Properties["Confidence"]) { [string]$first.Confidence } else { "High" }
                                 Details      = "$($first.Details) $suffix Samples: $sampleText"
+                                OriginalData = if ($first.PSObject.Properties["OriginalData"]) { $first.OriginalData } else { $null }
                                 _ConsolidatedFrom = $items
                             })
                         } else {

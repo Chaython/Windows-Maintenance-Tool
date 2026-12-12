@@ -81,6 +81,7 @@ jobs:
               'Convert-WmtRegistryPath',
               'Convert-WmtRegistryPathToRegExePath',
               'Test-WmtRegistryHiveRoot',
+              'Test-WmtRegistrySharedStoreRoot',
               'Get-WmtRegExeCandidatePaths',
               'Get-WmtTrustedRegExePath',
               'ConvertTo-WmtComClassParentPath',
@@ -98,8 +99,11 @@ jobs:
               'Get-WmtRegistryKeyRegFileText',
               'Get-WmtRegistryKeyRegFileTextViaRegExe',
               'Test-WmtRegistryValueExists',
+              'Get-WmtRegistryValueExistenceNative',
               'Remove-WmtRegistryValueNative',
               'Set-WmtRegistryValueNative',
+              'Test-WmtRegistryKeyListedByParentNative',
+              'Get-WmtRegistryKeyExistenceNative',
               'Test-WmtRegistryKeyExistsNative',
               'Remove-WmtRegistryKeyNative',
               'Grant-WmtRegistryKeyFullControlNative',
@@ -652,9 +656,45 @@ jobs:
                   Assert-True (-not (Test-WmtRegistryHiveRoot -Path $childPath)) "A non-root registry path was rejected as a hive root: $childPath"
               }
 
+              # Shared class stores and loaded-user roots are not hive roots, but
+              # deleting one recursively would still wipe every registration in
+              # the store. Only the exact store root is refused.
+              foreach ($sharedRoot in @(
+                      'HKLM:\SOFTWARE\Classes',
+                      'hklm:\software\classes\',
+                      'HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WOW6432Node',
+                      'HKLM:\SOFTWARE\WOW6432Node\Classes',
+                      'HKCR:\WOW6432Node',
+                      'HKCU:\Software\Classes',
+                      'HKEY_CURRENT_USER\Software\Classes\WOW6432Node',
+                      'HKU:\S-1-5-21-1-2-3-1001',
+                      'HKU:\S-1-5-21-1-2-3-1001\Software\Classes',
+                      'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes'
+                  )) {
+                  Assert-True (Test-WmtRegistrySharedStoreRoot -Path $sharedRoot) "A shared registry store root was not recognized: $sharedRoot"
+              }
+              foreach ($storeChild in @(
+                      'HKLM:\SOFTWARE',
+                      'HKLM:\SOFTWARE\Classes\CLSID',
+                      'HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\{00000000-0000-0000-0000-000000000000}',
+                      'HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID',
+                      'HKCR:\WOW6432Node\CLSID',
+                      'HKCU:\Software\Classes\WMT_Test',
+                      'HKCU:\Software\Classes\WOW6432Node\WMT_Test',
+                      'HKU:\S-1-5-21-1-2-3-1001\Software\Classes\WMT_Test',
+                      'HKU:\S-1-5-21-1-2-3-1001\Software\Microsoft',
+                      ''
+                  )) {
+                  Assert-True (-not (Test-WmtRegistrySharedStoreRoot -Path $storeChild)) "A normal registry entry was rejected as a shared store root: $storeChild"
+              }
+
               Assert-Equal 0 (@(ConvertTo-WmtRegistryDeleteTargetSet -Path 'HKLM:\').Count) 'A hive root expanded into native delete targets.'
               Assert-Equal 0 (@(ConvertTo-WmtRegExeKeyDeleteTargets -Path 'HKCU:\').Count) 'A hive root expanded into reg.exe delete targets.'
               Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKLM:\').Count) 'A hive root expanded into backup targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryDeleteTargetSet -Path 'HKLM:\SOFTWARE\Classes').Count) 'A shared class store expanded into native delete targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegExeKeyDeleteTargets -Path 'HKCU:\Software\Classes').Count) 'A shared class store expanded into reg.exe delete targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKCR:\WOW6432Node').Count) 'A shared class store expanded into backup targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKU:\S-1-5-21-1-2-3-1001').Count) 'A loaded-user root expanded into backup targets.'
 
               $backupFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_HiveRootBackup_{0}.reg" -f ([guid]::NewGuid().ToString('N')))
               try {
@@ -669,14 +709,25 @@ jobs:
 
               $removeForcedText = Get-ProductionFunctionText -Name 'Remove-RegKeyForced'
               Assert-True ($removeForcedText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $normalizedPath')) 'Remove-RegKeyForced no longer rejects hive-root targets.'
+              Assert-True ($removeForcedText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $normalizedPath')) 'Remove-RegKeyForced no longer rejects shared store roots.'
               $deleteTargetsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegistryDeleteTargetSet'
               Assert-True ($deleteTargetsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The native delete-target expander no longer rejects hive roots.'
+              Assert-True ($deleteTargetsText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $Path')) 'The native delete-target expander no longer rejects shared store roots.'
               $regTargetsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegExeKeyDeleteTargets'
               Assert-True ($regTargetsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The reg.exe delete-target expander no longer rejects hive roots.'
+              Assert-True ($regTargetsText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $Path')) 'The reg.exe delete-target expander no longer rejects shared store roots.'
+              $regAddText = Get-ProductionFunctionText -Name 'Add-WmtRegExeTarget'
+              Assert-True ($regAddText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $RegPath')) 'The reg.exe target adder no longer rejects shared store roots.'
               $backupPathsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegistryBackupPaths'
               Assert-True ($backupPathsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The backup-target expander no longer rejects hive roots.'
+              Assert-True ($backupPathsText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $Path')) 'The backup-target expander no longer rejects shared store roots.'
+              $backupRegKeyText = Get-ProductionFunctionText -Name 'Backup-RegKey'
+              Assert-True ($backupRegKeyText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $path')) 'Backup-RegKey no longer rejects shared store roots.'
               $cleanerMlWinregText = Get-ProductionFunctionText -Name 'Invoke-CleanerMlWinreg'
               Assert-True ($cleanerMlWinregText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $regPath')) 'CleanerML winreg actions no longer refuse hive roots.'
+              Assert-True ($cleanerMlWinregText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $regPath')) 'CleanerML winreg actions no longer refuse shared store roots.'
+              Assert-True ($cleanerMlWinregText -match [regex]::Escape("-replace '/', '\'")) 'CleanerML registry paths no longer normalize forward slashes to one separator.'
+              Assert-True ($cleanerMlWinregText -notmatch [regex]::Escape("-replace '/', '\\'")) 'CleanerML registry paths still double the separator when normalizing forward slashes.'
 
               # Manual HKLM export/restore run elevated. They must not resolve
               # reg.exe through PATH or run in the redirected 32-bit view.
@@ -700,6 +751,97 @@ jobs:
                   Assert-True (Test-Path -LiteralPath ([string]$regExeCandidate) -PathType Leaf) 'A reg.exe candidate does not exist.'
               }
               Assert-True ($source -notmatch [regex]::Escape("`$candidates += 'reg.exe'")) 'The reg.exe candidate list still falls back to PATH.'
+          }
+
+          function Test-ProtectedKeyExistenceDetection {
+              # An ACL-protected key must never look absent. Otherwise the delete
+              # helper can report success while the key is still present, and a
+              # cleanup item is dropped from the remaining-target report.
+              $suffix = [guid]::NewGuid().ToString('N')
+              $parentSubPath = "Software\WMT_AclRegression_$suffix"
+              $protectedSubPath = "$parentSubPath\Protected"
+              $missingSubPath = "$parentSubPath\Absent_$suffix"
+              $parent = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($parentSubPath)
+              $child = $parent.CreateSubKey('Protected')
+              $child.SetValue('Probe', 'value')
+              $parent.SetValue('ReadableValue', 'ok')
+
+              Assert-Equal $true (Get-WmtRegistryValueExistenceNative -Path "HKCU:\$parentSubPath" -ValueName 'ReadableValue') 'A readable existing value was not reported present.'
+              Assert-Equal $false (Get-WmtRegistryValueExistenceNative -Path "HKCU:\$parentSubPath" -ValueName 'MissingValue') 'A missing value on a readable key was not reported absent.'
+              Assert-True (-not (Test-WmtRegistryValueExists -Path "HKCU:\$parentSubPath" -ValueName 'MissingValue')) 'A missing value on a readable key was reported present.'
+              Assert-True (Remove-WmtRegistryValueNative -Path "HKCU:\$parentSubPath" -ValueName 'MissingValue') 'Removing an already-absent value was not reported as success.'
+
+              $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+              $childDenyRule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                  $identity,
+                  [System.Security.AccessControl.RegistryRights]::ReadKey,
+                  [System.Security.AccessControl.InheritanceFlags]::None,
+                  [System.Security.AccessControl.PropagationFlags]::None,
+                  [System.Security.AccessControl.AccessControlType]::Deny
+              )
+              $childSecurity = $child.GetAccessControl()
+              $childSecurity.AddAccessRule($childDenyRule)
+              $child.SetAccessControl($childSecurity)
+
+              $parentDenyRule = $null
+              $parentSecurity = $null
+              $childFullDenyRule = $null
+              try {
+                  Assert-Equal $true (Get-WmtRegistryKeyExistenceNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $protectedSubPath) 'A protected existing key was not reported present via parent enumeration.'
+                  Assert-True (Test-WmtRegistryKeyExistsNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $protectedSubPath) 'The existence wrapper treated a protected key as absent.'
+                  Assert-Equal $false (Remove-WmtRegistryKeyNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $protectedSubPath) 'An ACL-protected key deletion reported success without removing the key.'
+                  Assert-True (Test-WmtRegExeKeyExists -RegPath "HKEY_CURRENT_USER\$protectedSubPath" -View '') 'The reg.exe existence check treated a protected key as absent.'
+
+                  Assert-Equal $false (Get-WmtRegistryKeyExistenceNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $missingSubPath) 'A definitively missing key was not reported absent.'
+                  Assert-True (-not (Test-WmtRegistryKeyExistsNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $missingSubPath)) 'A definitively missing key was reported present.'
+                  Assert-True (Remove-WmtRegistryKeyNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $missingSubPath) 'Removing an already-absent key was not reported as success.'
+
+                  # Make even the parent unreadable: existence is now unknown and
+                  # must be treated conservatively rather than as a deletion.
+                  $parentSecurity = $parent.GetAccessControl()
+                  $parentDenyRule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                      $identity,
+                      [System.Security.AccessControl.RegistryRights]::ReadKey,
+                      [System.Security.AccessControl.InheritanceFlags]::None,
+                      [System.Security.AccessControl.PropagationFlags]::None,
+                      [System.Security.AccessControl.AccessControlType]::Deny
+                  )
+                  $parentSecurity.AddAccessRule($parentDenyRule)
+                  $parent.SetAccessControl($parentSecurity)
+
+                  Assert-Equal $null (Get-WmtRegistryKeyExistenceNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $protectedSubPath) 'An unreadable parent and child did not produce an indeterminate existence result.'
+                  Assert-True (Test-WmtRegistryKeyExistsNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $protectedSubPath) 'An indeterminate key was treated as absent by the existence wrapper.'
+                  Assert-Equal $false (Remove-WmtRegistryKeyNative -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $protectedSubPath) 'An indeterminate key deletion reported success.'
+
+                  # Deny every right on the child: the key and its value still
+                  # exist, but neither reading nor deleting them can succeed.
+                  $childFullDenyRule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                      $identity,
+                      [System.Security.AccessControl.RegistryRights]::FullControl,
+                      [System.Security.AccessControl.InheritanceFlags]::None,
+                      [System.Security.AccessControl.PropagationFlags]::None,
+                      [System.Security.AccessControl.AccessControlType]::Deny
+                  )
+                  $childSecurity.AddAccessRule($childFullDenyRule)
+                  $child.SetAccessControl($childSecurity)
+
+                  Assert-Equal $null (Get-WmtRegistryValueExistenceNative -Path "HKCU:\$protectedSubPath" -ValueName 'Probe') 'An unreadable key did not produce an indeterminate value existence result.'
+                  Assert-True (Test-WmtRegistryValueExists -Path "HKCU:\$protectedSubPath" -ValueName 'Probe') 'A value inside an unreadable key was treated as absent.'
+                  Assert-Equal $false (Remove-WmtRegistryValueNative -Path "HKCU:\$protectedSubPath" -ValueName 'Probe') 'A value deletion inside an unreadable key reported success.'
+                  Assert-Equal $false (Remove-WmtRegistryValueRegExe -Path "HKCU:\$protectedSubPath" -ValueName 'Probe') 'The reg.exe value deletion reported success for an unreadable key.'
+              }
+              finally {
+                  if ($parentDenyRule -and $parentSecurity) {
+                      $parentSecurity.RemoveAccessRuleSpecific($parentDenyRule)
+                      $parent.SetAccessControl($parentSecurity)
+                  }
+                  if ($childFullDenyRule) { $childSecurity.RemoveAccessRuleSpecific($childFullDenyRule) }
+                  $childSecurity.RemoveAccessRuleSpecific($childDenyRule)
+                  $child.SetAccessControl($childSecurity)
+                  $child.Close()
+                  $parent.Close()
+                  [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($parentSubPath, $false)
+              }
           }
 
           function Test-PendingRenamePairEncoding {
@@ -728,6 +870,14 @@ jobs:
 
               Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('odd-source', 'x', 'unpaired'))) 'An unpaired pending-rename list was accepted.'
               Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('', 'empty-source'))) 'An empty pending-rename source was accepted.'
+
+              # A rewrite must refuse to run when the current pairs no longer
+              # match the scan-time list; otherwise a new Windows Update or
+              # installer operation added between scan and cleanup is discarded.
+              Assert-True ($pendingClassSource -match 'expectedCurrentPairs') 'The pending-rename writer no longer compares the current pairs with the scan-time list.'
+              Assert-True ($pendingClassSource -match [regex]::Escape('WritePairs(string valueName, string[] pairs, string[] expectedCurrentPairs)')) 'The pending-rename writer lost its expected-current-pairs overload.'
+              Assert-True ($source -match [regex]::Escape('OriginalData = [string[]]$lines')) 'The pending-rename finding no longer stores the scan-time pair list.'
+              Assert-True ($source -match [regex]::Escape('$pendingExpectedPairs')) 'The cleanup worker no longer passes the scan-time pair list to the pending-rename writer.'
           }
 
           function Test-RestorePointVerification {
@@ -1098,6 +1248,7 @@ jobs:
               Test-WorkerHelperInjection
               Test-RegExeDeleteFallbackSafety
               Test-HiveRootAndRegExeGuards
+              Test-ProtectedKeyExistenceDetection
               Test-PendingRenamePairEncoding
               Test-RestorePointVerification
 
