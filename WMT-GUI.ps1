@@ -26370,11 +26370,12 @@ if (-not [string]::IsNullOrWhiteSpace($windir)) {
     $candidates += (Join-Path $windir 'System32\reg.exe')
     $candidates += (Join-Path $windir 'SysWOW64\reg.exe')
 }
-$candidates += 'reg.exe'
+# Never add a bare 'reg.exe'. WMT can run elevated, and PATH must not decide
+# which executable an elevated cleanup or backup runs.
 
 foreach ($candidate in $candidates) {
     if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-    if ($candidate -ne 'reg.exe' -and -not (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue)) { continue }
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue)) { continue }
     if ($seen.Add($candidate)) { [void]$paths.Add($candidate) }
 }
 

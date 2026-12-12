@@ -686,6 +686,15 @@ jobs:
               Assert-True ([System.IO.Path]::IsPathRooted([string]$trustedRegExe)) 'The trusted reg.exe path is not rooted.'
               Assert-Equal 'reg.exe' ([System.IO.Path]::GetFileName([string]$trustedRegExe)) 'The trusted reg.exe path does not name reg.exe.'
               Assert-True (Test-Path -LiteralPath ([string]$trustedRegExe) -PathType Leaf) 'The trusted reg.exe path does not exist.'
+
+              $regExeCandidates = @(Get-WmtRegExeCandidatePaths)
+              Assert-True ($regExeCandidates.Count -ge 1) 'No system reg.exe candidate was found in the test environment.'
+              foreach ($regExeCandidate in $regExeCandidates) {
+                  Assert-True ([System.IO.Path]::IsPathRooted([string]$regExeCandidate)) 'A PATH-resolved reg.exe candidate was returned.'
+                  Assert-Equal 'reg.exe' ([System.IO.Path]::GetFileName([string]$regExeCandidate)) 'A reg.exe candidate does not name reg.exe.'
+                  Assert-True (Test-Path -LiteralPath ([string]$regExeCandidate) -PathType Leaf) 'A reg.exe candidate does not exist.'
+              }
+              Assert-True ($source -notmatch [regex]::Escape("`$candidates += 'reg.exe'")) 'The reg.exe candidate list still falls back to PATH.'
           }
 
           function Test-PendingRenamePairEncoding {
