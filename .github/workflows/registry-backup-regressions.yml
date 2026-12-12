@@ -80,7 +80,9 @@ jobs:
           $requiredFunctions = @(
               'Convert-WmtRegistryPath',
               'Convert-WmtRegistryPathToRegExePath',
+              'Test-WmtRegistryHiveRoot',
               'Get-WmtRegExeCandidatePaths',
+              'Get-WmtTrustedRegExePath',
               'ConvertTo-WmtComClassParentPath',
               'ConvertTo-WmtComClassServerSubPath',
               'Get-WmtRestorePointSnapshot',
@@ -572,6 +574,16 @@ jobs:
               Assert-True ($source -match [regex]::Escape('Registry cleanup requires a 64-bit WMT process on 64-bit Windows')) 'Registry cleanup no longer fails closed in a 32-bit process.'
               Assert-True ($source -match [regex]::Escape('DeepClean_Backup_{0}_{1}.reg')) 'The consolidated backup filename no longer includes a per-run token.'
               Assert-True ($source -match [regex]::Escape('DeepClean_Skipped_{0}_{1}.log')) 'The skipped log filename no longer includes a per-run token.'
+              Assert-True ($source -match [regex]::Escape('restorePointCreateTimeoutSeconds')) 'The standalone restore-point worker polling has no timeout.'
+              $timeoutMatch = [regex]::Match($source, '\$restorePointCreateTimeoutSeconds\s*=\s*(?<Seconds>\d+)')
+              Assert-True $timeoutMatch.Success 'The restore-point worker timeout is not a fixed number of seconds.'
+              if ($timeoutMatch.Success) {
+                  $timeoutSeconds = [int]$timeoutMatch.Groups['Seconds'].Value
+                  Assert-True ($timeoutSeconds -ge 60 -and $timeoutSeconds -le 7200) 'The restore-point worker timeout is outside a sane range.'
+              }
+              Assert-True ($source -match [regex]::Escape('$process.Kill()')) 'The restore-point timeout does not stop the hung worker.'
+              Assert-True ($source -match [regex]::Escape('did not finish within')) 'The restore-point timeout is not reported to the user.'
+              Assert-True ($source -match [regex]::Escape('Progress before the failure:')) 'The cleanup failure dialog no longer shows the retained backup path.'
 
               $removeForcedText = Get-ProductionFunctionText -Name 'Remove-RegKeyForced'
               foreach ($classAlias in @('Classes\\WOW6432Node', 'WOW6432Node\\Classes')) {
@@ -605,6 +617,75 @@ jobs:
               Assert-True ($script:DeleteImportFileContent -match [regex]::Escape("[-$safePath]")) 'The safe class target was not written to the delete-import file.'
               Assert-True ($script:DeleteImportFileContent -notmatch 'ShouldNotBeDeleted') 'An unsafe key name injected an extra deletion line into the delete-import file.'
               Assert-True ($script:DeleteImportFileContent -notmatch 'Bad\tName') 'A key name containing a tab was written to the delete-import file.'
+          }
+
+          function Test-HiveRootAndRegExeGuards {
+              # A hive root is not a cleanup target. Deleting or exporting one
+              # recursively would affect an entire hive, so every expansion and
+              # the key-delete path must reject it before touching the registry.
+              foreach ($rootPath in @(
+                      'HKLM:\',
+                      'hklm:',
+                      'HKEY_LOCAL_MACHINE',
+                      'HKEY_LOCAL_MACHINE\',
+                      'HKCU:\',
+                      'HKEY_CURRENT_USER\',
+                      'HKCR:\',
+                      'HKEY_CLASSES_ROOT',
+                      'HKU:\',
+                      'HKEY_USERS\',
+                      'Registry::HKEY_LOCAL_MACHINE\'
+                  )) {
+                  Assert-True (Test-WmtRegistryHiveRoot -Path $rootPath) "Hive root was not recognized: $rootPath"
+              }
+              foreach ($childPath in @(
+                      'HKLM:\SOFTWARE',
+                      'HKCU:\Software\WMT_Test',
+                      'HKCR:\CLSID',
+                      'HKU:\S-1-5-21-1-2-3-1001',
+                      'HKEY_LOCAL_MACHINE\SOFTWARE\Classes',
+                      ''
+                  )) {
+                  Assert-True (-not (Test-WmtRegistryHiveRoot -Path $childPath)) "A non-root registry path was rejected as a hive root: $childPath"
+              }
+
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryDeleteTargetSet -Path 'HKLM:\').Count) 'A hive root expanded into native delete targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegExeKeyDeleteTargets -Path 'HKCU:\').Count) 'A hive root expanded into reg.exe delete targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKLM:\').Count) 'A hive root expanded into backup targets.'
+
+              $backupFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_HiveRootBackup_{0}.reg" -f ([guid]::NewGuid().ToString('N')))
+              try {
+                  $rootBackup = Backup-RegKey -ItemObj ([pscustomobject]@{ RegPath = 'HKLM:\'; ValueName = ''; Type = 'Key' }) -FilePath $backupFile
+                  Assert-True (-not [bool]$rootBackup.Success) 'A hive root was accepted as a backup item.'
+                  Assert-True (-not [bool]$rootBackup.Written) 'A hive-root backup reported a written file.'
+                  Assert-True (-not (Test-Path -LiteralPath $backupFile -PathType Leaf)) 'A hive-root backup created a file.'
+              }
+              finally {
+                  Remove-Item -LiteralPath $backupFile -Force -ErrorAction SilentlyContinue
+              }
+
+              $removeForcedText = Get-ProductionFunctionText -Name 'Remove-RegKeyForced'
+              Assert-True ($removeForcedText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $normalizedPath')) 'Remove-RegKeyForced no longer rejects hive-root targets.'
+              $deleteTargetsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegistryDeleteTargetSet'
+              Assert-True ($deleteTargetsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The native delete-target expander no longer rejects hive roots.'
+              $regTargetsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegExeKeyDeleteTargets'
+              Assert-True ($regTargetsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The reg.exe delete-target expander no longer rejects hive roots.'
+              $backupPathsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegistryBackupPaths'
+              Assert-True ($backupPathsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The backup-target expander no longer rejects hive roots.'
+
+              # Manual HKLM export/restore run elevated. They must not resolve
+              # reg.exe through PATH or run in the redirected 32-bit view.
+              $registryTaskText = Get-ProductionFunctionText -Name 'Invoke-RegistryTask'
+              Assert-True ($registryTaskText -match [regex]::Escape('Get-WmtTrustedRegExePath')) 'Manual registry backup/restore no longer resolves the system reg.exe.'
+              Assert-True ($registryTaskText -notmatch [regex]::Escape('& reg.exe ')) 'Manual registry backup/restore still invokes reg.exe through PATH.'
+              Assert-True ($registryTaskText -match [regex]::Escape('HKLM_Backup_{0}_{1}.reg')) 'The manual HKLM export filename is no longer collision-proof.'
+              Assert-True ($registryTaskText -match [regex]::Escape('[Environment]::Is64BitProcess')) 'Manual registry backup/restore no longer guards against the 32-bit registry view.'
+
+              $trustedRegExe = Get-WmtTrustedRegExePath
+              Assert-True (-not [string]::IsNullOrWhiteSpace([string]$trustedRegExe)) 'The system reg.exe could not be resolved in the test environment.'
+              Assert-True ([System.IO.Path]::IsPathRooted([string]$trustedRegExe)) 'The trusted reg.exe path is not rooted.'
+              Assert-Equal 'reg.exe' ([System.IO.Path]::GetFileName([string]$trustedRegExe)) 'The trusted reg.exe path does not name reg.exe.'
+              Assert-True (Test-Path -LiteralPath ([string]$trustedRegExe) -PathType Leaf) 'The trusted reg.exe path does not exist.'
           }
 
           function Test-PendingRenamePairEncoding {
@@ -1002,6 +1083,7 @@ jobs:
               Test-UpdateBackupOrdering
               Test-WorkerHelperInjection
               Test-RegExeDeleteFallbackSafety
+              Test-HiveRootAndRegExeGuards
               Test-PendingRenamePairEncoding
               Test-RestorePointVerification
 
@@ -1591,6 +1673,50 @@ jobs:
               Assert-True ($failedChangeBackupText -match '"FailedDelete"=') 'The retained backup is missing the value involved in the failed change.'
               Assert-True ($failedChange.LogText -match 'Failed to remove:') 'The worker did not log the failed change.'
               Assert-True ($null -ne (Get-ItemProperty -LiteralPath $failedChangeRoot -Name 'FailedDelete' -ErrorAction SilentlyContinue)) 'The simulated failed delete unexpectedly removed the value.'
+
+              # An unexpected exception outside the per-item handling used to
+              # leave Result null, which hid the retained consolidated backup
+              # from the failure dialog.
+              function Invoke-TestWorkerUnexpectedErrorKeepsBackup {
+                  param([string]$UnexpectedRoot)
+                  function Remove-RegKeyForced {
+                      param($Path, $IsKey, $ValName)
+                      throw 'simulated unexpected cleanup failure'
+                  }
+
+                  New-Item -Path $UnexpectedRoot -Force | Out-Null
+                  Set-ItemProperty -LiteralPath $UnexpectedRoot -Name 'UnexpectedError' -Value 'keep me'
+
+                  $backupDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_WorkerUnexpected_{0}" -f ([guid]::NewGuid().ToString('N')))
+                  New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+                  $sync = [hashtable]::Synchronized(@{
+                          Logs        = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+                          Status      = 'Starting registry cleanup...'
+                          Progress    = 0
+                          IsCompleted = $false
+                          Error       = $null
+                          Result      = $null
+                      })
+                  $CleanupSync = $sync
+                  $CleanupItems = @(New-TestCleanupItem -RegPath $UnexpectedRoot -ValueName 'UnexpectedError' -Type 'Value')
+                  $CleanupBackupDirectory = $backupDirectory
+                  $CleanupRestorePoint = $false
+                  $worker = Get-CleanupWorkerScriptBlock
+                  & $worker
+                  return [pscustomobject]@{ Sync = $sync; Directory = $backupDirectory }
+              }
+
+              $unexpectedRoot = Join-Path $workerBase 'UnexpectedError'
+              $unexpected = Invoke-TestWorkerUnexpectedErrorKeepsBackup -UnexpectedRoot $unexpectedRoot
+              [void]$workerBackupDirectories.Add($unexpected.Directory)
+              Assert-True ($unexpected.Sync.Error -match 'simulated unexpected cleanup failure') 'An unexpected worker failure was not reported.'
+              Assert-True ($null -ne $unexpected.Sync.Result) 'An unexpected worker failure did not populate a partial result.'
+              Assert-Equal 1 ([int]$unexpected.Sync.Result.BackupCount) 'The partial result lost the consolidated backup count.'
+              Assert-True (-not [string]::IsNullOrWhiteSpace([string]$unexpected.Sync.Result.BackupFile)) 'The partial result lost the consolidated backup path.'
+              Assert-True (Test-Path -LiteralPath ([string]$unexpected.Sync.Result.BackupFile) -PathType Leaf) 'The retained consolidated backup file does not exist.'
+              $unexpectedBackupText = Get-Content -LiteralPath ([string]$unexpected.Sync.Result.BackupFile) -Raw -Encoding Unicode
+              Assert-True ($unexpectedBackupText -match '"UnexpectedError"=') 'The retained consolidated backup is missing the unexpected-error item.'
+              Assert-Equal 0 ([int]$unexpected.Sync.Result.Fixed) 'The partial result reported a change that never completed.'
 
               Write-Host ("PASS: {0} registry backup assertions." -f $script:Assertions)
               Write-Host 'All registry backup regressions passed.'

@@ -25554,6 +25554,21 @@ $normalized = $normalized -replace "^HKU:?\\", "HKEY_USERS\"
 return $normalized
 }
 
+function Test-WmtRegistryHiveRoot {
+param([string]$Path)
+if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+
+# A hive root is never a valid cleanup target. Removing it recursively (or
+# exporting it) would affect the whole hive instead of a selected entry.
+$normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
+$normalized = $normalized -replace '^(?i)HKEY_LOCAL_MACHINE\\?', 'HKLM:\'
+$normalized = $normalized -replace '^(?i)HKEY_CURRENT_USER\\?', 'HKCU:\'
+$normalized = $normalized -replace '^(?i)HKEY_CLASSES_ROOT\\?', 'HKCR:\'
+$normalized = $normalized -replace '^(?i)HKEY_USERS\\?', 'HKU:\'
+$normalized = $normalized.TrimEnd('\')
+return ($normalized -match '^(?i)(?:HKLM|HKCU|HKCR|HKU):?$')
+}
+
 function Test-WmtRegistryValueExists {
 param(
     [string]$Path,
@@ -25902,6 +25917,7 @@ param([string]$Path)
 $targets = [System.Collections.Generic.List[object]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $targets }
+if (Test-WmtRegistryHiveRoot -Path $Path) { return $targets }
 
 $normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
 $normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
@@ -26371,6 +26387,17 @@ if ($paths.Count -gt 1) { $paths.RemoveRange(1, $paths.Count - 1) }
 return @($paths)
 }
 
+function Get-WmtTrustedRegExePath {
+# Backup and restore run elevated. Never resolve reg.exe through PATH there:
+# another executable earlier on PATH could run with WMT's privileges, and in a
+# 32-bit host it could also target the redirected registry view.
+foreach ($candidate in @(Get-WmtRegExeCandidatePaths)) {
+    if ([string]::IsNullOrWhiteSpace([string]$candidate) -or [string]$candidate -eq 'reg.exe') { continue }
+    if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue) { return [string]$candidate }
+}
+return $null
+}
+
 function Get-WmtRestorePointSnapshot {
 $errors = [System.Collections.Generic.List[string]]::new()
 
@@ -26579,6 +26606,7 @@ param([string]$Path)
 $paths = [System.Collections.Generic.List[string]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $paths }
+if (Test-WmtRegistryHiveRoot -Path $Path) { return $paths }
 
 $addPath = {
     param([string]$Candidate)
@@ -26724,6 +26752,7 @@ param([string]$Path)
 $targets = [System.Collections.Generic.List[object]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $targets }
+if (Test-WmtRegistryHiveRoot -Path $Path) { return $targets }
 
 $normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
 $normalized = $normalized -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\'
@@ -27019,6 +27048,10 @@ try {
     $normalizedPath = $normalizedPath -replace "^HKEY_LOCAL_MACHINE\\", "HKLM:\"
     $normalizedPath = $normalizedPath -replace "^HKEY_CURRENT_USER\\", "HKCU:\"
     $normalizedPath = $normalizedPath -replace "^HKEY_USERS\\", "HKU:\"
+    if (Test-WmtRegistryHiveRoot -Path $normalizedPath) {
+        & $SetDeleteFailure "WMT refused to delete an entire registry hive. A cleanup item must name a key below a hive root."
+        return $false
+    }
     & $AddAttempt "normalized=$normalizedPath"
 
     if (-not $IsKey) {
@@ -27543,7 +27576,13 @@ if ([string]::IsNullOrWhiteSpace($regKeyPath)) {
 $tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_RegBackup_{0}.reg" -f ([guid]::NewGuid().ToString('N')))
 try {
     $regExePath = @(Get-WmtRegExeCandidatePaths) | Select-Object -First 1
-    if ([string]::IsNullOrWhiteSpace([string]$regExePath)) { $regExePath = 'reg.exe' }
+    if ([string]::IsNullOrWhiteSpace([string]$regExePath) -or [string]$regExePath -eq 'reg.exe') {
+        # Falling back to PATH here would let a planted reg.exe run inside an
+        # elevated cleanup. Fail the backup instead; the caller leaves the item
+        # unchanged when a backup cannot be produced.
+        $result.Detail = 'The Windows system reg.exe could not be located for a fallback backup.'
+        return $result
+    }
 
     $oldErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -27597,6 +27636,10 @@ try {
     $path = [string]$ItemObj.RegPath
     if ([string]::IsNullOrWhiteSpace($path)) {
         $result.Detail = 'Registry path was blank.'
+        return $result
+    }
+    if (Test-WmtRegistryHiveRoot -Path $path) {
+        $result.Detail = 'Refusing to back up an entire registry hive as a cleanup item.'
         return $result
     }
 
@@ -27851,6 +27894,7 @@ $cleanupSync = [hashtable]::Synchronized(@{
 $functionNames = @(
     "Convert-WmtRegistryPath",
     "Convert-WmtRegistryPathToRegExePath",
+    "Test-WmtRegistryHiveRoot",
     "Test-WmtRegistryValueExists",
     "Remove-WmtRegistryValueNative",
     "Remove-WmtProtectedBamDamValueNative",
@@ -27932,6 +27976,16 @@ try {
             try { [void]$CleanupSync.Logs.Add($Message) } catch {}
         }
 
+        # Initialize the summary state outside the guarded block so an unexpected
+        # failure can still surface whatever backup was retained before it.
+        $fixed = 0
+        $skipped = 0
+        $backupAppendFailures = 0
+        $bkFile = $null
+        $skipLogFile = $null
+        $backupState = [pscustomobject]@{ Created = $false; Count = 0 }
+        $skipLogState = [pscustomobject]@{ Created = $false }
+
         try {
             if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
                 throw "Registry cleanup requires a 64-bit WMT process on 64-bit Windows, so registry views cannot target the wrong class store. Launch the 64-bit WindowsMaintenanceTool.exe, or run the script with %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe."
@@ -27983,12 +28037,7 @@ try {
             $runToken = [guid]::NewGuid().ToString("N").Substring(0, 8)
             $bkFile = Join-Path $CleanupBackupDirectory ("DeepClean_Backup_{0}_{1}.reg" -f $timestamp, $runToken)
             $skipLogFile = Join-Path $CleanupBackupDirectory ("DeepClean_Skipped_{0}_{1}.log" -f $timestamp, $runToken)
-            $fixed = 0
-            $skipped = 0
-            $backupAppendFailures = 0
             $backedUpKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            $backupState = [pscustomobject]@{ Created = $false; Count = 0 }
-            $skipLogState = [pscustomobject]@{ Created = $false }
 
             $ensureSkippedRegistryLog = {
                 try {
@@ -28300,6 +28349,19 @@ try {
         }
         catch {
             $CleanupSync.Error = $_.Exception.Message
+            try {
+                # Preserve the partial summary and, most importantly, the
+                # consolidated backup path captured before the failure.
+                $CleanupSync.Result = [pscustomobject]@{
+                    Fixed                = [int]$fixed
+                    Skipped              = [int]$skipped
+                    BackupFile           = if ($backupState.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$bkFile) -and (Test-Path -LiteralPath $bkFile -PathType Leaf -ErrorAction SilentlyContinue)) { $bkFile } else { $null }
+                    SkippedLogFile       = if ($skipLogState.Created -and -not [string]::IsNullOrWhiteSpace([string]$skipLogFile) -and (Test-Path -LiteralPath $skipLogFile -PathType Leaf -ErrorAction SilentlyContinue)) { $skipLogFile } else { $null }
+                    BackupCount          = [int]$backupState.Count
+                    BackupAppendFailures = [int]$backupAppendFailures
+                }
+            }
+            catch {}
             try { [void]$CleanupSync.Logs.Add("Registry cleanup background worker failed: $($_.Exception.Message)") } catch {}
         }
         finally {
@@ -28384,8 +28446,24 @@ $cleanupTimer.Add_Tick({
             try { if ($progressWindow) { $progressWindow.Close() } } catch {}
 
             if ($cleanupSync.Error) {
+                $failureMsg = "Registry cleanup failed:`n$($cleanupSync.Error)"
+                $partialResult = $cleanupSync.Result
+                if ($null -ne $partialResult) {
+                    $failureMsg += "`n`nProgress before the failure:"
+                    $failureMsg += "`nFixed: $([int]$partialResult.Fixed) item(s)"
+                    $failureMsg += "`nSkipped: $([int]$partialResult.Skipped) item(s)"
+                    if (-not [string]::IsNullOrWhiteSpace([string]$partialResult.BackupFile)) {
+                        $failureMsg += "`n`nBackup: $($partialResult.BackupFile)"
+                    }
+                    elseif ([int]$partialResult.BackupCount -gt 0) {
+                        $failureMsg += "`n`nBackup: the consolidated backup file is no longer available; see the skipped log for details."
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace([string]$partialResult.SkippedLogFile)) {
+                        $failureMsg += "`nSkipped log: $($partialResult.SkippedLogFile)"
+                    }
+                }
                 Write-GuiLog "Registry cleanup background worker error: $($cleanupSync.Error)"
-                Show-WmtMessageBox -Message "Registry cleanup failed:`n$($cleanupSync.Error)" -Title "Registry Cleaner" -Image Error | Out-Null
+                Show-WmtMessageBox -Message $failureMsg -Title "Registry Cleaner" -Image Error | Out-Null
                 return
             }
 
@@ -28507,6 +28585,11 @@ return [string]$dialog.Tag
 function Invoke-RegistryTask {
 param([string]$Action)
 
+if ($Action -in @('BackupHKLM', 'Restore') -and [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    Show-WmtMessageBox -Message "Registry backups require a 64-bit WMT process on 64-bit Windows, so an export or import cannot target the wrong registry view. Launch the 64-bit WindowsMaintenanceTool.exe, or run the script with %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe." -Title "Registry Backup" -Image Error | Out-Null
+    return
+}
+
 $bkDir = Join-Path (Get-DataPath) "RegistryBackups"
 if (-not (Test-Path $bkDir)) { New-Item -Path $bkDir -ItemType Directory | Out-Null }
 
@@ -28552,6 +28635,11 @@ try {
 catch {}
 
 if ($Action -eq "BackupHKLM") {
+    $regExePath = Get-WmtTrustedRegExePath
+    if ([string]::IsNullOrWhiteSpace([string]$regExePath)) {
+        Show-WmtMessageBox -Message "WMT could not locate the Windows system reg.exe, so the HKLM export was not started." -Title "Registry Export" -Image Error | Out-Null
+        return
+    }
     $backupDone = {
         param($results)
         $bkFile = [string](@($results | Where-Object { $_ -and $_.PSObject.Properties["BackupFile"] } | Select-Object -Last 1).BackupFile)
@@ -28560,15 +28648,16 @@ if ($Action -eq "BackupHKLM") {
         }
     }
     Invoke-WmtUiBackgroundCommand -ShowProgress -Name "RegistryBackupHKLM" -Msg "Exporting HKLM hive..." -SuppressResultLog -Sb {
-        param($BackupDirectory)
+        param($BackupDirectory, $RegExePath)
         if (-not (Test-Path -LiteralPath $BackupDirectory)) { New-Item -Path $BackupDirectory -ItemType Directory -Force | Out-Null }
-        $bkFile = Join-Path $BackupDirectory ("HKLM_Backup_{0}.reg" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+        $runToken = [guid]::NewGuid().ToString("N").Substring(0, 8)
+        $bkFile = Join-Path $BackupDirectory ("HKLM_Backup_{0}_{1}.reg" -f (Get-Date -Format "yyyyMMdd_HHmmss"), $runToken)
         $oldErrorActionPreference = $ErrorActionPreference
         $out = @()
         $exitCode = 0
         try {
             $ErrorActionPreference = 'Continue'
-            $out = @(& reg.exe export "HKLM" $bkFile /y 2>&1)
+            $out = @(& $RegExePath export "HKLM" $bkFile /y 2>&1)
             $exitCode = $LASTEXITCODE
         }
         finally {
@@ -28578,7 +28667,7 @@ if ($Action -eq "BackupHKLM") {
             throw "HKLM backup failed. reg.exe exit code: $exitCode`n$((@($out) -join "`n"))"
         }
         [PSCustomObject]@{ BackupFile = $bkFile }
-    } -ArgumentList $bkDir -OnComplete $backupDone | Out-Null
+    } -ArgumentList @($bkDir, $regExePath) -OnComplete $backupDone | Out-Null
     return
 }
 
@@ -28596,6 +28685,11 @@ if ($Action -eq "Restore") {
     $confirm = Show-WmtMessageBox -Message "Import this registry backup?`n`n$restoreFile`n`nThis can overwrite current registry values." -Title "Import Registry Backup" -Button YesNo -Image Warning
     if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
+    $regExePath = Get-WmtTrustedRegExePath
+    if ([string]::IsNullOrWhiteSpace([string]$regExePath)) {
+        Show-WmtMessageBox -Message "WMT could not locate the Windows system reg.exe, so the registry import was not started." -Title "Registry Import" -Image Error | Out-Null
+        return
+    }
     $restoreDone = {
         param($results)
         $file = [string](@($results | Where-Object { $_ -and $_.PSObject.Properties["BackupFile"] } | Select-Object -Last 1).BackupFile)
@@ -28604,7 +28698,7 @@ if ($Action -eq "Restore") {
         }
     }
     Invoke-WmtUiBackgroundCommand -ShowProgress -Name "RegistryRestoreHKLM" -Msg "Importing registry backup..." -SuppressResultLog -Sb {
-        param($BackupFile)
+        param($BackupFile, $RegExePath)
         if (-not (Test-Path -LiteralPath $BackupFile)) { throw "Backup file not found: $BackupFile" }
         $oldErrorActionPreference = $ErrorActionPreference
         $out = @()
@@ -28613,7 +28707,7 @@ if ($Action -eq "Restore") {
             # reg.exe writes its success message to stderr. Keep that message from
             # becoming a NativeCommandError when the caller uses ErrorActionPreference=Stop.
             $ErrorActionPreference = 'Continue'
-            $out = @(& reg.exe import $BackupFile 2>&1)
+            $out = @(& $RegExePath import $BackupFile 2>&1)
             $exitCode = $LASTEXITCODE
         }
         finally {
@@ -28621,7 +28715,7 @@ if ($Action -eq "Restore") {
         }
         if ($exitCode -ne 0) { throw "Registry restore failed. reg.exe exit code: $exitCode`n$((@($out) -join "`n"))" }
         [PSCustomObject]@{ BackupFile = $BackupFile }
-    } -ArgumentList $restoreFile -OnComplete $restoreDone | Out-Null
+    } -ArgumentList @($restoreFile, $regExePath) -OnComplete $restoreDone | Out-Null
     return
 }
 
@@ -38054,6 +38148,10 @@ exit 1
     }
 
     $startedAt = Get-Date
+    # A hung worker must not leave the Create Point button disabled forever.
+    # Restore-point creation plus verification normally finishes in minutes.
+    $restorePointCreateTimeoutSeconds = 1800
+    $restorePointCreateTimedOut = $false
     $timer = [System.Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [TimeSpan]::FromMilliseconds(350)
     $timer.Add_Tick({
@@ -38061,7 +38159,13 @@ exit 1
                 $elapsed = [int]((Get-Date) - $startedAt).TotalSeconds
                 if ($lblCreateDetail) { $lblCreateDetail.Text = "Windows is creating the restore point... ${elapsed}s" }
 
-                if ($process -and -not $process.HasExited) { return }
+                if (-not $restorePointCreateTimedOut -and $elapsed -ge $restorePointCreateTimeoutSeconds) {
+                    $restorePointCreateTimedOut = $true
+                    try { if ($process -and -not $process.HasExited) { $process.Kill() } } catch {}
+                    try { if ($process) { [void]$process.WaitForExit(5000) } } catch {}
+                }
+
+                if ($process -and -not $process.HasExited -and -not $restorePointCreateTimedOut) { return }
 
                 $timer.Stop()
                 $exitCode = -1
@@ -38118,6 +38222,7 @@ exit 1
                     $errorText = $null
                     if ($result -and -not [string]::IsNullOrWhiteSpace([string]$result.Error)) { $errorText = [string]$result.Error }
                     elseif (-not [string]::IsNullOrWhiteSpace([string]$resultError)) { $errorText = "Could not read worker result: $resultError" }
+                    elseif ($restorePointCreateTimedOut) { $errorText = "Restore point creation did not finish within $([int]($restorePointCreateTimeoutSeconds / 60)) minutes, so WMT stopped the background worker. Windows may still finish creating the restore point; refresh the list to check." }
                     else { $errorText = "The restore-point worker exited with code $exitCode and did not return details." }
                     Write-GuiLog "Restore point creation failed: $errorText"
                     Show-WmtMessageBox -Owner $messageOwner -Message "Failed to create restore point.`n$errorText" -Title "Error" -Image Error | Out-Null
