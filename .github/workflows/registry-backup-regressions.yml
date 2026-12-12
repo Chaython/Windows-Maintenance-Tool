@@ -90,6 +90,8 @@ jobs:
               'Test-WmtRestorePointCreated',
               'Invoke-WmtRestorePointCreation',
               'ConvertTo-WmtRegFileHexString',
+              'Get-WmtRegFileUnicodeBytes',
+              'Test-WmtRegFileUnpairedSurrogate',
               'Get-WmtRegFileStringBytes',
               'Get-WmtRegFileMultiStringBytes',
               'ConvertTo-WmtRegFileQuotedString',
@@ -726,6 +728,7 @@ jobs:
               $cleanerMlWinregText = Get-ProductionFunctionText -Name 'Invoke-CleanerMlWinreg'
               Assert-True ($cleanerMlWinregText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $regPath')) 'CleanerML winreg actions no longer refuse hive roots.'
               Assert-True ($cleanerMlWinregText -match [regex]::Escape('Test-WmtRegistrySharedStoreRoot -Path $regPath')) 'CleanerML winreg actions no longer refuse shared store roots.'
+              Assert-True ($cleanerMlWinregText -match [regex]::Escape('Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess')) 'CleanerML winreg actions no longer refuse a 32-bit host on 64-bit Windows.'
               Assert-True ($cleanerMlWinregText -match [regex]::Escape("-replace '/', '\'")) 'CleanerML registry paths no longer normalize forward slashes to one separator.'
               Assert-True ($cleanerMlWinregText -notmatch [regex]::Escape("-replace '/', '\\'")) 'CleanerML registry paths still double the separator when normalizing forward slashes.'
 
@@ -870,6 +873,9 @@ jobs:
 
               Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('odd-source', 'x', 'unpaired'))) 'An unpaired pending-rename list was accepted.'
               Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('', 'empty-source'))) 'An empty pending-rename source was accepted.'
+              Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@("bad$([char]0xD800)source", ''))) 'A lone surrogate in a pending-rename source was accepted.'
+              Assert-True ($null -eq [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@('pair-source', "bad$([char]0xD800)destination"))) 'A lone surrogate in a pending-rename destination was accepted.'
+              Assert-True ($null -ne [WmtRegistryNative.PendingRenameMultiSz]::EncodePairs([string[]]@("emoji$([char]0xD83D)$([char]0xDE00)source", ''))) 'A valid surrogate pair was rejected by the pending-rename encoder.'
 
               # A rewrite must refuse to run when the current pairs no longer
               # match the scan-time list; otherwise a new Windows Update or
@@ -878,6 +884,56 @@ jobs:
               Assert-True ($pendingClassSource -match [regex]::Escape('WritePairs(string valueName, string[] pairs, string[] expectedCurrentPairs)')) 'The pending-rename writer lost its expected-current-pairs overload.'
               Assert-True ($source -match [regex]::Escape('OriginalData = [string[]]$lines')) 'The pending-rename finding no longer stores the scan-time pair list.'
               Assert-True ($source -match [regex]::Escape('$pendingExpectedPairs')) 'The cleanup worker no longer passes the scan-time pair list to the pending-rename writer.'
+          }
+
+          function Test-RegFileSurrogateSafety {
+              # Encoding.Unicode replaces unpaired surrogates with U+FFFD. A
+              # backup that silently rewrites data cannot restore the original
+              # value, and a rewritten name points at a different key/value.
+              Assert-True (Test-WmtRegFileUnpairedSurrogate -Text "a$([char]0xD800)b") 'A lone high surrogate was not detected.'
+              Assert-True (Test-WmtRegFileUnpairedSurrogate -Text "a$([char]0xDC00)b") 'A lone low surrogate was not detected.'
+              Assert-True (-not (Test-WmtRegFileUnpairedSurrogate -Text "a$([char]0xD83D)$([char]0xDE00)b")) 'A valid surrogate pair was rejected.'
+              Assert-True (-not (Test-WmtRegFileUnpairedSurrogate -Text 'plain text')) 'Plain text was treated as containing an unpaired surrogate.'
+
+              $expectedBytes = [byte[]](0x61, 0x00, 0x00, 0xD8, 0x62, 0x00, 0x00, 0x00)
+              $encodedBytes = Get-WmtRegFileStringBytes -Text "a$([char]0xD800)b"
+              Assert-True (Test-ByteArraysEqual $expectedBytes $encodedBytes) 'The string encoder replaced an unpaired surrogate instead of preserving the UTF-16 code unit.'
+
+              $suffix = [guid]::NewGuid().ToString('N')
+              $rootSubPath = "Software\WMT_SurrogateRegression_$suffix"
+              $childName = "Child$([char]0xD800)"
+              $valueName = "Value$([char]0xD800)"
+              $root = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($rootSubPath)
+              try {
+                  $root.SetValue('Data', "a$([char]0xD800)b", [Microsoft.Win32.RegistryValueKind]::String)
+                  $root.SetValue($valueName, 'named', [Microsoft.Win32.RegistryValueKind]::String)
+                  $child = $root.CreateSubKey($childName)
+                  if ($child) {
+                      $child.SetValue('Inner', 'value', [Microsoft.Win32.RegistryValueKind]::String)
+                      $child.Close()
+                  }
+              }
+              finally {
+                  $root.Close()
+              }
+
+              try {
+                  $dataResult = Get-WmtRegistryValueRegFileText -Path "HKCU:\$rootSubPath" -ValueName 'Data'
+                  Assert-Equal 'Ok' ([string]$dataResult.Status) 'A string value with a lone surrogate was not serialized.'
+                  Assert-Equal '"Data"=hex(1):61,00,00,d8,62,00,00,00' ([string]$dataResult.Line) 'A lone surrogate in string data was not preserved as raw UTF-16 bytes.'
+
+                  $unsafeValueNameResult = Get-WmtRegistryValueRegFileText -Path "HKCU:\$rootSubPath" -ValueName $valueName
+                  Assert-Equal 'UnsafeName' ([string]$unsafeValueNameResult.Status) 'A value name with a lone surrogate was serialized.'
+
+                  $unsafeValueResult = Get-WmtRegistryValueRegFileText -Path "HKCU:\$rootSubPath\$childName" -ValueName 'Inner'
+                  Assert-Equal 'UnsafeName' ([string]$unsafeValueResult.Status) 'A value under a key name with a lone surrogate was serialized.'
+
+                  $unsafeKeyResult = Get-WmtRegistryKeyRegFileText -Path "HKCU:\$rootSubPath\$childName"
+                  Assert-Equal 'UnsafeName' ([string]$unsafeKeyResult.Status) 'A key name with a lone surrogate was serialized.'
+              }
+              finally {
+                  [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($rootSubPath, $false)
+              }
           }
 
           function Test-RestorePointVerification {
@@ -1250,6 +1306,7 @@ jobs:
               Test-HiveRootAndRegExeGuards
               Test-ProtectedKeyExistenceDetection
               Test-PendingRenamePairEncoding
+              Test-RegFileSurrogateSafety
               Test-RestorePointVerification
 
               Write-TestRegistryValues -SubPath $subPath

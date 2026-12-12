@@ -23514,6 +23514,14 @@ function Invoke-CleanerMlWinreg {
     if ([string]::IsNullOrWhiteSpace($regPath)) { return }
     $regPath = [Environment]::ExpandEnvironmentVariables($regPath) -replace '/', '\'
 
+    # A 32-bit host on 64-bit Windows would follow the WOW64 redirector and
+    # delete from the 32-bit view of HKLM/HKCR. The CleanerML schema has no view
+    # switch, so refuse rather than silently delete a different key.
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        Write-GuiLog "CleanerML winreg: refused registry deletion from a 32-bit process on 64-bit Windows: $regPath"
+        return
+    }
+
     if ($regPath -notmatch '^(HKEY_|Registry::)') {
         if ($regPath -match '^(HKLM|HKCU|HKCR|HKU|HKCC)\\') {
             $regPath = "Registry::$regPath"
@@ -26308,6 +26316,30 @@ namespace WmtRegistryNative
             return items.ToArray();
         }
 
+        private static bool HasUnpairedSurrogate(string value)
+        {
+            if (String.IsNullOrEmpty(value))
+                return false;
+
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+                        return true;
+                    i++;
+                }
+                else if (char.IsLowSurrogate(ch))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public static byte[] EncodePairs(string[] pairs)
         {
             if (pairs == null || pairs.Length == 0 || (pairs.Length & 1) != 0)
@@ -26323,6 +26355,11 @@ namespace WmtRegistryNative
                 if (String.IsNullOrEmpty(source))
                     return null;
                 if (source.IndexOf('\0') >= 0 || destination.IndexOf('\0') >= 0)
+                    return null;
+                // Encoding.Unicode replaces unpaired surrogates with U+FFFD.
+                // Reject before RegSetValueEx so a rejected rewrite cannot leave
+                // the live value corrupted.
+                if (HasUnpairedSurrogate(source) || HasUnpairedSurrogate(destination))
                     return null;
 
                 data.Append(source);
@@ -27502,12 +27539,47 @@ for ($i = 0; $i -lt $Bytes.Length; $i++) {
 return $sb.ToString()
 }
 
+function Get-WmtRegFileUnicodeBytes {
+param([string]$Text)
+if ($null -eq $Text) { $Text = '' }
+# Encode the UTF-16 code units directly. Encoding.Unicode.GetBytes silently
+# replaces unpaired surrogates with U+FFFD, which would corrupt a backup of a
+# REG_SZ/REG_MULTI_SZ value that contains them.
+$bytes = [byte[]]::new($Text.Length * 2)
+for ($i = 0; $i -lt $Text.Length; $i++) {
+    $codeUnit = [int]$Text[$i]
+    $bytes[$i * 2] = [byte]($codeUnit -band 0xFF)
+    $bytes[$i * 2 + 1] = [byte](($codeUnit -shr 8) -band 0xFF)
+}
+return ,$bytes
+}
+
+function Test-WmtRegFileUnpairedSurrogate {
+param([string]$Text)
+# TEXT itself can carry unpaired UTF-16 code units. A .reg file written as
+# Unicode text replaces them with U+FFFD, so names containing one are unsafe and
+# string data must use a hex representation instead.
+if ([string]::IsNullOrEmpty($Text)) { return $false }
+for ($i = 0; $i -lt $Text.Length; $i++) {
+    $codeUnit = [int]$Text[$i]
+    if ($codeUnit -ge 0xD800 -and $codeUnit -le 0xDBFF) {
+        if ($i + 1 -ge $Text.Length) { return $true }
+        $next = [int]$Text[$i + 1]
+        if ($next -lt 0xDC00 -or $next -gt 0xDFFF) { return $true }
+        $i++
+        continue
+    }
+    if ($codeUnit -ge 0xDC00 -and $codeUnit -le 0xDFFF) { return $true }
+}
+return $false
+}
+
 function Get-WmtRegFileStringBytes {
 param([string]$Text)
 if ($null -eq $Text) { $Text = '' }
-$bytes = [System.Text.Encoding]::Unicode.GetBytes($Text)
-$result = [byte[]]::new($bytes.Length + 2)
-[Array]::Copy($bytes, $result, $bytes.Length)
+$raw = Get-WmtRegFileUnicodeBytes -Text $Text
+$result = [byte[]]::new($raw.Length + 2)
+[Array]::Copy($raw, $result, $raw.Length)
 return ,$result
 }
 
@@ -27517,7 +27589,7 @@ $stream = [System.IO.MemoryStream]::new()
 try {
     foreach ($value in @($Values)) {
         if ($null -eq $value) { $value = '' }
-        $bytes = [System.Text.Encoding]::Unicode.GetBytes([string]$value)
+        $bytes = Get-WmtRegFileUnicodeBytes -Text ([string]$value)
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.WriteByte(0)
         $stream.WriteByte(0)
@@ -27540,7 +27612,7 @@ return '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"'
 function ConvertTo-WmtRegFileValueName {
 param([string]$Name)
 if ([string]::IsNullOrEmpty($Name)) { return '@' }
-if ($Name -match '[\x00-\x08\x0A-\x1F]') { throw 'Registry value name contains characters that a .reg backup cannot represent.' }
+if ($Name -match '[\x00-\x08\x0A-\x1F]' -or (Test-WmtRegFileUnpairedSurrogate -Text $Name)) { throw 'Registry value name contains characters that a .reg backup cannot represent.' }
 return '"' + $Name.Replace('\', '\\').Replace('"', '\"') + '"'
 }
 
@@ -27548,7 +27620,7 @@ function ConvertTo-WmtRegistryValueRegFileLine {
 param($Key, [string]$ValueName)
 $result = [pscustomobject]@{ Status = 'Error'; Line = $null; Detail = '' }
 try {
-    if ($ValueName -match '[\x00-\x08\x0A-\x1F]') {
+    if ($ValueName -match '[\x00-\x08\x0A-\x1F]' -or (Test-WmtRegFileUnpairedSurrogate -Text $ValueName)) {
         $result.Status = 'UnsafeName'
         $result.Detail = 'Registry value name contains characters that a .reg backup cannot represent.'
         return $result
@@ -27564,7 +27636,7 @@ try {
             # Tabs survive quoted strings; newlines and other C0 controls do
             # not survive reg.exe import. hex(1) preserves REG_SZ exactly.
             $text = [string]$raw
-            if ($text -match '[\x00-\x08\x0A-\x1F]') {
+            if ($text -match '[\x00-\x08\x0A-\x1F]' -or (Test-WmtRegFileUnpairedSurrogate -Text $text)) {
                 $bytes = Get-WmtRegFileStringBytes -Text $text
                 $encoded = 'hex(1):' + (ConvertTo-WmtRegFileHexString -Bytes $bytes)
             }
@@ -27629,6 +27701,16 @@ try {
         $key = $baseKey.OpenSubKey($parts.SubPath, $false)
         if (-not $key) {
             $result.Status = 'MissingKey'
+            return $result
+        }
+
+        # The section header carries the containing key name. A control
+        # character or unpaired surrogate there would be rewritten or parsed as
+        # a different section, so a value backup cannot be trusted.
+        $keyName = [string]$key.Name
+        if ($keyName -match '[\x00-\x1F]' -or (Test-WmtRegFileUnpairedSurrogate -Text $keyName)) {
+            $result.Status = 'UnsafeName'
+            $result.Detail = 'Registry key name contains characters that a .reg backup cannot represent.'
             return $result
         }
 
@@ -27707,7 +27789,7 @@ try {
                 }
 
                 $keyName = [string]$key.Name
-                if ($keyName -match '[\x00-\x1F]') {
+                if ($keyName -match '[\x00-\x1F]' -or (Test-WmtRegFileUnpairedSurrogate -Text $keyName)) {
                     $result.Status = 'UnsafeName'
                     $result.Detail = "Registry key name contains characters that a .reg backup cannot represent: $keyName"
                     return $result
