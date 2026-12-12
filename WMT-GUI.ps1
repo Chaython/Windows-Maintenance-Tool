@@ -25614,6 +25614,24 @@ if ($normalized -match '^(?i)HKCU:\\Software\\Classes\\WOW6432Node$') { return $
 if ($normalized -match '^(?i)HKU:\\[^\\]+$') { return $true }
 if ($normalized -match '^(?i)HKU:\\[^\\]+\\Software\\Classes$') { return $true }
 if ($normalized -match '^(?i)HKU:\\[^\\]+\\Software\\Classes\\WOW6432Node$') { return $true }
+# Loaded users can also be addressed through the <sid>_Classes companion view,
+# which is an alias of <sid>\Software\Classes. Its whole store and category
+# roots are just as destructive to delete as the Software\Classes spelling.
+if ($normalized -match '^(?i)HKU:\\[^\\]+_Classes$') { return $true }
+if ($normalized -match '^(?i)HKU:\\[^\\]+_Classes\\WOW6432Node$') { return $true }
+
+# Identifier category roots hold every registration of that kind. Deleting or
+# exporting one recursively would wipe the whole category (for example every
+# COM class or every type library), so they are never valid item targets.
+$classCategoryRoot = '^(?i)(?:' +
+'HKCR:\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+'|HKLM:\\SOFTWARE\\Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+'|HKLM:\\SOFTWARE\\WOW6432Node\\Classes\\(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+'|HKCU:\\Software\\Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+'|HKU:\\[^\\]+\\Software\\Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+'|HKU:\\[^\\]+_Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+')$'
+if ($normalized -match $classCategoryRoot) { return $true }
 return $false
 }
 
@@ -28200,6 +28218,8 @@ $functionNames = @(
     "Remove-WmtDefenderExclusion",
     "Remove-RegKeyForced",
     "ConvertTo-WmtRegFileHexString",
+    "Get-WmtRegFileUnicodeBytes",
+    "Test-WmtRegFileUnpairedSurrogate",
     "Get-WmtRegFileStringBytes",
     "Get-WmtRegFileMultiStringBytes",
     "ConvertTo-WmtRegFileQuotedString",
@@ -28210,8 +28230,7 @@ $functionNames = @(
     "Get-WmtRegistryKeyRegFileTextViaRegExe",
     "ConvertTo-WmtRegistryBackupPaths",
     "Backup-RegKey",
-    "ConvertTo-Int",
-    "Invoke-WmtCliText"
+    "ConvertTo-Int"
 )
 
 $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -29552,7 +29571,21 @@ if ($Action -eq "DeepClean") {
                 )
                 if ([string]::IsNullOrWhiteSpace($RawString)) { return $null }
 
-                $cmd = [Environment]::ExpandEnvironmentVariables(([string]$RawString).Trim())
+                # A 32-bit class store expands %ProgramFiles% and
+                # %CommonProgramFiles% to the x86 locations, but this process
+                # expands them with the 64-bit environment. Remap those two
+                # variables before expansion so a valid WOW COM server is not
+                # reported as missing (and then offered for deletion).
+                $rawText = [string]$RawString
+                if ($RegistryIs64BitOS -and [string]$RegistryView -eq 'Registry32') {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$RegistryProgramFilesX86)) {
+                        $rawText = [regex]::Replace($rawText, '(?i)%ProgramFiles%', [System.Text.RegularExpressions.MatchEvaluator]{ param($match) [string]$RegistryProgramFilesX86 })
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace([string]$RegistryCommonProgramFilesX86)) {
+                        $rawText = [regex]::Replace($rawText, '(?i)%CommonProgramFiles%', [System.Text.RegularExpressions.MatchEvaluator]{ param($match) [string]$RegistryCommonProgramFilesX86 })
+                    }
+                }
+                $cmd = [Environment]::ExpandEnvironmentVariables($rawText.Trim())
                 $cmd = $cmd -replace '^(?i)\\\?\?\\', ''
                 $cmd = $cmd -replace '^(?i)\\\\\?\\', ''
                 $systemRoot = [Environment]::GetEnvironmentVariable("SystemRoot")
@@ -29776,6 +29809,20 @@ if ($Action -eq "DeepClean") {
                 }
             }
 
+            # Physical WOW6432Node targets are opened with the default/64-bit
+            # registry view but their entries belong to the 32-bit store. Path
+            # checks must still use the 32-bit view so %ProgramFiles% and
+            # System32 resolve the same way they do for a 32-bit consumer.
+            function Get-WmtClassStoreProbeView {
+                param($Target)
+
+                if ($Target -and (([string]$Target.Label -match '(?i)32-bit$') -or ([string]$Target.SubPath -match '(?i)(?:^|\\)WOW6432Node(?:\\|$)'))) {
+                    return [Microsoft.Win32.RegistryView]::Registry32
+                }
+                if ($Target -and $null -ne $Target.View) { return $Target.View }
+                return [Microsoft.Win32.RegistryView]::Default
+            }
+
             function ConvertTo-WmtHklmViewPath {
                 param(
                     [string]$SubPath,
@@ -29793,7 +29840,8 @@ if ($Action -eq "DeepClean") {
             function ConvertTo-WmtClassesViewPath {
                 param(
                     [string]$SubPath,
-                    $View
+                    $View,
+                    [switch]$MachineStore
                 )
 
                 $effectivePath = ([string]$SubPath).TrimStart('\')
@@ -29802,11 +29850,88 @@ if ($Action -eq "DeepClean") {
                     # HKCR is merged/virtual, and deleting through HKCR\WOW6432Node can fail or hit the wrong view.
                     return "HKLM:\SOFTWARE\WOW6432Node\Classes\$effectivePath"
                 }
-                if ([string]$View -eq "Registry64") {
+                if ([string]$View -eq "Registry64" -or $MachineStore) {
+                    # A machine-only scan must not be labeled HKCR. On a 32-bit OS
+                    # the views list is just Default, and an HKCR finding deletes
+                    # from the current user's class store too.
                     return "HKLM:\SOFTWARE\Classes\$effectivePath"
                 }
 
                 return "HKCR:\$effectivePath"
+            }
+
+            # Probes a physical class-store path and keeps the opened base key
+            # only when the subkey exists. Scans use this to operate on real
+            # machine/per-user stores instead of the merged HKCR view.
+            function Add-WmtClassStoreScanTarget {
+                param(
+                    [System.Collections.Generic.List[object]]$Targets,
+                    [Microsoft.Win32.RegistryHive]$Hive,
+                    $View,
+                    [string]$SubPath,
+                    [string]$RegPathPrefix,
+                    [string]$Label
+                )
+
+                if ([string]::IsNullOrWhiteSpace($SubPath) -or [string]::IsNullOrWhiteSpace($RegPathPrefix)) { return }
+
+                $root = $null
+                $probe = $null
+                try {
+                    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
+                    $probe = $root.OpenSubKey($SubPath, $false)
+                    if ($probe) {
+                        [void]$Targets.Add([PSCustomObject]@{
+                                Root          = $root
+                                SubPath       = $SubPath
+                                RegPathPrefix = $RegPathPrefix
+                                Label         = $Label
+                                View          = $View
+                            })
+                        $root = $null
+                    }
+                }
+                catch {}
+                finally {
+                    if ($probe) { $probe.Close() }
+                    if ($root) { $root.Close() }
+                }
+            }
+
+            # Adds the physical class stores in which a Classes subkey can live:
+            # 64-bit machine, current user, and (on 64-bit Windows) the two
+            # literal WOW6432Node aliases of the 32-bit store. A finding emitted
+            # for one of these paths can never reach a same-named registration in
+            # another store.
+            function Add-WmtPhysicalClassStoreTargets {
+                param(
+                    [System.Collections.Generic.List[object]]$Targets,
+                    [string]$SubPath,
+                    [string]$Label
+                )
+
+                $suffix = ([string]$SubPath).Trim('\')
+                $machineSubPath = "SOFTWARE\Classes"
+                $userSubPath = "Software\Classes"
+                if (-not [string]::IsNullOrWhiteSpace($suffix)) {
+                    $machineSubPath = "$machineSubPath\$suffix"
+                    $userSubPath = "$userSubPath\$suffix"
+                }
+
+                $machineView = if ([Environment]::Is64BitOperatingSystem) { [Microsoft.Win32.RegistryView]::Registry64 } else { [Microsoft.Win32.RegistryView]::Default }
+                Add-WmtClassStoreScanTarget -Targets $Targets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View $machineView -SubPath $machineSubPath -RegPathPrefix "HKLM:\$machineSubPath" -Label "$Label, machine"
+                Add-WmtClassStoreScanTarget -Targets $Targets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $userSubPath -RegPathPrefix "HKCU:\$userSubPath" -Label "$Label, current user"
+
+                if ([Environment]::Is64BitOperatingSystem) {
+                    $machineWowSubPath = "SOFTWARE\Classes\WOW6432Node"
+                    $userWowSubPath = "Software\Classes\WOW6432Node"
+                    if (-not [string]::IsNullOrWhiteSpace($suffix)) {
+                        $machineWowSubPath = "$machineWowSubPath\$suffix"
+                        $userWowSubPath = "$userWowSubPath\$suffix"
+                    }
+                    Add-WmtClassStoreScanTarget -Targets $Targets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $machineWowSubPath -RegPathPrefix "HKLM:\$machineWowSubPath" -Label "$Label, machine 32-bit"
+                    Add-WmtClassStoreScanTarget -Targets $Targets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $userWowSubPath -RegPathPrefix "HKCU:\$userWowSubPath" -Label "$Label, current user 32-bit"
+                }
             }
 
             function Get-WmtMissingRegistryPathTarget {
@@ -29866,28 +29991,47 @@ if ($Action -eq "DeepClean") {
 
                 $userClassesPath = $null
                 if ($Target -and [string]$Target.RegPrefix -match '^HKEY_USERS\\(?<Sid>[^\\]+)\\') {
-                    $userClassesPath = "$($Matches.Sid)\Software\Classes\CLSID\$normalized"
+                    $sid = [string]$Matches.Sid
                     $usersRoot = [Microsoft.Win32.Registry]::Users
-                    $key = $null
-                    try {
-                        $key = $usersRoot.OpenSubKey($userClassesPath, $false)
-                        return ($null -ne $key)
+                    # 32-bit per-user COM registrations live in the WOW6432Node
+                    # class store, and the companion <sid>_Classes view can be
+                    # loaded separately. Treat any of them as proof of existence:
+                    # a false "missing CLSID" on another user's namespace entry
+                    # would offer to delete a valid registration.
+                    foreach ($classesRoot in @(
+                            "$sid\Software\Classes",
+                            "$sid\Software\Classes\WOW6432Node",
+                            "$sid`_Classes",
+                            "$sid`_Classes\WOW6432Node"
+                        )) {
+                        $key = $null
+                        try {
+                            $key = $usersRoot.OpenSubKey("$classesRoot\CLSID\$normalized", $false)
+                            if ($key) { return $true }
+                        }
+                        catch {}
+                        finally {
+                            if ($key) { $key.Close() }
+                        }
                     }
-                    catch { return $false }
-                    finally {
-                        if ($key) { $key.Close() }
-                    }
+                    return $false
                 }
                 elseif ($Target -and [string]$Target.RegPrefix -match '^(HKEY_CURRENT_USER|HKCU:)') {
-                    $key = $null
-                    try {
-                        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\CLSID\$normalized", $false)
-                        return ($null -ne $key)
+                    foreach ($classesRoot in @(
+                            "Software\Classes\CLSID\$normalized",
+                            "Software\Classes\WOW6432Node\CLSID\$normalized"
+                        )) {
+                        $key = $null
+                        try {
+                            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($classesRoot, $false)
+                            if ($key) { return $true }
+                        }
+                        catch {}
+                        finally {
+                            if ($key) { $key.Close() }
+                        }
                     }
-                    catch { return $false }
-                    finally {
-                        if ($key) { $key.Close() }
-                    }
+                    return $false
                 }
 
                 return $false
@@ -30138,41 +30282,6 @@ if ($Action -eq "DeepClean") {
                     $seenComFindings = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                     $comTargets = [System.Collections.Generic.List[object]]::new()
 
-                    function Add-WmtComClassScanTarget {
-                        param(
-                            [System.Collections.Generic.List[object]]$Targets,
-                            [Microsoft.Win32.RegistryHive]$Hive,
-                            $View,
-                            [string]$SubPath,
-                            [string]$RegPathPrefix,
-                            [string]$Label
-                        )
-
-                        if ([string]::IsNullOrWhiteSpace($SubPath) -or [string]::IsNullOrWhiteSpace($RegPathPrefix)) { return }
-
-                        $root = $null
-                        $probe = $null
-                        try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
-                            $probe = $root.OpenSubKey($SubPath, $false)
-                            if ($probe) {
-                                [void]$Targets.Add([PSCustomObject]@{
-                                        Root          = $root
-                                        SubPath       = $SubPath
-                                        RegPathPrefix = $RegPathPrefix
-                                        Label         = $Label
-                                        View          = $View
-                                    })
-                                $root = $null
-                            }
-                        }
-                        catch {}
-                        finally {
-                            if ($probe) { $probe.Close() }
-                            if ($root) { $root.Close() }
-                        }
-                    }
-
                     function Get-WmtComServerProtectionClassification {
                         param(
                             [string]$CleanServerPath,
@@ -30262,7 +30371,11 @@ if ($Action -eq "DeepClean") {
                         if ($ServerSubKey -eq "LocalServer32") {
                             $malformedCommand = Get-WmtMalformedComServerCommandIssue -RawString $RawServerPath -RegistryView $RegistryView
                             if ($malformedCommand) {
-                                $dedupeMalformedKey = "$Clsid`0$ServerSubKey`0MalformedAttachedArgument`0$($malformedCommand.RawCommand)"
+                                # Dedupe per physical store, not just per CLSID: the
+                                # machine 64-bit, machine 32-bit and per-user
+                                # registrations are separate keys and each needs its
+                                # own finding or cleanup leaves a stale twin behind.
+                                $dedupeMalformedKey = "$RegPath`0MalformedAttachedArgument`0$($malformedCommand.RawCommand)"
                                 if (-not $seenComFindings.Add($dedupeMalformedKey)) { return }
 
                                 [void]$SyncHash.Findings.Add([PSCustomObject]@{
@@ -30290,7 +30403,7 @@ if ($Action -eq "DeepClean") {
                         if (Test-IsProtectedWindowsPath $cleanServerPath) { return }
                         if (Test-PathExists -Path $cleanServerPath -RegistryView $RegistryView) { return }
 
-                        $dedupeKey = "$Clsid`0$ServerSubKey`0$cleanServerPath"
+                        $dedupeKey = "$RegPath`0$ServerSubKey`0$cleanServerPath"
                         if (-not $seenComFindings.Add($dedupeKey)) { return }
 
                         $serverKind = if ($ServerSubKey -eq "InProcServer32") { "COM DLL" } else { "COM EXE" }
@@ -30324,12 +30437,12 @@ if ($Action -eq "DeepClean") {
                     try {
                         foreach ($view in @(Get-WmtRegistryViews)) {
                             $viewLabel = Get-WmtRegistryViewLabel $view
-                            Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View $view -SubPath "SOFTWARE\Classes\CLSID" -RegPathPrefix (ConvertTo-WmtClassesViewPath -SubPath "CLSID" -View $view) -Label "Machine classes, $viewLabel"
+                            Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View $view -SubPath "SOFTWARE\Classes\CLSID" -RegPathPrefix (ConvertTo-WmtClassesViewPath -SubPath "CLSID" -View $view -MachineStore) -Label "Machine classes, $viewLabel"
                         }
 
-                        Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\CLSID" -RegPathPrefix "HKCU:\Software\Classes\CLSID" -Label "Current user classes"
+                        Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\CLSID" -RegPathPrefix "HKCU:\Software\Classes\CLSID" -Label "Current user classes"
                         if ([Environment]::Is64BitOperatingSystem) {
-                            Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\WOW6432Node\CLSID" -RegPathPrefix "HKCU:\Software\Classes\WOW6432Node\CLSID" -Label "Current user classes, 32-bit"
+                            Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\WOW6432Node\CLSID" -RegPathPrefix "HKCU:\Software\Classes\WOW6432Node\CLSID" -Label "Current user classes, 32-bit"
                         }
 
                         $currentSid = $null
@@ -30341,9 +30454,9 @@ if ($Action -eq "DeepClean") {
                                 if ($sid -notmatch '^S-1-5-21-.+-\d+$' -or $sid -match '_Classes$') { continue }
                                 if (-not [string]::IsNullOrWhiteSpace($currentSid) -and $sid -eq $currentSid) { continue }
 
-                                Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::Users) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "$sid\Software\Classes\CLSID" -RegPathPrefix "HKU:\$sid\Software\Classes\CLSID" -Label "User classes, $sid"
+                                Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::Users) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "$sid\Software\Classes\CLSID" -RegPathPrefix "HKU:\$sid\Software\Classes\CLSID" -Label "User classes, $sid"
                                 if ([Environment]::Is64BitOperatingSystem) {
-                                    Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::Users) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "$sid\Software\Classes\WOW6432Node\CLSID" -RegPathPrefix "HKU:\$sid\Software\Classes\WOW6432Node\CLSID" -Label "User classes, $sid, 32-bit"
+                                    Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::Users) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "$sid\Software\Classes\WOW6432Node\CLSID" -RegPathPrefix "HKU:\$sid\Software\Classes\WOW6432Node\CLSID" -Label "User classes, $sid, 32-bit"
                                 }
                             }
                         }
@@ -30356,11 +30469,12 @@ if ($Action -eq "DeepClean") {
                         # are visible to the PowerShell provider under HKCR even when they are not found through the
                         # machine-only Classes paths above. On 64-bit Windows, 32-bit COM entries can also appear under
                         # HKCR:\WOW6432Node\CLSID when viewed from the 64-bit registry provider.
-                        Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::ClassesRoot) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "CLSID" -RegPathPrefix "HKCR:\CLSID" -Label "HKCR merged view"
+                        Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::ClassesRoot) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "CLSID" -RegPathPrefix "HKCR:\CLSID" -Label "HKCR merged view"
                         if ([Environment]::Is64BitOperatingSystem) {
-                            Add-WmtComClassScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::ClassesRoot) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "WOW6432Node\CLSID" -RegPathPrefix "HKCR:\WOW6432Node\CLSID" -Label "HKCR merged view, 32-bit"
+                            Add-WmtClassStoreScanTarget -Targets $comTargets -Hive ([Microsoft.Win32.RegistryHive]::ClassesRoot) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "WOW6432Node\CLSID" -RegPathPrefix "HKCR:\WOW6432Node\CLSID" -Label "HKCR merged view, 32-bit"
                         }
 
+                        $seenComClsids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                         foreach ($target in @($comTargets)) {
                             $clsidKey = $null
                             try {
@@ -30370,9 +30484,24 @@ if ($Action -eq "DeepClean") {
                                 $subKeys = $clsidKey.GetSubKeyNames()
                                 $total = [math]::Max($subKeys.Count, 1)
                                 $i = 0
+                                # The HKCR targets are scanned last as a fallback for
+                                # entries only visible through the merged view. A CLSID
+                                # that a physical machine/user target already enumerated
+                                # must not be added again under HKCR: an HKCR finding
+                                # deletes from both class stores, so the duplicate could
+                                # remove a valid registration shadowed by a stale one in
+                                # the other store.
+                                $isMergedComTarget = ([string]$target.RegPathPrefix) -match '^(?i)HKCR:'
+                                $comProbeView = Get-WmtClassStoreProbeView -Target $target
 
                                 foreach ($id in $subKeys) {
                                     $i++
+                                    if ($isMergedComTarget) {
+                                        if (-not $seenComClsids.Add($id)) { continue }
+                                    }
+                                    else {
+                                        [void]$seenComClsids.Add($id)
+                                    }
                                     & $Tick "Scanning CLSID ($($target.Label)): $id" $i $total
 
                                     foreach ($serverSubKey in @("InProcServer32", "LocalServer32")) {
@@ -30385,7 +30514,7 @@ if ($Action -eq "DeepClean") {
                                             if ([string]::IsNullOrWhiteSpace($rawServerPath)) { continue }
 
                                             $regPath = "$($target.RegPathPrefix)\$id\$serverSubKey"
-                                            Add-WmtMissingComServerFinding -Clsid $id -ServerSubKey $serverSubKey -RawServerPath $rawServerPath -RegPath $regPath -TargetLabel ([string]$target.Label) -RegistryView $target.View
+                                            Add-WmtMissingComServerFinding -Clsid $id -ServerSubKey $serverSubKey -RawServerPath $rawServerPath -RegPath $regPath -TargetLabel ([string]$target.Label) -RegistryView $comProbeView
                                         }
                                         catch {}
                                         finally {
@@ -30412,19 +30541,41 @@ if ($Action -eq "DeepClean") {
                 # 2. FILE EXTENSIONS
                 if ($SelectedScans -contains "Ext") { 
                     $SyncHash.Status = "Scanning File Extensions..."
-                    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Default)
-                    $names = $root.GetSubKeyNames(); $total = $names.Count; $i = 0
-                    foreach ($ext in $names) { 
-                        $i++; & $Tick "Scanning Ext: $ext" $i $total
-                        if ($ext.StartsWith(".")) { 
-                            try { 
-                                $sub = $root.OpenSubKey($ext)
-                                if ($sub.SubKeyCount -eq 0 -and $sub.ValueCount -eq 0 -and $null -eq $sub.GetValue($null)) { 
-                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Unused Extension"; Data = $ext; DisplayKey = $ext; RegPath = "HKCR:\$ext"; ValueName = $null; Type = "Key" }) 
-                                }; $sub.Close() 
+                    # Scan each physical class store. Deleting a merged HKCR
+                    # extension key can remove a valid same-named registration
+                    # from the other store, and the merged view hides the
+                    # WOW6432Node stores entirely.
+                    $extTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtPhysicalClassStoreTargets -Targets $extTargets -SubPath "" -Label "File extensions"
+
+                    foreach ($target in $extTargets) {
+                        $root = $null
+                        try {
+                            $root = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if (-not $root) { continue }
+                            $names = $root.GetSubKeyNames(); $total = $names.Count; $i = 0
+                            foreach ($ext in $names) {
+                                $i++; & $Tick "Scanning Ext ($($target.Label)): $ext" $i $total
+                                if (-not $ext.StartsWith(".")) { continue }
+                                $sub = $null
+                                try {
+                                    $sub = $root.OpenSubKey($ext, $false)
+                                    if (-not $sub) { continue }
+                                    if ($sub.SubKeyCount -eq 0 -and $sub.ValueCount -eq 0 -and $null -eq $sub.GetValue($null)) {
+                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Unused Extension"; Data = $ext; DisplayKey = "$ext ($($target.Label))"; RegPath = "$($target.RegPathPrefix)\$ext"; ValueName = $null; Type = "Key" })
+                                    }
+                                }
+                                catch {}
+                                finally {
+                                    if ($sub) { $sub.Close() }
+                                }
                             }
-                            catch {} 
-                        } 
+                        }
+                        catch {}
+                        finally {
+                            if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
+                        }
                     }
                     & $EndCategory
                 }
@@ -30516,47 +30667,66 @@ if ($Action -eq "DeepClean") {
                 # 5. APPLICATIONS & PROGIDs
                 if ($SelectedScans -contains "Apps" -or $SelectedScans -contains "ProgIDs") {
                     $SyncHash.Status = "Scanning Apps & ProgIDs..."
-                    $searchRoots = @()
-                    if ($SelectedScans -contains "Apps") { 
-                        $cr = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Default)
-                        $searchRoots += $cr.OpenSubKey("Applications") 
+                    # Scan physical class stores, not the merged HKCR view: an
+                    # HKCR deletion would also remove a same-named key from the
+                    # other class store, and would never see the 32-bit stores.
+                    $appTargets = [System.Collections.Generic.List[object]]::new()
+                    if ($SelectedScans -contains "Apps") {
+                        Add-WmtPhysicalClassStoreTargets -Targets $appTargets -SubPath "Applications" -Label "Applications"
                     }
-                    if ($SelectedScans -contains "ProgIDs") { 
-                        $searchRoots += [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Default)
+                    if ($SelectedScans -contains "ProgIDs") {
+                        Add-WmtPhysicalClassStoreTargets -Targets $appTargets -SubPath "" -Label "ProgIDs"
                     }
 
-                    foreach ($root in $searchRoots) {
-                        if ($root) {
+                    foreach ($target in $appTargets) {
+                        $root = $null
+                        $probeView = Get-WmtClassStoreProbeView -Target $target
+                        try {
+                            $root = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if (-not $root) { continue }
                             $names = $root.GetSubKeyNames(); $total = $names.Count; $i = 0
                             foreach ($app in $names) {
-                                $i++; & $Tick "Scanning App: $app" $i $total
+                                $i++; & $Tick "Scanning App ($($target.Label)): $app" $i $total
+                                $appKey = $null; $shellKey = $null
                                 try {
-                                    $appKey = $root.OpenSubKey($app); $shellKey = $appKey.OpenSubKey("shell")
+                                    $appKey = $root.OpenSubKey($app, $false)
+                                    if (-not $appKey) { continue }
+                                    $shellKey = $appKey.OpenSubKey("shell", $false)
                                     if ($shellKey) {
                                         foreach ($verb in $shellKey.GetSubKeyNames()) {
+                                            $cmdKey = $null
                                             try {
-                                                $cmdKey = $shellKey.OpenSubKey("$verb\command")
+                                                $cmdKey = $shellKey.OpenSubKey("$verb\command", $false)
                                                 if ($cmdKey) {
                                                     $cmd = $cmdKey.GetValue($null)
                                                     if ($cmd) {
                                                         $clean = Get-RealExePath $cmd
                                                         if ($clean -and $clean -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $clean)) {
-                                                            if (-not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists $clean) -and $clean -notmatch "%1") {
-                                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Invalid App Command ($verb)"; Data = $clean; DisplayKey = $app; RegPath = "$($root.Name)\$app\shell\$verb\command"; ValueName = $null; Type = "Key" })
+                                                            if (-not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $probeView) -and $clean -notmatch "%1") {
+                                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Invalid App Command ($verb)"; Data = $clean; DisplayKey = "$app ($($target.Label))"; RegPath = "$($target.RegPathPrefix)\$app\shell\$verb\command"; ValueName = $null; Type = "Key" })
                                                             }
                                                         }
                                                     }
-                                                    $cmdKey.Close()
                                                 }
                                             }
                                             catch {}
+                                            finally {
+                                                if ($cmdKey) { $cmdKey.Close() }
+                                            }
                                         }
-                                        $shellKey.Close()
                                     }
-                                    $appKey.Close()
                                 }
                                 catch {}
+                                finally {
+                                    if ($shellKey) { $shellKey.Close() }
+                                    if ($appKey) { $appKey.Close() }
+                                }
                             }
+                        }
+                        catch {}
+                        finally {
+                            if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -30824,8 +30994,11 @@ if ($Action -eq "DeepClean") {
                                             if ($modulePaths.Count -gt 0 -and -not $hasValidPath) {
                                                 $data = $modulePaths[0]
                                                 if ($modulePaths.Count -gt 1) { $data = "$data ($($modulePaths.Count) missing module paths)" }
-                                                $details = "All populated module path_x64/path_x86 values under $($target.RegPrefix)\$appName\Modules are missing. Cleanup target is the app root key."
-                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Obsolete App Module Cache"; Data = $data; DisplayKey = "$appName (Modules cache)"; RegPath = "$($target.RegPrefix)\$appName"; ValueName = $null; Type = "Key"; Details = $details })
+                                                $details = "All populated module path_x64/path_x86 values under $($target.RegPrefix)\$appName\Modules are missing. Cleanup removes only the app's Modules cache key."
+                                                # Delete the Modules cache, not the app's
+                                                # root key: the root can hold unrelated app
+                                                # settings and registrations.
+                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Obsolete App Module Cache"; Data = $data; DisplayKey = "$appName (Modules cache)"; RegPath = "$($target.RegPrefix)\$appName\Modules"; ValueName = $null; Type = "Key"; Details = $details })
                                             }
 
                                             $modulesKey.Close()
@@ -30902,83 +31075,89 @@ if ($Action -eq "DeepClean") {
                         "exefile\shellex\ContextMenuHandlers"
                     )
 
-                    foreach ($view in @([Microsoft.Win32.RegistryView]::Default)) {
-                        $classesRoot = $null
+                    # Scan physical class stores. A shell-extension key may exist
+                    # in both the machine and per-user store; deleting the merged
+                    # HKCR key would remove both even when only one is broken.
+                    $handlerTargets = [System.Collections.Generic.List[object]]::new()
+                    $directHandlerTargets = [System.Collections.Generic.List[object]]::new()
+                    foreach ($handlerRootPath in $handlerRoots) {
+                        Add-WmtPhysicalClassStoreTargets -Targets $handlerTargets -SubPath $handlerRootPath -Label "Shell extensions"
+                    }
+                    foreach ($directHandlerPath in @("exefile\shellex\IconHandler", "lnkfile\shellex\IconHandler")) {
+                        Add-WmtPhysicalClassStoreTargets -Targets $directHandlerTargets -SubPath $directHandlerPath -Label "Shell icon handlers"
+                    }
+
+                    $total = [math]::Max($handlerTargets.Count, 1); $i = 0
+                    foreach ($target in $handlerTargets) {
+                        $i++; & $Tick "Scanning Shell Extensions ($($target.Label)): $($target.SubPath)" $i $total
+                        $handlerRoot = $null
                         try {
-                            $classesRoot = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $viewLabel = Get-WmtRegistryViewLabel $view
-                            $total = $handlerRoots.Count; $i = 0
-                            foreach ($handlerRootPath in $handlerRoots) {
-                                $i++; & $Tick "Scanning Shell Extensions ($viewLabel): $handlerRootPath" $i $total
-                                $handlerRoot = $null
-                                try {
-                                    $handlerRoot = $classesRoot.OpenSubKey($handlerRootPath, $false)
-                                    if ($handlerRoot) {
-                                        foreach ($handlerName in $handlerRoot.GetSubKeyNames()) {
-                                            $handlerKey = $null
-                                            try {
-                                                $handlerKey = $handlerRoot.OpenSubKey($handlerName, $false)
-                                                if (-not $handlerKey) { continue }
+                            $handlerRoot = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if ($handlerRoot) {
+                                foreach ($handlerName in $handlerRoot.GetSubKeyNames()) {
+                                    $handlerKey = $null
+                                    try {
+                                        $handlerKey = $handlerRoot.OpenSubKey($handlerName, $false)
+                                        if (-not $handlerKey) { continue }
 
-                                                $clsid = ConvertTo-WmtClsid ([string]$handlerKey.GetValue($null))
-                                                if (-not $clsid) { $clsid = ConvertTo-WmtClsid $handlerName }
-                                                if (-not $clsid) { continue }
-
-                                                $issue = Get-WmtClsidReferenceIssue -Clsid $clsid -View $view
-                                                if ($issue -and $issue.IsBroken) {
-                                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{
-                                                            Problem    = "Invalid Shell Extension"
-                                                            Data       = $issue.Data
-                                                            DisplayKey = "$handlerRootPath\$handlerName ($viewLabel)"
-                                                            RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "$handlerRootPath\$handlerName" -View $view)
-                                                            ValueName  = $null
-                                                            Type       = "Key"
-                                                            Details    = $issue.Details
-                                                        })
-                                                }
-                                            }
-                                            catch {}
-                                            finally {
-                                                if ($handlerKey) { $handlerKey.Close() }
-                                            }
-                                        }
-                                    }
-                                }
-                                catch {}
-                                finally {
-                                    if ($handlerRoot) { $handlerRoot.Close() }
-                                }
-                            }
-
-                            foreach ($directHandlerPath in @("exefile\shellex\IconHandler", "lnkfile\shellex\IconHandler")) {
-                                $handlerKey = $null
-                                try {
-                                    $handlerKey = $classesRoot.OpenSubKey($directHandlerPath, $false)
-                                    if ($handlerKey) {
                                         $clsid = ConvertTo-WmtClsid ([string]$handlerKey.GetValue($null))
-                                        $issue = Get-WmtClsidReferenceIssue -Clsid $clsid -View $view
+                                        if (-not $clsid) { $clsid = ConvertTo-WmtClsid $handlerName }
+                                        if (-not $clsid) { continue }
+
+                                        # Check every registry view so a 32-bit-only CLSID
+                                        # is not reported as missing while scanning a
+                                        # 64-bit class store (and vice versa).
+                                        $issue = Get-WmtClsidReferenceIssue -Clsid $clsid
                                         if ($issue -and $issue.IsBroken) {
                                             [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                     Problem    = "Invalid Shell Extension"
                                                     Data       = $issue.Data
-                                                    DisplayKey = "$directHandlerPath ($viewLabel)"
-                                                    RegPath    = (ConvertTo-WmtClassesViewPath -SubPath $directHandlerPath -View $view)
+                                                    DisplayKey = "$($target.SubPath)\$handlerName ($($target.Label))"
+                                                    RegPath    = "$($target.RegPathPrefix)\$handlerName"
                                                     ValueName  = $null
                                                     Type       = "Key"
                                                     Details    = $issue.Details
                                                 })
                                         }
                                     }
-                                }
-                                catch {}
-                                finally {
-                                    if ($handlerKey) { $handlerKey.Close() }
+                                    catch {}
+                                    finally {
+                                        if ($handlerKey) { $handlerKey.Close() }
+                                    }
                                 }
                             }
                         }
                         catch {}
                         finally {
-                            if ($classesRoot) { $classesRoot.Close() }
+                            if ($handlerRoot) { $handlerRoot.Close() }
+                            if ($target.Root) { $target.Root.Close() }
+                        }
+                    }
+
+                    foreach ($target in $directHandlerTargets) {
+                        $handlerKey = $null
+                        try {
+                            $handlerKey = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if ($handlerKey) {
+                                $clsid = ConvertTo-WmtClsid ([string]$handlerKey.GetValue($null))
+                                $issue = Get-WmtClsidReferenceIssue -Clsid $clsid
+                                if ($issue -and $issue.IsBroken) {
+                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                            Problem    = "Invalid Shell Extension"
+                                            Data       = $issue.Data
+                                            DisplayKey = "$($target.SubPath) ($($target.Label))"
+                                            RegPath    = $target.RegPathPrefix
+                                            ValueName  = $null
+                                            Type       = "Key"
+                                            Details    = $issue.Details
+                                        })
+                                }
+                            }
+                        }
+                        catch {}
+                        finally {
+                            if ($handlerKey) { $handlerKey.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -31396,6 +31575,24 @@ if ($Action -eq "DeepClean") {
                                 $missingSegments = @(Get-WmtMissingPathSegments $pathValue)
                                 if ($missingSegments.Count -gt 0) {
                                     $newPath = Get-WmtCleanedPathValue -PathValue $pathValue -MissingSegments $missingSegments
+                                    if ([string]::IsNullOrWhiteSpace($newPath)) {
+                                        # Never rewrite PATH to an empty value: that
+                                        # would remove every remaining search path
+                                        # and can break command resolution system-wide.
+                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                Problem    = "Invalid PATH Entry"
+                                                Data       = "Every PATH entry is missing: $($missingSegments -join '; ')"
+                                                DisplayKey = $target.Label
+                                                RegPath    = $target.RegPrefix
+                                                ValueName  = "Path"
+                                                Type       = "ReviewOnly"
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
+                                                Confidence = "High"
+                                                Details    = "WMT will not rewrite PATH to an empty value because that would remove every search path. Repair PATH manually or reinstall the missing software."
+                                            })
+                                        continue
+                                    }
                                     $data = $missingSegments[0]
                                     if ($missingSegments.Count -gt 1) { $data = "$data ($($missingSegments.Count) missing PATH entries)" }
                                     [void]$SyncHash.Findings.Add([PSCustomObject]@{
@@ -31422,12 +31619,23 @@ if ($Action -eq "DeepClean") {
                 # 19. PER-USER SHELL COMMANDS
                 if ($SelectedScans -contains "UserShellCommands") {
                     $SyncHash.Status = "Scanning Per-User Shell Commands..."
-                    $classTargets = @(New-PerUserRegistryTargets -SubPath "Software\Classes" -HkcuLabel "HKCU\Software\Classes")
+                    $classTargets = [System.Collections.Generic.List[object]]::new()
+                    foreach ($target in @(New-PerUserRegistryTargets -SubPath "Software\Classes" -HkcuLabel "HKCU\Software\Classes")) {
+                        [void]$classTargets.Add($target)
+                    }
+                    if ([Environment]::Is64BitOperatingSystem) {
+                        # The plain per-user class root does not expose the 32-bit
+                        # per-user registrations; scan the literal WOW store too.
+                        foreach ($target in @(New-PerUserRegistryTargets -SubPath "Software\Classes\WOW6432Node" -HkcuLabel "HKCU\Software\Classes\WOW6432Node")) {
+                            [void]$classTargets.Add($target)
+                        }
+                    }
 
                     $total = [math]::Max($classTargets.Count, 1); $i = 0
                     foreach ($target in $classTargets) {
                         $i++; & $Tick "Scanning User Shell Commands: $($target.Label)" $i $total
                         $root = $null
+                        $probeView = Get-WmtClassStoreProbeView -Target $target
                         try {
                             $root = $target.BaseKey.OpenSubKey($target.SubPath, $false)
                             if ($root) {
@@ -31446,8 +31654,8 @@ if ($Action -eq "DeepClean") {
                                                     if (-not $cmdKey) { continue }
 
                                                     $cmd = [string]$cmdKey.GetValue($null)
-                                                    $clean = Get-ServiceImageExecutablePath $cmd
-                                                    if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists $clean)) {
+                                                    $clean = Get-ServiceImageExecutablePath -RawString $cmd -RegistryView $probeView
+                                                    if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $probeView)) {
                                                         [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                                 Problem    = "Invalid User Shell Command"
                                                                 Data       = $clean
@@ -31505,8 +31713,8 @@ if ($Action -eq "DeepClean") {
                                         if (-not $imageKey) { continue }
 
                                         $debugger = [string]$imageKey.GetValue("Debugger", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                        $debuggerPath = Get-ServiceImageExecutablePath $debugger
-                                        if ($debuggerPath -and -not (Test-IsWhitelisted $debuggerPath) -and -not (Test-IsProtectedWindowsPath $debuggerPath) -and -not (Test-PathExists $debuggerPath)) {
+                                        $debuggerPath = Get-ServiceImageExecutablePath -RawString $debugger -RegistryView $view
+                                        if ($debuggerPath -and -not (Test-IsWhitelisted $debuggerPath) -and -not (Test-IsProtectedWindowsPath $debuggerPath) -and -not (Test-PathExists -Path $debuggerPath -RegistryView $view)) {
                                             [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                     Problem    = "Invalid IFEO Debugger"
                                                     Data       = $debuggerPath
@@ -31523,19 +31731,22 @@ if ($Action -eq "DeepClean") {
 
                                         $verifierDlls = [string]$imageKey.GetValue("VerifierDlls", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
                                         foreach ($dllPath in @($verifierDlls -split ';')) {
-                                            $candidate = Get-RealExePath $dllPath
-                                            if ($candidate -and $candidate -match '^(?i)([a-z]:\\|\\\\)' -and -not (Test-IsWhitelisted $candidate) -and -not (Test-IsProtectedWindowsPath $candidate) -and -not (Test-PathExists $candidate)) {
+                                            $candidate = Get-ServiceImageExecutablePath -RawString $dllPath -RegistryView $view
+                                            if ($candidate -and $candidate -match '^(?i)([a-z]:\\|\\\\)' -and -not (Test-IsWhitelisted $candidate) -and -not (Test-IsProtectedWindowsPath $candidate) -and -not (Test-PathExists -Path $candidate -RegistryView $view)) {
                                                 [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                         Problem    = "Invalid IFEO Verifier DLL"
                                                         Data       = $candidate
                                                         DisplayKey = "$imageName ($viewLabel)"
                                                         RegPath    = "$(ConvertTo-WmtHklmViewPath -SubPath $ifeoPath -View $view)\$imageName"
                                                         ValueName  = "VerifierDlls"
-                                                        Type       = "Value"
+                                                        # ReviewOnly: VerifierDlls is a semicolon-separated
+                                                        # DLL list, so a whole-value deletion would remove
+                                                        # the valid verifier DLLs too.
+                                                        Type       = "ReviewOnly"
                                                         SafeToFix  = $false
                                                         Risk       = "Review"
                                                         Confidence = "Medium"
-                                                        Details    = "IFEO VerifierDlls references a missing DLL. Review before deleting because verifier settings can be intentional."
+                                                        Details    = "IFEO VerifierDlls references a missing DLL: $candidate. The value can contain several DLLs separated by semicolons; edit it manually to remove only the missing entry."
                                                     })
                                             }
                                         }
@@ -31558,8 +31769,8 @@ if ($Action -eq "DeepClean") {
                                         if (-not $imageKey) { continue }
 
                                         $monitor = [string]$imageKey.GetValue("MonitorProcess", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                        $monitorPath = Get-ServiceImageExecutablePath $monitor
-                                        if ($monitorPath -and -not (Test-IsWhitelisted $monitorPath) -and -not (Test-IsProtectedWindowsPath $monitorPath) -and -not (Test-PathExists $monitorPath)) {
+                                        $monitorPath = Get-ServiceImageExecutablePath -RawString $monitor -RegistryView $view
+                                        if ($monitorPath -and -not (Test-IsWhitelisted $monitorPath) -and -not (Test-IsProtectedWindowsPath $monitorPath) -and -not (Test-PathExists -Path $monitorPath -RegistryView $view)) {
                                             [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                     Problem    = "Invalid SilentProcessExit Monitor"
                                                     Data       = $monitorPath
@@ -31659,13 +31870,20 @@ if ($Action -eq "DeepClean") {
                 # 12. TYPE LIBRARIES
                 if ($SelectedScans -contains "TypeLib") {
                     $SyncHash.Status = "Scanning Type Libraries..."
-                    foreach ($view in @(Get-WmtRegistryViews)) {
-                        $root = $null; $tlKey = $null
+                    # Scan physical class stores. Merged HKCR can resolve a TypeLib
+                    # key that lives only in the per-user or 32-bit store while the
+                    # finding is labeled with the machine 64-bit path, so the
+                    # wrong key (or no key) would be removed.
+                    $typeLibTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtPhysicalClassStoreTargets -Targets $typeLibTargets -SubPath "TypeLib" -Label "TypeLib"
+
+                    foreach ($target in $typeLibTargets) {
+                        $tlKey = $null
                         try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $tlKey = $root.OpenSubKey("TypeLib", $false)
+                            $tlKey = $target.Root.OpenSubKey($target.SubPath, $false)
                             if ($tlKey) {
-                                $viewLabel = Get-WmtRegistryViewLabel $view
+                                $viewLabel = $target.Label
+                                $probeView = Get-WmtClassStoreProbeView -Target $target
                                 $names = @($tlKey.GetSubKeyNames()); $total = [math]::Max($names.Count, 1); $i = 0
                                 foreach ($guid in $names) {
                                     $i++; & $Tick "Scanning TypeLib ($viewLabel): $guid" $i $total
@@ -31679,9 +31897,9 @@ if ($Action -eq "DeepClean") {
                                                     if (-not $numKey) { continue }
 
                                                     $helpDirValue = $numKey.GetValue("HELPDIR", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                                    $missingHelpDir = Get-WmtMissingRegistryPathTarget -RawValue $helpDirValue -RegistryView $view
+                                                    $missingHelpDir = Get-WmtMissingRegistryPathTarget -RawValue $helpDirValue -RegistryView $probeView
                                                     if ($missingHelpDir) {
-                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing HelpDir"; Data = $missingHelpDir; DisplayKey = "$guid\$ver ($viewLabel)"; RegPath = (ConvertTo-WmtClassesViewPath -SubPath "TypeLib\$guid\$ver" -View $view); ValueName = "HELPDIR"; Type = "Value"; Details = "Type library HELPDIR value points to a missing path in the $viewLabel registry view." })
+                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing HelpDir"; Data = $missingHelpDir; DisplayKey = "$guid\$ver ($viewLabel)"; RegPath = "$($target.RegPathPrefix)\$guid\$ver"; ValueName = "HELPDIR"; Type = "Value"; Details = "Type library HELPDIR value points to a missing path in $viewLabel." })
                                                     }
 
                                                     $helpKey = $null
@@ -31689,9 +31907,9 @@ if ($Action -eq "DeepClean") {
                                                         $helpKey = $numKey.OpenSubKey("HELPDIR", $false)
                                                         if ($helpKey) {
                                                             $helpDir = $helpKey.GetValue($null, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                                            $missingHelpDir = Get-WmtMissingRegistryPathTarget -RawValue $helpDir -RegistryView $view
+                                                            $missingHelpDir = Get-WmtMissingRegistryPathTarget -RawValue $helpDir -RegistryView $probeView
                                                             if ($missingHelpDir) {
-                                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing HelpDir"; Data = $missingHelpDir; DisplayKey = "$guid\$ver\HELPDIR ($viewLabel)"; RegPath = (ConvertTo-WmtClassesViewPath -SubPath "TypeLib\$guid\$ver\HELPDIR" -View $view); ValueName = $null; Type = "Key"; Details = "Type library HELPDIR default path points to a missing path in the $viewLabel registry view." })
+                                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing HelpDir"; Data = $missingHelpDir; DisplayKey = "$guid\$ver\HELPDIR ($viewLabel)"; RegPath = "$($target.RegPathPrefix)\$guid\$ver\HELPDIR"; ValueName = $null; Type = "Key"; Details = "Type library HELPDIR default path points to a missing path in $viewLabel." })
                                                             }
                                                         }
                                                     }
@@ -31717,9 +31935,9 @@ if ($Action -eq "DeepClean") {
                                                                     if (-not $platformKey) { continue }
 
                                                                     $typeLibPath = $platformKey.GetValue($null, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                                                    $missingTypeLibPath = Get-WmtMissingRegistryPathTarget -RawValue $typeLibPath -RegistryView $view
+                                                                    $missingTypeLibPath = Get-WmtMissingRegistryPathTarget -RawValue $typeLibPath -RegistryView $probeView
                                                                     if ($missingTypeLibPath) {
-                                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing TypeLib Path"; Data = $missingTypeLibPath; DisplayKey = "$guid\$ver\$locale\$platform ($viewLabel)"; RegPath = (ConvertTo-WmtClassesViewPath -SubPath "TypeLib\$guid\$ver\$locale\$platform" -View $view); ValueName = $null; Type = "Key"; Details = "Type library $platform default path points to a missing file or folder in the $viewLabel registry view." })
+                                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing TypeLib Path"; Data = $missingTypeLibPath; DisplayKey = "$guid\$ver\$locale\$platform ($viewLabel)"; RegPath = "$($target.RegPathPrefix)\$guid\$ver\$locale\$platform"; ValueName = $null; Type = "Key"; Details = "Type library $platform default path points to a missing file or folder in $viewLabel." })
                                                                     }
                                                                 }
                                                                 catch {}
@@ -31749,7 +31967,7 @@ if ($Action -eq "DeepClean") {
                         catch {}
                         finally {
                             if ($tlKey) { $tlKey.Close() }
-                            if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -31758,33 +31976,43 @@ if ($Action -eq "DeepClean") {
                 # 13. DEFAULT ICONS
                 if ($SelectedScans -contains "Icons") {
                     $SyncHash.Status = "Scanning Default Icons..."
-                    foreach ($view in @([Microsoft.Win32.RegistryView]::Default)) {
+                    # Physical class stores only. A merged DefaultIcon finding
+                    # can delete the other store's valid icon registration.
+                    $iconTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtPhysicalClassStoreTargets -Targets $iconTargets -SubPath "" -Label "Default icons"
+
+                    foreach ($target in $iconTargets) {
                         $root = $null
+                        $probeView = Get-WmtClassStoreProbeView -Target $target
                         try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $viewLabel = Get-WmtRegistryViewLabel $view
+                            $root = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if (-not $root) { continue }
                             $names = $root.GetSubKeyNames(); $total = $names.Count; $i = 0
                             foreach ($ext in $names) {
-                                $i++; & $Tick "Scanning Icon ($viewLabel): $ext" $i $total
+                                $i++; & $Tick "Scanning Icon ($($target.Label)): $ext" $i $total
+                                $iconKey = $null
                                 try {
-                                    $iconKey = $root.OpenSubKey("$ext\DefaultIcon")
+                                    $iconKey = $root.OpenSubKey("$ext\DefaultIcon", $false)
                                     if ($iconKey) {
                                         $val = $iconKey.GetValue($null)
                                         if ($val) {
                                             $cleanPath = Get-RealExePath $val
-                                            if ($cleanPath -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $cleanPath) -and -not (Test-IsProtectedWindowsPath $cleanPath) -and -not (Test-PathExists $cleanPath) -and $cleanPath -notmatch "%1") {
-                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Invalid Default Icon"; Data = $cleanPath; DisplayKey = "$ext ($viewLabel)"; RegPath = (ConvertTo-WmtClassesViewPath -SubPath "$ext\DefaultIcon" -View $view); ValueName = $null; Type = "Key"; Details = "DefaultIcon path is missing in the $viewLabel registry view." })
+                                            if ($cleanPath -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $cleanPath) -and -not (Test-IsProtectedWindowsPath $cleanPath) -and -not (Test-PathExists -Path $cleanPath -RegistryView $probeView) -and $cleanPath -notmatch "%1") {
+                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Invalid Default Icon"; Data = $cleanPath; DisplayKey = "$ext ($($target.Label))"; RegPath = "$($target.RegPathPrefix)\$ext\DefaultIcon"; ValueName = $null; Type = "Key"; Details = "DefaultIcon path is missing in $($target.Label)." })
                                             }
                                         }
-                                        $iconKey.Close()
                                     }
                                 }
                                 catch {}
+                                finally {
+                                    if ($iconKey) { $iconKey.Close() }
+                                }
                             }
                         }
                         catch {}
                         finally {
                             if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -31914,67 +32142,82 @@ if ($Action -eq "DeepClean") {
                 # 21. CONTEXT MENU HANDLERS (shell\ext\* and shell\registercommands\*)
                 if ($SelectedScans -contains "ContextMenu") {
                     $SyncHash.Status = "Scanning Context Menu Handlers..."
-                    foreach ($view in @([Microsoft.Win32.RegistryView]::Default)) {
+                    # Physical class-store scan: an HKCR command-key deletion
+                    # would also remove a valid same-named handler from the
+                    # other store, and merged HKCR hides the 32-bit stores.
+                    $contextTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtPhysicalClassStoreTargets -Targets $contextTargets -SubPath "" -Label "Context menus"
+
+                    foreach ($target in $contextTargets) {
                         $root = $null
+                        $probeView = Get-WmtClassStoreProbeView -Target $target
                         try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $viewLabel = Get-WmtRegistryViewLabel $view
+                            $root = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if (-not $root) { continue }
                             $names = $root.GetSubKeyNames()
                             $total = [math]::Max($names.Count, 1); $i = 0
                             foreach ($ext in $names) {
-                                $i++; & $Tick "Scanning Context Menu ($viewLabel): $ext" $i $total
+                                $i++; & $Tick "Scanning Context Menu ($($target.Label)): $ext" $i $total
                                 $extKey = $null
                                 try {
                                     $extKey = $root.OpenSubKey($ext, $false)
                                     if (-not $extKey) { continue }
                                     $shellKey = $extKey.OpenSubKey("shell", $false)
                                     if ($shellKey) {
-                                        foreach ($verb in $shellKey.GetSubKeyNames()) {
-                                            $verbKey = $null
-                                            try {
-                                                $verbKey = $shellKey.OpenSubKey($verb, $false)
-                                                if (-not $verbKey) { continue }
+                                        try {
+                                            foreach ($verb in $shellKey.GetSubKeyNames()) {
+                                                $verbKey = $null
+                                                try {
+                                                    $verbKey = $shellKey.OpenSubKey($verb, $false)
+                                                    if (-not $verbKey) { continue }
 
-                                                $commandKey = $verbKey.OpenSubKey("command", $false)
-                                                if ($commandKey) {
-                                                    $cmd = [string]$commandKey.GetValue($null)
-                                                    $clean = Get-ServiceImageExecutablePath $cmd
-                                                    if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists $clean)) {
-                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{
-                                                                Problem    = "Invalid Context Menu Command"
-                                                                Data       = $clean
-                                                                DisplayKey = "$ext\shell\$verb ($viewLabel)"
-                                                                RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "$ext\shell\$verb\command" -View $view)
-                                                                ValueName  = $null
-                                                                Type       = "Key"
-                                                                Details    = "Context menu handler command points to a missing executable."
-                                                            })
+                                                    $commandKey = $verbKey.OpenSubKey("command", $false)
+                                                    if ($commandKey) {
+                                                        try {
+                                                            $cmd = [string]$commandKey.GetValue($null)
+                                                            $clean = Get-ServiceImageExecutablePath -RawString $cmd -RegistryView $probeView
+                                                            if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $probeView)) {
+                                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                                        Problem    = "Invalid Context Menu Command"
+                                                                        Data       = $clean
+                                                                        DisplayKey = "$ext\shell\$verb ($($target.Label))"
+                                                                        RegPath    = "$($target.RegPathPrefix)\$ext\shell\$verb\command"
+                                                                        ValueName  = $null
+                                                                        Type       = "Key"
+                                                                        Details    = "Context menu handler command points to a missing executable."
+                                                                    })
+                                                            }
+                                                        }
+                                                        finally {
+                                                            $commandKey.Close()
+                                                        }
                                                     }
-                                                    $commandKey.Close()
-                                                }
 
-                                                $delegateExec = [string]$verbKey.GetValue("DelegateExecute", $null)
-                                                if (-not [string]::IsNullOrWhiteSpace($delegateExec)) {
-                                                    $normalized = ConvertTo-WmtClsid $delegateExec
-                                                    if ($normalized -and -not (Test-WmtClsidExists $normalized)) {
-                                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{
-                                                                Problem    = "Orphaned Context Menu Delegate"
-                                                                Data       = $delegateExec
-                                                                DisplayKey = "$ext\shell\$verb ($viewLabel)"
-                                                                RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "$ext\shell\$verb" -View $view)
-                                                                ValueName  = "DelegateExecute"
-                                                                Type       = "Value"
-                                                                Details    = "Context menu DelegateExecute CLSID is not registered."
-                                                            })
+                                                    $delegateExec = [string]$verbKey.GetValue("DelegateExecute", $null)
+                                                    if (-not [string]::IsNullOrWhiteSpace($delegateExec)) {
+                                                        $normalized = ConvertTo-WmtClsid $delegateExec
+                                                        if ($normalized -and -not (Test-WmtClsidExists $normalized)) {
+                                                            [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                                    Problem    = "Orphaned Context Menu Delegate"
+                                                                    Data       = $delegateExec
+                                                                    DisplayKey = "$ext\shell\$verb ($($target.Label))"
+                                                                    RegPath    = "$($target.RegPathPrefix)\$ext\shell\$verb"
+                                                                    ValueName  = "DelegateExecute"
+                                                                    Type       = "Value"
+                                                                    Details    = "Context menu DelegateExecute CLSID is not registered."
+                                                                })
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            catch {}
-                                            finally {
-                                                if ($verbKey) { $verbKey.Close() }
+                                                catch {}
+                                                finally {
+                                                    if ($verbKey) { $verbKey.Close() }
+                                                }
                                             }
                                         }
-                                        $shellKey.Close()
+                                        finally {
+                                            $shellKey.Close()
+                                        }
                                     }
                                 }
                                 catch {}
@@ -31986,6 +32229,7 @@ if ($Action -eq "DeepClean") {
                         catch {}
                         finally {
                             if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -31994,16 +32238,22 @@ if ($Action -eq "DeepClean") {
                 # 22. URL PROTOCOL HANDLERS
                 if ($SelectedScans -contains "UrlProtocols") {
                     $SyncHash.Status = "Scanning URL Protocol Handlers..."
-                    foreach ($view in @([Microsoft.Win32.RegistryView]::Default)) {
+                    # Physical class stores only: a merged HKCR finding would
+                    # delete both the machine and per-user protocol handler.
+                    $urlTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtPhysicalClassStoreTargets -Targets $urlTargets -SubPath "" -Label "URL protocols"
+
+                    foreach ($target in $urlTargets) {
                         $root = $null
+                        $probeView = Get-WmtClassStoreProbeView -Target $target
                         try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $viewLabel = Get-WmtRegistryViewLabel $view
+                            $root = $target.Root.OpenSubKey($target.SubPath, $false)
+                            if (-not $root) { continue }
                             $names = $root.GetSubKeyNames()
                             $total = [math]::Max($names.Count, 1); $i = 0
                             foreach ($name in $names) {
-                                $i++; & $Tick "Scanning Protocol ($viewLabel): $name" $i $total
-                                if (-not ($name -match '^(?i)\w+(?::|$)')) { continue }
+                                $i++; & $Tick "Scanning Protocol ($($target.Label)): $name" $i $total
+                                if (-not ($name -match '^(?i)[a-z][a-z0-9+._-]*(?::|$)')) { continue }
 
                                 $protoKey = $null
                                 try {
@@ -32012,20 +32262,24 @@ if ($Action -eq "DeepClean") {
 
                                     $shellKey = $protoKey.OpenSubKey("shell\open\command", $false)
                                     if ($shellKey) {
-                                        $cmd = [string]$shellKey.GetValue($null)
-                                        $clean = Get-ServiceImageExecutablePath $cmd
-                                        if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists $clean)) {
-                                            [void]$SyncHash.Findings.Add([PSCustomObject]@{
-                                                    Problem    = "Invalid Protocol Handler"
-                                                    Data       = $clean
-                                                    DisplayKey = "$name ($viewLabel)"
-                                                    RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "$name\shell\open\command" -View $view)
-                                                    ValueName  = $null
-                                                    Type       = "Key"
-                                                    Details    = "URL protocol handler command points to a missing executable."
-                                                })
+                                        try {
+                                            $cmd = [string]$shellKey.GetValue($null)
+                                            $clean = Get-ServiceImageExecutablePath -RawString $cmd -RegistryView $probeView
+                                            if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $probeView)) {
+                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                        Problem    = "Invalid Protocol Handler"
+                                                        Data       = $clean
+                                                        DisplayKey = "$name ($($target.Label))"
+                                                        RegPath    = "$($target.RegPathPrefix)\$name\shell\open\command"
+                                                        ValueName  = $null
+                                                        Type       = "Key"
+                                                        Details    = "URL protocol handler command points to a missing executable."
+                                                    })
+                                            }
                                         }
-                                        $shellKey.Close()
+                                        finally {
+                                            $shellKey.Close()
+                                        }
                                     }
 
                                     $urlProtoVal = [string]$protoKey.GetValue("URL Protocol", $null)
@@ -32037,8 +32291,8 @@ if ($Action -eq "DeepClean") {
                                                 [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                         Problem    = "Orphaned Protocol CLSID"
                                                         Data       = $clsidVal
-                                                        DisplayKey = "$name ($viewLabel)"
-                                                        RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "$name" -View $view)
+                                                        DisplayKey = "$name ($($target.Label))"
+                                                        RegPath    = "$($target.RegPathPrefix)\$name"
                                                         ValueName  = "CLSID"
                                                         Type       = "Value"
                                                         Details    = "Protocol handler CLSID is not registered."
@@ -32056,6 +32310,7 @@ if ($Action -eq "DeepClean") {
                         catch {}
                         finally {
                             if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -32065,17 +32320,29 @@ if ($Action -eq "DeepClean") {
                 if ($SelectedScans -contains "OrphanedClsids") {
                     $SyncHash.Status = "Scanning Orphaned CLSID Servers..."
                     $serverSubkeys = @("InprocServer32", "LocalServer32", "LocalServer")
-                    foreach ($view in @([Microsoft.Win32.RegistryView]::Default)) {
-                        $root = $null
+                    # Scan physical class stores. A merged HKCR finding would be
+                    # deleted from both the machine and per-user stores, so a
+                    # stale registration in one store could remove a valid
+                    # same-named registration in the other.
+                    $orphanClsidTargets = [System.Collections.Generic.List[object]]::new()
+                    foreach ($view in @(Get-WmtRegistryViews)) {
+                        Add-WmtClassStoreScanTarget -Targets $orphanClsidTargets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View $view -SubPath "SOFTWARE\Classes\CLSID" -RegPathPrefix (ConvertTo-WmtClassesViewPath -SubPath "CLSID" -View $view -MachineStore) -Label "Machine classes, $(Get-WmtRegistryViewLabel $view)"
+                    }
+                    Add-WmtClassStoreScanTarget -Targets $orphanClsidTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\CLSID" -RegPathPrefix "HKCU:\Software\Classes\CLSID" -Label "Current user classes"
+                    if ([Environment]::Is64BitOperatingSystem) {
+                        Add-WmtClassStoreScanTarget -Targets $orphanClsidTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\WOW6432Node\CLSID" -RegPathPrefix "HKCU:\Software\Classes\WOW6432Node\CLSID" -Label "Current user classes, 32-bit"
+                    }
+
+                    foreach ($target in $orphanClsidTargets) {
+                        $clsidRoot = $null
+                        $probeView = Get-WmtClassStoreProbeView -Target $target
                         try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $viewLabel = Get-WmtRegistryViewLabel $view
-                            $clsidRoot = $root.OpenSubKey("CLSID", $false)
+                            $clsidRoot = $target.Root.OpenSubKey([string]$target.SubPath, $false)
                             if ($clsidRoot) {
                                 $names = $clsidRoot.GetSubKeyNames()
                                 $total = [math]::Max($names.Count, 1); $i = 0
                                 foreach ($clsid in $names) {
-                                    $i++; & $Tick "Scanning CLSID ($viewLabel): $clsid" $i $total
+                                    $i++; & $Tick "Scanning CLSID ($($target.Label)): $clsid" $i $total
                                     $clsidKey = $null
                                     try {
                                         $clsidKey = $clsidRoot.OpenSubKey($clsid, $false)
@@ -32100,23 +32367,23 @@ if ($Action -eq "DeepClean") {
                                                     elseif ($serverPath[0] -eq '%') { $fastCandidate = $true }
                                                     elseif ($serverPath.StartsWith('\SystemRoot\', [System.StringComparison]::OrdinalIgnoreCase) -or $serverPath.StartsWith('System32\', [System.StringComparison]::OrdinalIgnoreCase)) { $fastCandidate = $true }
                                                 }
-                                                if ($fastCandidate -and -not ($RegistryIs64BitOS -and [string]$view -eq "Registry32" -and $serverPath.IndexOf('%') -ge 0 -and
+                                                if ($fastCandidate -and -not ($RegistryIs64BitOS -and [string]$probeView -eq "Registry32" -and $serverPath.IndexOf('%') -ge 0 -and
                                                         ($serverPath.IndexOf('%CommonProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $serverPath.IndexOf('%ProgramFiles%', [System.StringComparison]::OrdinalIgnoreCase) -ge 0))) {
-                                                    if (Test-PathExists -Path $serverPath -RegistryView $view) { continue }
+                                                    if (Test-PathExists -Path $serverPath -RegistryView $probeView) { continue }
                                                 }
 
                                                 $clean = Get-RealExePath $serverPath
-                                                if ($clean -and $clean -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $view)) {
-                                                    $missingPath = Get-WmtMissingRegistryPathTarget -RawValue $serverPath -RegistryView $view
+                                                if ($clean -and $clean -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists -Path $clean -RegistryView $probeView)) {
+                                                    $missingPath = Get-WmtMissingRegistryPathTarget -RawValue $serverPath -RegistryView $probeView
                                                     if ($missingPath) {
                                                         [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                                 Problem    = "Orphaned $serverType"
                                                                 Data       = $missingPath
-                                                                DisplayKey = "$clsid ($viewLabel)"
-                                                                RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "CLSID\$clsid\$serverType" -View $view)
+                                                                DisplayKey = "$clsid ($($target.Label))"
+                                                                RegPath    = "$($target.RegPathPrefix)\$clsid\$serverType"
                                                                 ValueName  = $null
                                                                 Type       = "Key"
-                                                                Details    = "COM server $serverType points to a missing file in the $viewLabel registry view."
+                                                                Details    = "COM server $serverType points to a missing file in $($target.Label)."
                                                             })
                                                     }
                                                 }
@@ -32131,12 +32398,12 @@ if ($Action -eq "DeepClean") {
                                         if ($clsidKey) { $clsidKey.Close() }
                                     }
                                 }
-                                $clsidRoot.Close()
                             }
                         }
                         catch {}
                         finally {
-                            if ($root) { $root.Close() }
+                            if ($clsidRoot) { $clsidRoot.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -32367,11 +32634,15 @@ if ($Action -eq "DeepClean") {
                                                 DisplayKey = "$sourceName"
                                                 RegPath    = "HKLM:\$eventLogRoot\$sourceName"
                                                 ValueName  = "EventMessageFile"
-                                                Type       = "Value"
+                                                # ReviewOnly: EventMessageFile is a semicolon-
+                                                # separated DLL list. Only one entry is missing,
+                                                # so deleting the value would remove every valid
+                                                # message DLL and break the whole source.
+                                                Type       = "ReviewOnly"
                                                 SafeToFix  = $false
                                                 Risk       = "Review"
                                                 Confidence = "High"
-                                                Details    = "Event log source '$sourceName' references a missing message DLL: $candidate. The event log service will fail to format messages for this source."
+                                                Details    = "Event log source '$sourceName' references a missing message DLL: $candidate. EventMessageFile can contain several DLLs separated by semicolons; edit the value manually to remove only the missing entry."
                                             })
                                     }
                                 }
@@ -32393,11 +32664,14 @@ if ($Action -eq "DeepClean") {
                                                 DisplayKey = "$sourceName"
                                                 RegPath    = "HKLM:\$eventLogRoot\$sourceName"
                                                 ValueName  = "CategoryMessageFile"
-                                                Type       = "Value"
+                                                # ReviewOnly: the value is a semicolon-separated
+                                                # DLL list, so a value deletion would drop the
+                                                # valid category DLLs as well.
+                                                Type       = "ReviewOnly"
                                                 SafeToFix  = $false
                                                 Risk       = "Review"
                                                 Confidence = "High"
-                                                Details    = "Event log source '$sourceName' references a missing category message DLL: $candidate."
+                                                Details    = "Event log source '$sourceName' references a missing category message DLL: $candidate. CategoryMessageFile can contain several DLLs separated by semicolons; edit the value manually to remove only the missing entry."
                                             })
                                     }
                                 }
@@ -32419,11 +32693,13 @@ if ($Action -eq "DeepClean") {
                                                 DisplayKey = "$sourceName"
                                                 RegPath    = "HKLM:\$eventLogRoot\$sourceName"
                                                 ValueName  = "ParameterMessageFile"
-                                                Type       = "Value"
+                                                # ReviewOnly: semicolon-separated DLL list; a
+                                                # value deletion would remove the valid entries.
+                                                Type       = "ReviewOnly"
                                                 SafeToFix  = $false
                                                 Risk       = "Review"
                                                 Confidence = "High"
-                                                Details    = "Event log source '$sourceName' references a missing parameter message DLL: $candidate."
+                                                Details    = "Event log source '$sourceName' references a missing parameter message DLL: $candidate. ParameterMessageFile can contain several DLLs separated by semicolons; edit the value manually to remove only the missing entry."
                                             })
                                     }
                                 }
@@ -32447,12 +32723,17 @@ if ($Action -eq "DeepClean") {
                 #     ServiceParameters) is considered a valid DCOM registration and skipped.
                 if ($SelectedScans -contains "OrphanedAppIDs") {
                     $SyncHash.Status = "Scanning Orphaned AppIDs..."
-                    foreach ($view in @([Microsoft.Win32.RegistryView]::Default)) {
+                    # Physical class stores only. These findings are review-only,
+                    # but a manually selected HKCR path could still delete the
+                    # other store's valid AppID registration.
+                    $appIdTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtPhysicalClassStoreTargets -Targets $appIdTargets -SubPath "AppID" -Label "AppID"
+                    foreach ($target in $appIdTargets) {
                         $root = $null
                         try {
-                            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
-                            $viewLabel = Get-WmtRegistryViewLabel $view
-                            $appIdRoot = $root.OpenSubKey("AppID", $false)
+                            $root = $target.Root.OpenSubKey($target.SubPath, $false)
+                            $viewLabel = $target.Label
+                            $appIdRoot = $root
                             if ($appIdRoot) {
                                 $names = $appIdRoot.GetSubKeyNames()
                                 $total = [math]::Max($names.Count, 1); $i = 0
@@ -32547,7 +32828,7 @@ if ($Action -eq "DeepClean") {
                                                         Problem    = "Orphaned AppID"
                                                         Data       = $appIdName
                                                         DisplayKey = "$appIdName ($viewLabel)"
-                                                        RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "AppID\$appIdName" -View $view)
+                                                        RegPath    = "$($target.RegPathPrefix)\$appIdName"
                                                         ValueName  = $null
                                                         Type       = "Key"
                                                         SafeToFix  = $false
@@ -32568,15 +32849,15 @@ if ($Action -eq "DeepClean") {
                                             $hasContent = ($subNames.Count -gt 0) -or ($valNames.Count -gt 0)
 
                                             if (-not $hasContent) {
-                                                # Completely empty AppID key — check if any CLSID references it
-                                                $clsidKey = $root.OpenSubKey("CLSID\$clsidRef", $false)
-                                                if (-not $clsidKey) {
-                                                    # No CLSID key either — genuinely orphaned empty AppID
+                                                # Completely empty AppID key - check whether any
+                                                # registry view still has a CLSID with this GUID.
+                                                if (-not (Test-WmtClsidExists $clsidRef)) {
+                                                    # No CLSID key either - genuinely orphaned empty AppID
                                                     [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                             Problem    = "Orphaned AppID"
                                                             Data       = $clsidRef
                                                             DisplayKey = "$appIdName ($viewLabel)"
-                                                            RegPath    = (ConvertTo-WmtClassesViewPath -SubPath "AppID\$appIdName" -View $view)
+                                                            RegPath    = "$($target.RegPathPrefix)\$appIdName"
                                                             ValueName  = $null
                                                             Type       = "Key"
                                                             SafeToFix  = $false
@@ -32584,10 +32865,6 @@ if ($Action -eq "DeepClean") {
                                                             Confidence = "Medium"
                                                             Details    = "Empty GUID-named AppID $clsidRef has no subkeys, no values, and no corresponding CLSID key in the registry."
                                                         })
-                                                }
-                                                else {
-                                                    # CLSID key exists — AppID may be referenced by it
-                                                    $clsidKey.Close()
                                                 }
                                             }
                                             # If hasContent: the AppID key has values/subkeys, consider it valid
@@ -32601,12 +32878,12 @@ if ($Action -eq "DeepClean") {
                                         if ($appIdKey) { $appIdKey.Close() }
                                     }
                                 }
-                                $appIdRoot.Close()
                             }
                         }
                         catch {}
                         finally {
                             if ($root) { $root.Close() }
+                            if ($target.Root) { $target.Root.Close() }
                         }
                     }
                     & $EndCategory
@@ -32657,12 +32934,16 @@ if ($Action -eq "DeepClean") {
                                                     Data       = $expanded
                                                     DisplayKey = "$appName\$eventName"
                                                     RegPath    = "HKCU:\$schemesRoot\$appName\$eventName"
-                                                    ValueName  = $null
+                                                    # The sound path is the unnamed default value.
+                                                    # ValueName=$null is not a deletable value in
+                                                    # the cleanup path, so use the same (Default)
+                                                    # label as every other default-value finding.
+                                                    ValueName  = "(Default)"
                                                     Type       = "Value"
                                                     SafeToFix  = $true
                                                     Risk       = "Low"
                                                     Confidence = "High"
-                                                    Details    = "Sound event references a missing .wav file: $expanded. Cleanup replaces this value with an empty string (silence)."
+                                                    Details    = "Sound event references a missing .wav file: $expanded. Cleanup removes this event's default sound value, leaving it silent."
                                                 })
                                         }
                                     }
@@ -33028,7 +33309,11 @@ if ($Action -eq "DeepClean") {
                                                     DisplayKey = $dllName
                                                     RegPath    = "HKLM:\$lsaRoot"
                                                     ValueName  = $valName
-                                                    Type       = "Value"
+                                                    # ReviewOnly: the item is one DLL inside a shared
+                                                    # multi-string package list. A value deletion
+                                                    # would wipe every LSA package, so WMT must not
+                                                    # offer an action that removes the whole value.
+                                                    Type       = "ReviewOnly"
                                                     SafeToFix  = $false
                                                     Risk       = "High"
                                                     Confidence = "Medium"
@@ -33055,7 +33340,7 @@ if ($Action -eq "DeepClean") {
                                                         DisplayKey = $dllName
                                                         RegPath    = "HKLM:\$lsaRoot"
                                                         ValueName  = $valName
-                                                        Type       = "Value"
+                                                        Type       = "ReviewOnly"
                                                         SafeToFix  = $false
                                                         Risk       = "High"
                                                         Confidence = "Low"
@@ -33730,7 +34015,10 @@ if ($Action -eq "DeepClean") {
                                     DisplayKey = $prov
                                     RegPath    = "HKLM:\$poRoot"
                                     ValueName  = "ProviderOrder"
-                                    Type       = "Value"
+                                    # ReviewOnly: only one provider inside the shared
+                                    # comma-separated ProviderOrder value is bad. Deleting
+                                    # the value would remove every network provider.
+                                    Type       = "ReviewOnly"
                                     SafeToFix  = $false
                                     Risk       = "Medium"
                                     Confidence = "Medium"
@@ -33830,67 +34118,92 @@ if ($Action -eq "DeepClean") {
                     }
 
                     # --- Part B: Legacy DCOM entries with missing LocalServer32 / ServiceParameters ---
-                    $dcomRoot = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("AppID", $false)
-                    if ($dcomRoot) {
-                        $appIds = $dcomRoot.GetSubKeyNames()
-                        $total = [math]::Max($appIds.Count, 1); $i = 0
-                        foreach ($appId in $appIds) {
-                            $i++; & $Tick "Scanning DCOM AppID: $appId" $i $total
-                            try {
-                                $ak = $dcomRoot.OpenSubKey($appId, $false)
-                                if (-not $ak) { continue }
+                    # Scan the physical class stores instead of merged HKCR. A merged
+                    # finding would be deleted from both the machine and per-user
+                    # AppID stores, so a stale registration in one store could
+                    # remove a valid same-named registration in the other.
+                    $dcomTargets = [System.Collections.Generic.List[object]]::new()
+                    Add-WmtClassStoreScanTarget -Targets $dcomTargets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "SOFTWARE\Classes\AppID" -RegPathPrefix "HKLM:\SOFTWARE\Classes\AppID" -Label "Machine AppID"
+                    Add-WmtClassStoreScanTarget -Targets $dcomTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\AppID" -RegPathPrefix "HKCU:\Software\Classes\AppID" -Label "Current user AppID"
+                    if ([Environment]::Is64BitOperatingSystem) {
+                        Add-WmtClassStoreScanTarget -Targets $dcomTargets -Hive ([Microsoft.Win32.RegistryHive]::LocalMachine) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "SOFTWARE\Classes\WOW6432Node\AppID" -RegPathPrefix "HKLM:\SOFTWARE\Classes\WOW6432Node\AppID" -Label "Machine AppID, 32-bit"
+                        Add-WmtClassStoreScanTarget -Targets $dcomTargets -Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "Software\Classes\WOW6432Node\AppID" -RegPathPrefix "HKCU:\Software\Classes\WOW6432Node\AppID" -Label "Current user AppID, 32-bit"
+                    }
 
-                                # Check for LocalServer32 or ServiceParameters referencing missing binaries
-                                $ls32 = [string]$ak.GetValue("LocalServer32")
-                                $sp = [string]$ak.GetValue("ServiceParameters")
-                                $missing = $false
-                                $missingPath = ""
+                    foreach ($dcomTarget in $dcomTargets) {
+                        $dcomRoot = $null
+                        $dcomProbeView = Get-WmtClassStoreProbeView -Target $dcomTarget
+                        try {
+                            $dcomRoot = $dcomTarget.Root.OpenSubKey([string]$dcomTarget.SubPath, $false)
+                            if ($dcomRoot) {
+                                $appIds = $dcomRoot.GetSubKeyNames()
+                                $total = [math]::Max($appIds.Count, 1); $i = 0
+                                foreach ($appId in $appIds) {
+                                    $i++; & $Tick "Scanning DCOM AppID ($($dcomTarget.Label)): $appId" $i $total
+                                    $ak = $null
+                                    try {
+                                        $ak = $dcomRoot.OpenSubKey($appId, $false)
+                                        if (-not $ak) { continue }
 
-                                foreach ($exeRef in @($ls32, $sp)) {
-                                    if ([string]::IsNullOrWhiteSpace($exeRef)) { continue }
-                                    # Extract exe path from potential command-line args
-                                    $cleanPath = $exeRef.Trim('"').Trim()
-                                    if ($cleanPath -match '^(?i)([a-z]:\\[^\s"]+\.(?:exe|dll))') {
-                                        $cleanPath = $matches[1]
+                                        # Check for LocalServer32 or ServiceParameters referencing missing binaries
+                                        $ls32 = [string]$ak.GetValue("LocalServer32")
+                                        $sp = [string]$ak.GetValue("ServiceParameters")
+                                        $missing = $false
+                                        $missingPath = ""
+
+                                        foreach ($exeRef in @($ls32, $sp)) {
+                                            if ([string]::IsNullOrWhiteSpace($exeRef)) { continue }
+                                            # Extract exe path from potential command-line args
+                                            $cleanPath = $exeRef.Trim('"').Trim()
+                                            if ($cleanPath -match '^(?i)([a-z]:\\[^\s"]+\.(?:exe|dll))') {
+                                                $cleanPath = $matches[1]
+                                            }
+                                            $expanded = [Environment]::ExpandEnvironmentVariables($cleanPath)
+                                            if ($expanded -match '^(?i)[a-z]:\\' -and -not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists -Path $expanded -RegistryView $dcomProbeView)) {
+                                                $missing = $true
+                                                $missingPath = $expanded
+                                                break
+                                            }
+                                        }
+
+                                        # Skip if already covered by Orphaned AppID scan (empty/no subkeys GUID)
+                                        if (-not $missing) {
+                                            $subNames = $null; $valNames = $null
+                                            try { $subNames = @($ak.GetSubKeyNames()) } catch {}
+                                            try { $valNames = @($ak.GetValueNames()) } catch {}
+                                            if (($null -eq $subNames -or $subNames.Count -eq 0) -and ($null -eq $valNames -or $valNames.Count -eq 0)) {
+                                                continue
+                                            }
+                                        }
+
+                                        if ($missing) {
+                                            $dcomRegPath = "$($dcomTarget.RegPathPrefix)\$appId"
+                                            [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                Problem    = "Orphaned DCOM Application"
+                                                Data       = "DCOM AppID references missing binary: $missingPath"
+                                                DisplayKey = "$appId ($($dcomTarget.Label))"
+                                                RegPath    = $dcomRegPath
+                                                ValueName  = $null
+                                                Type       = "Key"
+                                                SafeToFix  = $true
+                                                Risk       = "Low"
+                                                Confidence = "Medium"
+                                                Details    = "DCOM AppID '$appId' in $($dcomTarget.Label) has a LocalServer32 or ServiceParameters value referencing '$missingPath' which no longer exists. This DCOM activation entry is orphaned."
+                                            })
+                                        }
                                     }
-                                    $expanded = [Environment]::ExpandEnvironmentVariables($cleanPath)
-                                    if ($expanded -match '^(?i)[a-z]:\\' -and -not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists $expanded)) {
-                                        $missing = $true
-                                        $missingPath = $expanded
-                                        break
+                                    catch {}
+                                    finally {
+                                        if ($ak) { $ak.Close() }
                                     }
                                 }
-
-                                # Skip if already covered by Orphaned AppID scan (empty/no subkeys GUID)
-                                if (-not $missing) {
-                                    $subNames = $null; $valNames = $null
-                                    try { $subNames = @($ak.GetSubKeyNames()) } catch {}
-                                    try { $valNames = @($ak.GetValueNames()) } catch {}
-                                    if (($null -eq $subNames -or $subNames.Count -eq 0) -and ($null -eq $valNames -or $valNames.Count -eq 0)) {
-                                        $ak.Close()
-                                        continue
-                                    }
-                                }
-
-                                if ($missing) {
-                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{
-                                        Problem    = "Orphaned DCOM Application"
-                                        Data       = "DCOM AppID references missing binary: $missingPath"
-                                        DisplayKey = $appId
-                                        RegPath    = "HKCR:\AppID\$appId"
-                                        ValueName  = $null
-                                        Type       = "Key"
-                                        SafeToFix  = $true
-                                        Risk       = "Low"
-                                        Confidence = "Medium"
-                                        Details    = "DCOM AppID '$appId' has a LocalServer32 or ServiceParameters value referencing '$missingPath' which no longer exists. This DCOM activation entry is orphaned."
-                                    })
-                                }
-                                $ak.Close()
                             }
-                            catch {}
                         }
-                        $dcomRoot.Close()
+                        catch {}
+                        finally {
+                            if ($dcomRoot) { $dcomRoot.Close() }
+                            if ($dcomTarget.Root) { $dcomTarget.Root.Close() }
+                        }
                     }
 
                     & $EndCategory

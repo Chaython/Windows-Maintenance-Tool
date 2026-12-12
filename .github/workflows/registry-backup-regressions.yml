@@ -561,12 +561,45 @@ jobs:
                       'Add-WmtRegExeTarget',
                       'ConvertTo-WmtRegExeKeyDeleteTargets',
                       'ConvertTo-WmtRegistryValueRegFileLine',
+                      'Get-WmtRegFileUnicodeBytes',
+                      'Test-WmtRegFileUnpairedSurrogate',
                       'Get-WmtRestorePointSnapshot',
                       'Test-WmtRestorePointCreated',
                       'Invoke-WmtRestorePointCreation',
                       'Backup-RegKey'
                   )) {
                   Assert-True ($body -match [regex]::Escape('"' + $name + '"')) "Cleanup worker helper list is missing $name."
+              }
+
+              # The injected helpers are copied as bare definitions into a fresh
+              # runspace. Any helper they call must also be injected; otherwise the
+              # call fails at runtime and a value backup silently falls back to a
+              # whole-key reg.exe export that also captures sibling values.
+              $workerHelperNames = @(Get-CleanupWorkerFunctionNames)
+              $workerHelperSet = [System.Collections.Generic.HashSet[string]]::new(
+                  [string[]]$workerHelperNames,
+                  [System.StringComparer]::OrdinalIgnoreCase
+              )
+              foreach ($workerHelperName in $workerHelperNames) {
+                  $workerHelperText = Get-ProductionFunctionText -Name $workerHelperName
+                  $helperTokens = $null
+                  $helperErrors = $null
+                  $helperAst = [System.Management.Automation.Language.Parser]::ParseInput(
+                      $workerHelperText,
+                      [ref]$helperTokens,
+                      [ref]$helperErrors
+                  )
+                  foreach ($commandAst in $helperAst.FindAll({
+                              param($candidate)
+                              $candidate -is [System.Management.Automation.Language.CommandAst]
+                          }, $true)) {
+                      $calledName = [string]$commandAst.GetCommandName()
+                      if ([string]::IsNullOrWhiteSpace($calledName)) { continue }
+                      if ($workerHelperSet.Contains($calledName)) { continue }
+                      $commandInfo = Get-Command -Name $calledName -ErrorAction SilentlyContinue
+                      if ($commandInfo -and $commandInfo.CommandType -in @('Cmdlet', 'Alias', 'Application')) { continue }
+                      throw "Cleanup worker helper $workerHelperName calls $calledName, which is not injected into the worker runspace."
+                  }
               }
 
               Assert-True ($source -match [regex]::Escape('Invoke-WmtRestorePointCreation -Description "WMT DeepClean"')) 'DeepClean no longer creates and verifies its restore point through the checked helper.'
@@ -594,6 +627,86 @@ jobs:
               $removeForcedText = Get-ProductionFunctionText -Name 'Remove-RegKeyForced'
               foreach ($classAlias in @('Classes\\WOW6432Node', 'WOW6432Node\\Classes')) {
                   Assert-True ($removeForcedText -match [regex]::Escape($classAlias)) "The key-delete ACL unlock gate is missing the $classAlias class-store alias."
+              }
+          }
+
+          function Test-ComScanShadowSafety {
+              # The HKCR COM targets are merged-view fallbacks. A CLSID already
+              # enumerated from a physical store must not be added again under
+              # HKCR: deleting an HKCR finding reaches both class stores, so a
+              # duplicate could remove a valid registration that was shadowed by
+              # a stale one in the other store.
+              Assert-True ($source -match [regex]::Escape('$seenComClsids')) 'The COM scan no longer tracks CLSIDs seen in physical class stores.'
+              Assert-True ($source -match [regex]::Escape('$isMergedComTarget = ([string]$target.RegPathPrefix) -match ''^(?i)HKCR:''')) 'The COM scan no longer identifies HKCR merged targets.'
+              Assert-True ($source -match [regex]::Escape('if (-not $seenComClsids.Add($id)) { continue }')) 'A merged HKCR target no longer skips CLSIDs already seen in a physical store.'
+              Assert-True ($source -match [regex]::Escape('[void]$seenComClsids.Add($id)')) 'Physical class-store scans no longer record their CLSIDs.'
+              $machineTarget = $source.IndexOf('[Microsoft.Win32.RegistryHive]::LocalMachine) -View $view -SubPath "SOFTWARE\Classes\CLSID"')
+              $mergedTarget = $source.IndexOf('[Microsoft.Win32.RegistryHive]::ClassesRoot) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath "CLSID"')
+              Assert-True ($machineTarget -ge 0 -and $mergedTarget -gt $machineTarget) 'The merged HKCR COM scan no longer runs after the physical machine scan.'
+              Assert-True ($source -match [regex]::Escape('$dedupeKey = "$RegPath`0$ServerSubKey`0$cleanServerPath"')) 'COM server findings are deduplicated by CLSID instead of physical path, so a stale twin in another class store can be missed.'
+              Assert-True ($source -match [regex]::Escape('$dedupeMalformedKey = "$RegPath`0MalformedAttachedArgument`0$($malformedCommand.RawCommand)"')) 'Malformed COM server findings are deduplicated by CLSID instead of physical path.'
+              Assert-True ($source -match [regex]::Escape('[switch]$MachineStore')) 'ConvertTo-WmtClassesViewPath no longer distinguishes a machine-only scan.'
+              Assert-True ($source -match [regex]::Escape('-RegPathPrefix (ConvertTo-WmtClassesViewPath -SubPath "CLSID" -View $view -MachineStore)')) 'The machine COM scan is no longer labeled with a machine-only class path.'
+              # A CLSID registered only in another loaded user's 32-bit class
+              # store must count as present; otherwise the namespace scan offers
+              # to delete a valid per-user registration.
+              Assert-True ($source -match [regex]::Escape('"$sid`_Classes"')) 'The per-user CLSID existence check no longer inspects the loaded <sid>_Classes view.'
+              Assert-True ($source -match [regex]::Escape('Software\Classes\WOW6432Node\CLSID\$normalized')) 'The per-user CLSID existence check no longer inspects the 32-bit class store.'
+              # DCOM AppIDs must be scanned per physical store. A merged HKCR
+              # finding would delete both the machine and per-user AppID keys.
+              Assert-True ($source -match [regex]::Escape('-SubPath "SOFTWARE\Classes\AppID" -RegPathPrefix "HKLM:\SOFTWARE\Classes\AppID"')) 'The DCOM AppID scan no longer reads the physical machine class store.'
+              Assert-True ($source -match [regex]::Escape('-SubPath "Software\Classes\AppID" -RegPathPrefix "HKCU:\Software\Classes\AppID"')) 'The DCOM AppID scan no longer reads the physical per-user class store.'
+              Assert-True ($source -match [regex]::Escape('-SubPath "SOFTWARE\Classes\WOW6432Node\AppID" -RegPathPrefix "HKLM:\SOFTWARE\Classes\WOW6432Node\AppID"')) 'The DCOM AppID scan no longer reads the physical 32-bit machine class store.'
+              Assert-True ($source -notmatch [regex]::Escape('RegPath    = "HKCR:\AppID\$appId"')) 'The DCOM AppID scan still labels findings with the merged HKCR path.'
+              $orphanStart = $source.IndexOf('# 23. ORPHANED CLSID SERVERS')
+              $orphanEnd = $source.IndexOf('# 24. APPPATH EXECUTABLE VALIDATION', $orphanStart)
+              Assert-True ($orphanStart -ge 0 -and $orphanEnd -gt $orphanStart) 'The orphaned CLSID scan block could not be located.'
+              $orphanText = $source.Substring($orphanStart, $orphanEnd - $orphanStart)
+              Assert-True ($orphanText -match [regex]::Escape('$orphanClsidTargets')) 'The orphaned CLSID scan no longer builds physical class-store targets.'
+              Assert-True ($orphanText -match [regex]::Escape('RegPath    = "$($target.RegPathPrefix)\$clsid\$serverType"')) 'The orphaned CLSID scan no longer labels findings with a physical class-store path.'
+              Assert-True ($orphanText -notmatch [regex]::Escape('OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot')) 'The orphaned CLSID scan still reads the merged HKCR view.'
+          }
+
+          function Test-PhysicalClassStoreScans {
+              # Every Classes scan that can produce a deletable key/value finding
+              # must operate on a physical store. A merged HKCR path can delete
+              # the other store's valid registration, and the merged view never
+              # sees the 32-bit WOW6432Node stores.
+              Assert-True ($source -match [regex]::Escape('function Add-WmtPhysicalClassStoreTargets')) 'The physical class-store target builder is missing.'
+              Assert-True ($source -match [regex]::Escape('$machineWowSubPath = "SOFTWARE\Classes\WOW6432Node"')) 'The physical class-store target builder no longer reaches the 32-bit machine store.'
+              Assert-True ($source -match [regex]::Escape('$userWowSubPath = "Software\Classes\WOW6432Node"')) 'The physical class-store target builder no longer reaches the 32-bit per-user store.'
+              Assert-True ($source -match [regex]::Escape('-Hive ([Microsoft.Win32.RegistryHive]::CurrentUser) -View ([Microsoft.Win32.RegistryView]::Default) -SubPath $userSubPath')) 'The physical class-store target builder no longer reaches the per-user store.'
+              Assert-True ($source -match [regex]::Escape('-SubPath "Software\Classes\WOW6432Node" -HkcuLabel "HKCU\Software\Classes\WOW6432Node"')) 'The per-user shell command scan no longer covers the 32-bit per-user class store.'
+              Assert-True ($source -match [regex]::Escape('function Get-WmtClassStoreProbeView')) 'The class-store probe-view helper is missing.'
+              Assert-True ($source -match [regex]::Escape("([string]`$Target.SubPath -match '(?i)(?:^|\\)WOW6432Node(?:\\|$)'")) 'The probe-view helper no longer recognizes WOW6432Node targets.'
+              Assert-True ($source -match [regex]::Escape('$probeView = Get-WmtClassStoreProbeView -Target $target')) 'A physical class-store scan still probes paths with the wrong registry view.'
+              Assert-True ($source -match [regex]::Escape('$comProbeView = Get-WmtClassStoreProbeView -Target $target')) 'The COM scan no longer probes 32-bit server paths with the 32-bit view.'
+              Assert-True ($source -match [regex]::Escape('$dcomProbeView = Get-WmtClassStoreProbeView -Target $dcomTarget')) 'The DCOM scan no longer probes 32-bit server paths with the 32-bit view.'
+              Assert-True ($source -match [regex]::Escape("'(?i)%ProgramFiles%', [System.Text.RegularExpressions.MatchEvaluator]")) 'The executable-path helper no longer remaps %ProgramFiles% for 32-bit stores.'
+              Assert-True ($source -match [regex]::Escape('Get-ServiceImageExecutablePath -RawString $debugger -RegistryView $view')) 'The IFEO debugger scan no longer probes paths in the registry view where the entry lives.'
+              Assert-True ($source -match [regex]::Escape('Get-ServiceImageExecutablePath -RawString $dllPath -RegistryView $view')) 'The IFEO verifier scan no longer probes DLL paths in the registry view where the entry lives.'
+              Assert-True ($source -match [regex]::Escape('Get-ServiceImageExecutablePath -RawString $monitor -RegistryView $view')) 'The SilentProcessExit scan no longer probes paths in the registry view where the entry lives.'
+
+              $scanBlocks = @(
+                  @{ Name = 'file extensions'; Start = '# 2. FILE EXTENSIONS'; End = '# 3. USER FILE EXTS'; Marker = '$extTargets' },
+                  @{ Name = 'applications/ProgIDs'; Start = '# 5. APPLICATIONS & PROGIDs'; End = '# 6. UNINSTALLERS'; Marker = '$appTargets' },
+                  @{ Name = 'shell extensions'; Start = '# 12. SHELL EXTENSIONS'; End = '# 13. EXPLORER NAMESPACE'; Marker = '$handlerTargets' },
+                  @{ Name = 'type libraries'; Start = '# 12. TYPE LIBRARIES'; End = '# 13. DEFAULT ICONS'; Marker = '$typeLibTargets' },
+                  @{ Name = 'default icons'; Start = '# 13. DEFAULT ICONS'; End = '# 14. SHARED DLLs'; Marker = '$iconTargets' },
+                  @{ Name = 'context menus'; Start = '# 21. CONTEXT MENU HANDLERS'; End = '# 22. URL PROTOCOL HANDLERS'; Marker = '$contextTargets' },
+                  @{ Name = 'URL protocols'; Start = '# 22. URL PROTOCOL HANDLERS'; End = '# 23. ORPHANED CLSID SERVERS'; Marker = '$urlTargets' },
+                  @{ Name = 'orphaned CLSID servers'; Start = '# 23. ORPHANED CLSID SERVERS'; End = '# 24. APPPATH EXECUTABLE VALIDATION'; Marker = '$orphanClsidTargets' },
+                  @{ Name = 'orphaned AppIDs'; Start = '# 28. ORPHANED APPIDs'; End = '# 29. BROKEN SOUND SCHEME REFERENCES'; Marker = '$appIdTargets' }
+              )
+              foreach ($block in $scanBlocks) {
+                  $start = $source.IndexOf($block.Start)
+                  $end = $source.IndexOf($block.End, $start)
+                  Assert-True ($start -ge 0 -and $end -gt $start) "The $($block.Name) scan block could not be located."
+                  if ($start -lt 0 -or $end -le $start) { continue }
+                  $blockText = $source.Substring($start, $end - $start)
+                  Assert-True ($blockText -match [regex]::Escape($block.Marker)) "The $($block.Name) scan no longer builds physical class-store targets."
+                  Assert-True ($blockText -notmatch [regex]::Escape('OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot')) "The $($block.Name) scan still reads the merged HKCR view."
+                  Assert-True ($blockText -notmatch 'RegPath\s*=\s*(\(ConvertTo-WmtClassesViewPath|"HKCR:)') "The $($block.Name) scan still emits a merged HKCR deletion path."
               }
           }
 
@@ -671,20 +784,39 @@ jobs:
                       'HKEY_CURRENT_USER\Software\Classes\WOW6432Node',
                       'HKU:\S-1-5-21-1-2-3-1001',
                       'HKU:\S-1-5-21-1-2-3-1001\Software\Classes',
-                      'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes'
+                      'HKU:\S-1-5-21-1-2-3-1001_Classes',
+                      'HKU:\S-1-5-21-1-2-3-1001_Classes\WOW6432Node',
+                      'HKU:\S-1-5-21-1-2-3-1001_Classes\CLSID',
+                      'HKU:\S-1-5-21-1-2-3-1001_Classes\WOW6432Node\TypeLib',
+                      'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes',
+                      'HKCR:\CLSID',
+                      'HKCR:\Interface',
+                      'HKCR:\TypeLib',
+                      'HKCR:\AppID',
+                      'HKCR:\RuntimeClass',
+                      'HKCR:\PackagedCom',
+                      'HKCR:\WOW6432Node\CLSID',
+                      'HKLM:\SOFTWARE\Classes\CLSID',
+                      'HKLM:\SOFTWARE\Classes\TypeLib',
+                      'HKLM:\SOFTWARE\Classes\WOW6432Node\AppID',
+                      'HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID',
+                      'HKCU:\Software\Classes\CLSID',
+                      'HKCU:\Software\Classes\WOW6432Node\Interface',
+                      'HKU:\S-1-5-21-1-2-3-1001\Software\Classes\TypeLib',
+                      'Registry::HKEY_CLASSES_ROOT\CLSID'
                   )) {
                   Assert-True (Test-WmtRegistrySharedStoreRoot -Path $sharedRoot) "A shared registry store root was not recognized: $sharedRoot"
               }
               foreach ($storeChild in @(
                       'HKLM:\SOFTWARE',
-                      'HKLM:\SOFTWARE\Classes\CLSID',
+                      'HKLM:\SOFTWARE\Classes\CLSID\{00000000-0000-0000-0000-000000000000}',
                       'HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\{00000000-0000-0000-0000-000000000000}',
-                      'HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID',
-                      'HKCR:\WOW6432Node\CLSID',
                       'HKCU:\Software\Classes\WMT_Test',
                       'HKCU:\Software\Classes\WOW6432Node\WMT_Test',
                       'HKU:\S-1-5-21-1-2-3-1001\Software\Classes\WMT_Test',
                       'HKU:\S-1-5-21-1-2-3-1001\Software\Microsoft',
+                      'HKU:\S-1-5-21-1-2-3-1001_Classes\CLSID\{00000000-0000-0000-0000-000000000000}',
+                      'HKU:\S-1-5-21-1-2-3-1001_Classes\WMT_Test',
                       ''
                   )) {
                   Assert-True (-not (Test-WmtRegistrySharedStoreRoot -Path $storeChild)) "A normal registry entry was rejected as a shared store root: $storeChild"
@@ -696,6 +828,10 @@ jobs:
               Assert-Equal 0 (@(ConvertTo-WmtRegistryDeleteTargetSet -Path 'HKLM:\SOFTWARE\Classes').Count) 'A shared class store expanded into native delete targets.'
               Assert-Equal 0 (@(ConvertTo-WmtRegExeKeyDeleteTargets -Path 'HKCU:\Software\Classes').Count) 'A shared class store expanded into reg.exe delete targets.'
               Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKCR:\WOW6432Node').Count) 'A shared class store expanded into backup targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryDeleteTargetSet -Path 'HKCR:\CLSID').Count) 'The COM class category root expanded into native delete targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegExeKeyDeleteTargets -Path 'HKCR:\TypeLib').Count) 'The type library category root expanded into reg.exe delete targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKLM:\SOFTWARE\Classes\Interface').Count) 'The machine interface category root expanded into backup targets.'
+              Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKCU:\Software\Classes\AppID').Count) 'The per-user AppID category root expanded into backup targets.'
               Assert-Equal 0 (@(ConvertTo-WmtRegistryBackupPaths -Path 'HKU:\S-1-5-21-1-2-3-1001').Count) 'A loaded-user root expanded into backup targets.'
 
               $backupFile = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_HiveRootBackup_{0}.reg" -f ([guid]::NewGuid().ToString('N')))
@@ -754,6 +890,102 @@ jobs:
                   Assert-True (Test-Path -LiteralPath ([string]$regExeCandidate) -PathType Leaf) 'A reg.exe candidate does not exist.'
               }
               Assert-True ($source -notmatch [regex]::Escape("`$candidates += 'reg.exe'")) 'The reg.exe candidate list still falls back to PATH.'
+          }
+
+          function Test-SharedValueListSafety {
+              # These findings target one element of a shared list value (the LSA
+              # package lists, the semicolon-separated EventLog/Verifier DLL
+              # lists, and the comma-separated network ProviderOrder). A value
+              # action would delete every element in the list, so they must stay
+              # ReviewOnly even when a user selects them manually.
+              $findingAsts = @($ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.HashtableAst]
+                      }, $true))
+
+              foreach ($case in @(
+                      'Invalid LSA Security Package DLL',
+                      'Invalid Authentication Package DLL',
+                      'Invalid Network Provider Path',
+                      'Invalid EventLog Message DLL',
+                      'Invalid EventLog Category DLL',
+                      'Invalid EventLog Parameter DLL',
+                      'Invalid IFEO Verifier DLL'
+                  )) {
+                  $match = $null
+                  foreach ($candidate in $findingAsts) {
+                      foreach ($kv in $candidate.KeyValuePairs) {
+                          if ($kv.Item1 -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                              $kv.Item1.Value -eq 'Problem' -and
+                              $kv.Item2.Extent.Text -eq "`"$case`"") {
+                              $match = $candidate
+                              break
+                          }
+                      }
+                      if ($match) { break }
+                  }
+
+                  Assert-True ($null -ne $match) "Could not locate the shared-list finding: $case"
+                  if ($null -eq $match) { continue }
+
+                  $typeText = $null
+                  foreach ($kv in $match.KeyValuePairs) {
+                      if ($kv.Item1 -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $kv.Item1.Value -eq 'Type') {
+                          $typeText = $kv.Item2.Extent.Text
+                          break
+                      }
+                  }
+                  Assert-True ($null -ne $typeText) "The shared-list finding has no Type: $case"
+                  Assert-True ($typeText -match '"ReviewOnly"') "The shared-list finding is not ReviewOnly: $case ($typeText)"
+                  Assert-True ($typeText -notmatch '"(?:Value|Key|SetValue)"') "The shared-list finding still offers a whole-value or whole-key deletion: $case"
+              }
+          }
+
+          function Test-DefaultValueFindingTargets {
+              # A finding with Type="Value" must name a deletable value. The
+              # cleanup path treats $null as "no value name", so a default-value
+              # finding written as ValueName=$null silently reports success
+              # without deleting anything. Default values must use (Default).
+              $badFindings = [System.Collections.Generic.List[string]]::new()
+              $findingAsts = @($ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.HashtableAst]
+                      }, $true))
+              foreach ($candidate in $findingAsts) {
+                  $problem = $null
+                  $typeText = $null
+                  $valueNameText = $null
+                  foreach ($kv in $candidate.KeyValuePairs) {
+                      if ($kv.Item1 -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+                      switch ($kv.Item1.Value) {
+                          'Problem' { $problem = $kv.Item2.Extent.Text.Trim('"') }
+                          'Type' { $typeText = $kv.Item2.Extent.Text }
+                          'ValueName' { $valueNameText = $kv.Item2.Extent.Text }
+                      }
+                  }
+                  if ($typeText -match '"Value"' -and $valueNameText -eq '$null') {
+                      [void]$badFindings.Add([string]$problem)
+                  }
+              }
+              Assert-Equal 0 $badFindings.Count ("Value findings without a deletable value name: " + ($badFindings -join ', '))
+
+              # The Missing Sound File finding is a default value. It must use
+              # the (Default) label so backup and deletion resolve @=.
+              $soundStart = $source.IndexOf('Problem    = "Missing Sound File"')
+              Assert-True ($soundStart -ge 0) 'Could not locate the Missing Sound File finding.'
+              if ($soundStart -ge 0) {
+                  $soundBlock = $source.Substring($soundStart, [Math]::Min(900, $source.Length - $soundStart))
+                  Assert-True ($soundBlock -match 'ValueName\s*=\s*"\(Default\)"') 'Missing Sound File does not target the default value.'
+              }
+
+              # The App Module Cache finding must remove only the Modules cache,
+              # not the whole HKCU\Software\<app> root key.
+              $moduleStart = $source.IndexOf('Problem = "Obsolete App Module Cache"')
+              Assert-True ($moduleStart -ge 0) 'Could not locate the Obsolete App Module Cache finding.'
+              if ($moduleStart -ge 0) {
+                  $moduleBlock = $source.Substring($moduleStart, [Math]::Min(700, $source.Length - $moduleStart))
+                  Assert-True ($moduleBlock -match 'RegPath\s*=\s*"\$\(\$target\.RegPrefix\)\\\$appName\\Modules"') 'Obsolete App Module Cache still targets the whole app root key.'
+              }
           }
 
           function Test-ProtectedKeyExistenceDetection {
@@ -1302,8 +1534,12 @@ jobs:
               Test-DefaultValueDeletion
               Test-UpdateBackupOrdering
               Test-WorkerHelperInjection
+              Test-ComScanShadowSafety
+              Test-PhysicalClassStoreScans
               Test-RegExeDeleteFallbackSafety
               Test-HiveRootAndRegExeGuards
+              Test-SharedValueListSafety
+              Test-DefaultValueFindingTargets
               Test-ProtectedKeyExistenceDetection
               Test-PendingRenamePairEncoding
               Test-RegFileSurrogateSafety
@@ -1776,6 +2012,7 @@ jobs:
               $runspaceAbsentRoot = Join-Path $workerBase 'RunspaceAbsent'
               New-Item -Path $runspaceRoot -Force | Out-Null
               Set-ItemProperty -LiteralPath $runspaceRoot -Name 'RemoveViaRunspace' -Value 'runspace value'
+              Set-ItemProperty -LiteralPath $runspaceRoot -Name 'KeepSibling' -Value 'sibling value'
               $runspaceOutcome = Invoke-TestCleanupWorkerInRunspace -Items @(
                   (New-TestCleanupItem -RegPath $runspaceRoot -ValueName 'RemoveViaRunspace' -Type 'Value')
                   (New-TestCleanupItem -RegPath $runspaceAbsentRoot -Type 'Key')
@@ -1787,6 +2024,11 @@ jobs:
               Assert-True ($null -eq (Get-ItemProperty -LiteralPath $runspaceRoot -Name 'RemoveViaRunspace' -ErrorAction SilentlyContinue)) 'The runspace worker did not remove the selected value.'
               $runspaceBackupText = Get-Content -LiteralPath ([string]$runspaceOutcome.Result.BackupFile) -Raw -Encoding Unicode
               Assert-True ($runspaceBackupText -match '"RemoveViaRunspace"=') 'The runspace backup is missing the removed value.'
+              # A native value backup records only the selected value. A whole-key
+              # reg.exe fallback would also capture KeepSibling, which proves the
+              # worker lost a helper across the runspace boundary.
+              Assert-True ($runspaceBackupText -notmatch '"KeepSibling"=') 'The runspace value backup captured a sibling value, so it fell back to a whole-key export.'
+              Assert-Equal 'sibling value' ([string](Get-ItemProperty -LiteralPath $runspaceRoot -Name 'KeepSibling').KeepSibling) 'The runspace worker changed an unselected sibling value.'
               Assert-True ($runspaceOutcome.LogText -match 'Already absent \(no change\):') 'The runspace worker did not report the already-absent item.'
 
               # A failed backup must block the first change, but must not poison the
