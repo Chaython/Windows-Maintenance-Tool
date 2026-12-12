@@ -23520,6 +23520,10 @@ function Invoke-CleanerMlWinreg {
         }
         else { return }
     }
+    if (Test-WmtRegistryHiveRoot -Path $regPath) {
+        Write-GuiLog "CleanerML winreg: refused to delete an entire registry hive: $regPath"
+        return
+    }
 
     try {
         if (Test-Path -LiteralPath $regPath -ErrorAction SilentlyContinue) {
@@ -25565,8 +25569,9 @@ $normalized = $normalized -replace '^(?i)HKEY_LOCAL_MACHINE\\?', 'HKLM:\'
 $normalized = $normalized -replace '^(?i)HKEY_CURRENT_USER\\?', 'HKCU:\'
 $normalized = $normalized -replace '^(?i)HKEY_CLASSES_ROOT\\?', 'HKCR:\'
 $normalized = $normalized -replace '^(?i)HKEY_USERS\\?', 'HKU:\'
+$normalized = $normalized -replace '^(?i)HKEY_CURRENT_CONFIG\\?', 'HKCC:\'
 $normalized = $normalized.TrimEnd('\')
-return ($normalized -match '^(?i)(?:HKLM|HKCU|HKCR|HKU):?$')
+return ($normalized -match '^(?i)(?:HKLM|HKCU|HKCR|HKU|HKCC):?$')
 }
 
 function Test-WmtRegistryValueExists {

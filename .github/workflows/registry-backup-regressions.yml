@@ -634,6 +634,8 @@ jobs:
                       'HKEY_CLASSES_ROOT',
                       'HKU:\',
                       'HKEY_USERS\',
+                      'HKCC:\',
+                      'HKEY_CURRENT_CONFIG',
                       'Registry::HKEY_LOCAL_MACHINE\'
                   )) {
                   Assert-True (Test-WmtRegistryHiveRoot -Path $rootPath) "Hive root was not recognized: $rootPath"
@@ -644,6 +646,7 @@ jobs:
                       'HKCR:\CLSID',
                       'HKU:\S-1-5-21-1-2-3-1001',
                       'HKEY_LOCAL_MACHINE\SOFTWARE\Classes',
+                      'HKCC:\System\CurrentControlSet',
                       ''
                   )) {
                   Assert-True (-not (Test-WmtRegistryHiveRoot -Path $childPath)) "A non-root registry path was rejected as a hive root: $childPath"
@@ -672,6 +675,8 @@ jobs:
               Assert-True ($regTargetsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The reg.exe delete-target expander no longer rejects hive roots.'
               $backupPathsText = Get-ProductionFunctionText -Name 'ConvertTo-WmtRegistryBackupPaths'
               Assert-True ($backupPathsText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $Path')) 'The backup-target expander no longer rejects hive roots.'
+              $cleanerMlWinregText = Get-ProductionFunctionText -Name 'Invoke-CleanerMlWinreg'
+              Assert-True ($cleanerMlWinregText -match [regex]::Escape('Test-WmtRegistryHiveRoot -Path $regPath')) 'CleanerML winreg actions no longer refuse hive roots.'
 
               # Manual HKLM export/restore run elevated. They must not resolve
               # reg.exe through PATH or run in the redirected 32-bit view.
