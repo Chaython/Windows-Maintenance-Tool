@@ -410,6 +410,16 @@ jobs:
                   }
                   finally { $key.Close() }
 
+                  $missingNameDeleted = Remove-RegKeyForced -Path $path -IsKey $false -ValName $null
+                  Assert-True (-not [bool]$missingNameDeleted) 'A value deletion with no value name still reported success.'
+                  Assert-True (-not [string]::IsNullOrWhiteSpace([string]$script:WmtLastRegistryDeleteFailure)) 'A value deletion with no value name did not report a failure reason.'
+                  $key = $baseKey.OpenSubKey($subPath, $false)
+                  try {
+                      Assert-Equal 'default-data' ([string]$key.GetValue('', $null)) 'A value deletion with no value name changed the default value.'
+                      Assert-Equal 'keep-data' ([string]$key.GetValue('Keep')) 'A value deletion with no value name changed a sibling value.'
+                  }
+                  finally { $key.Close() }
+
                   $deleted = Remove-RegKeyForced -Path $path -IsKey $false -ValName '(Default)'
                   Assert-True ([bool]$deleted) "Default-value delete failed: $script:WmtLastRegistryDeleteFailure"
                   $key = $baseKey.OpenSubKey($subPath, $false)
@@ -431,6 +441,25 @@ jobs:
                   try {
                       Assert-True ($null -eq $key.GetValue('', $null)) 'The reg.exe fallback did not delete the unnamed default value.'
                       Assert-Equal 'keep-data' ([string]$key.GetValue('Keep')) 'The reg.exe default-value fallback changed a sibling value.'
+                  }
+                  finally { $key.Close() }
+
+                  # SetValue findings only rewrite command/PATH strings. A
+                  # structured target must fail closed instead of being
+                  # converted to REG_SZ and losing its original data.
+                  $key = $baseKey.OpenSubKey($subPath, $true)
+                  try {
+                      $key.SetValue('Structured', [string[]]@('one', 'two'), [Microsoft.Win32.RegistryValueKind]::MultiString)
+                  }
+                  finally { $key.Close() }
+                  $structuredUpdated = Set-WmtRegistryValueNative -Path $path -ValueName 'Structured' -ValueData 'rewritten'
+                  Assert-True (-not [bool]$structuredUpdated) 'A SetValue rewrite still overwrote a structured registry value.'
+                  $key = $baseKey.OpenSubKey($subPath, $false)
+                  try {
+                      Assert-Equal ([Microsoft.Win32.RegistryValueKind]::MultiString) $key.GetValueKind('Structured') 'A SetValue rewrite changed the registry value type.'
+                      $structuredValue = [string[]]$key.GetValue('Structured')
+                      Assert-Equal 2 $structuredValue.Count 'A SetValue rewrite changed the structured value length.'
+                      Assert-Equal 'one' ([string]$structuredValue[0]) 'A SetValue rewrite changed the structured value data.'
                   }
                   finally { $key.Close() }
               }
@@ -708,6 +737,270 @@ jobs:
                   Assert-True ($blockText -notmatch [regex]::Escape('OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot')) "The $($block.Name) scan still reads the merged HKCR view."
                   Assert-True ($blockText -notmatch 'RegPath\s*=\s*(\(ConvertTo-WmtClassesViewPath|"HKCR:)') "The $($block.Name) scan still emits a merged HKCR deletion path."
               }
+          }
+
+          function Test-AppxPackageFamilySafety {
+              # Get-AppxPackage in Windows PowerShell only supports -Name and
+              # -Publisher. The old -PackageFamilyName/-PackageFamilyFilter
+              # calls threw, and the catch blocks turned every query failure
+              # into "package not installed", auto-selecting live permissions
+              # and WindowsApps paths for deletion.
+              Assert-True ($source -notmatch 'Get-AppxPackage\s+-(?:PackageFamilyName|PackageFamilyFilter)\b') 'The scanner still calls an unsupported Get-AppxPackage parameter.'
+              Assert-True ($source -match [regex]::Escape('function Get-WmtAppxPackageFamilyInventory')) 'The machine-wide AppX package-family inventory helper is missing.'
+              Assert-True ($source -match [regex]::Escape('if (-not $InventoryIsMachineWide) { return $false }')) 'Package-family absence can still be reported from an incomplete inventory.'
+              Assert-True ($source -match [regex]::Escape('$micPackageInventory = Get-WmtAppxPackageFamilyInventory')) 'The microphone scan no longer builds a machine-wide package inventory.'
+              Assert-True ($source -match [regex]::Escape('InventoryIsMachineWide $micPackageInventory.MachineWide')) 'The microphone scan no longer requires a machine-wide inventory before flagging a package.'
+
+              foreach ($name in @(
+                      'Get-WmtAppxPackageFamilyInventory',
+                      'Test-WmtAppxPackageFamilyMissing',
+                      'Get-WmtAppxPackageFamilyState'
+                  )) {
+                  Invoke-Expression (Get-ProductionFunctionText -Name $name)
+              }
+
+              $indexSuffix = [guid]::NewGuid().ToString('N')
+              $indexPath = "Software\WMT_AppxIndex_$indexSuffix"
+              $indexKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($indexPath)
+              try {
+                  [void]$indexKey.CreateSubKey('OtherUser.Package_abc123')
+                  [void]$indexKey.CreateSubKey('CurrentUser.Package_def456')
+              }
+              finally {
+                  $indexKey.Close()
+              }
+
+              try {
+                  # -AllUsers fails without elevation, and the current-user
+                  # query cannot see the other user's package. The machine-wide
+                  # index must still keep that family out of the findings.
+                  $inventory = Get-WmtAppxPackageFamilyInventory `
+                      -IndexRootKey ([Microsoft.Win32.Registry]::CurrentUser) `
+                      -IndexPath $indexPath `
+                      -GetCurrentUserPackages { [pscustomobject]@{ PackageFamilyName = 'CurrentUser.Package_def456' } } `
+                      -GetAllUsersPackages { throw 'Access is denied.' }
+                  Assert-True ([bool]$inventory.MachineWide) 'A readable StateRepository index was not treated as machine-wide.'
+                  Assert-True ($inventory.Families.Contains('OtherUser.Package_abc123')) 'A package registered only in the machine-wide index was treated as absent.'
+                  Assert-True (-not (Test-WmtAppxPackageFamilyMissing -PackageFamilyName 'OtherUser.Package_abc123' -InstalledFamilies $inventory.Families -InventoryIsMachineWide $inventory.MachineWide)) 'A package registered for another user was offered for deletion.'
+                  Assert-True (Test-WmtAppxPackageFamilyMissing -PackageFamilyName 'Missing.Package_zzz999' -InstalledFamilies $inventory.Families -InventoryIsMachineWide $inventory.MachineWide) 'A family absent from a readable machine-wide inventory was not flagged.'
+
+                  # The same family must not be flagged when the inventory is
+                  # explicitly inconclusive.
+                  Assert-True (-not (Test-WmtAppxPackageFamilyMissing -PackageFamilyName 'Missing.Package_zzz999' -InstalledFamilies $inventory.Families -InventoryIsMachineWide $false)) 'An incomplete inventory was still treated as proof that a package is gone.'
+              }
+              finally {
+                  Remove-Item -LiteralPath "HKCU:\$indexPath" -Recurse -Force -ErrorAction SilentlyContinue
+              }
+
+              # No readable index and a failed all-users query must be
+              # inconclusive, never an empty inventory.
+              $unknownInventory = Get-WmtAppxPackageFamilyInventory `
+                  -IndexRootKey ([Microsoft.Win32.Registry]::CurrentUser) `
+                  -IndexPath "Software\WMT_MissingAppxIndex_$indexSuffix" `
+                  -GetCurrentUserPackages { @() } `
+                  -GetAllUsersPackages { throw 'Access is denied.' }
+              Assert-True (-not [bool]$unknownInventory.MachineWide) 'An unreadable package inventory was reported as machine-wide.'
+              Assert-True (-not (Test-WmtAppxPackageFamilyMissing -PackageFamilyName 'Any.Package_abc123' -InstalledFamilies $unknownInventory.Families -InventoryIsMachineWide $unknownInventory.MachineWide)) 'An inconclusive AppX inventory was treated as proof of absence.'
+
+              # A successful -AllUsers query is authoritative even when the
+              # index is unreadable.
+              $allUsersInventory = Get-WmtAppxPackageFamilyInventory `
+                  -IndexRootKey ([Microsoft.Win32.Registry]::CurrentUser) `
+                  -IndexPath "Software\WMT_MissingAppxIndex_$indexSuffix" `
+                  -GetCurrentUserPackages { @() } `
+                  -GetAllUsersPackages { [pscustomobject]@{ PackageFamilyName = 'OtherUser.Package_abc123' } }
+              Assert-True ([bool]$allUsersInventory.MachineWide) 'A successful -AllUsers query did not count as a machine-wide inventory.'
+              Assert-True (-not (Test-WmtAppxPackageFamilyMissing -PackageFamilyName 'OtherUser.Package_abc123' -InstalledFamilies $allUsersInventory.Families -InventoryIsMachineWide $allUsersInventory.MachineWide)) 'A package returned by -AllUsers was offered for deletion.'
+
+              # The WindowsApps path probe must use the same inventory and treat
+              # an unknown state as "exists", not as a missing file.
+              Assert-True ($source -match [regex]::Escape('$packageState = Get-WmtAppxPackageFamilyState -PackageFamilyName $packageFamily')) 'The WindowsApps path probe no longer uses the machine-wide package inventory.'
+              Assert-True ($source -match [regex]::Escape('if ($packageState -eq "Unknown")')) 'The WindowsApps path probe no longer handles an inconclusive package inventory.'
+              Assert-True ($source -notmatch [regex]::Escape('$appxCacheKey = "__appx_$packageFamily"')) 'The WindowsApps path probe still caches an AppX query failure as absence.'
+          }
+
+          function Test-AutoplayIconSafety {
+              $start = $source.IndexOf('# 38. BROKEN AUTOPLAY / AUTORUN HANDLERS')
+              $end = $source.IndexOf('# 39. PENDING FILE RENAME OPERATIONS', $start)
+              Assert-True ($start -ge 0 -and $end -gt $start) 'The autoplay handler scan block could not be located.'
+              if ($start -lt 0 -or $end -le $start) { return }
+              $block = $source.Substring($start, $end - $start)
+
+              Assert-True ($block -match [regex]::Escape('$missingExecutable')) 'The autoplay scan no longer distinguishes a missing executable.'
+              Assert-True ($block -match [regex]::Escape('$missingIcon')) 'The autoplay scan no longer distinguishes a missing icon.'
+              Assert-True ($block -notmatch '\$missing\s*=') 'The autoplay scan still uses one shared missing flag.'
+              Assert-True ($block -match [regex]::Escape('Get-ServiceImageExecutablePath -RawString $exePath')) 'The autoplay ProviderExePath probe still treats quoted paths and arguments as missing files.'
+              Assert-True ($block -match [regex]::Escape('Get-ServiceImageExecutablePath -RawString $bin')) 'The autoplay CLSID server probe still treats quoted paths and arguments as missing files.'
+              Assert-True ($block -match '(?s)if \(\$missingExecutable\) \{.*?Problem\s*=\s*"Broken Autoplay Handler".*?Type\s*=\s*"Key".*?SafeToFix\s*=\s*\$false') 'A missing executable still auto-deletes the whole handler key.'
+              Assert-True ($block -match '(?s)\} elseif \(\$missingIcon\) \{.*?Problem\s*=\s*"Missing Autoplay Handler Icon".*?ValueName\s*=\s*"DefaultIcon".*?Type\s*=\s*"Value".*?SafeToFix\s*=\s*\$false') 'A missing icon still auto-deletes the whole handler key or is not reported as a value-scoped review item.'
+          }
+
+          function Test-StartupApprovedKeyCreation {
+              # StartupApproved keys are created on demand. New-Item has no
+              # -LiteralPath parameter in Windows PowerShell, so the old call
+              # failed before writing the state value.
+              Assert-True ($source -notmatch [regex]::Escape('New-Item -LiteralPath')) 'A New-Item call still uses the unsupported -LiteralPath parameter.'
+              Invoke-Expression (Get-ProductionFunctionText -Name 'Set-StartupApprovedState')
+
+              $suffix = [guid]::NewGuid().ToString('N')
+              $root = "HKCU:\Software\WMT_StartupApproved_$suffix\CurrentVersion\Run"
+              $approved = "HKCU:\Software\WMT_StartupApproved_$suffix\CurrentVersion\Explorer\StartupApproved\Run"
+              try {
+                  Set-StartupApprovedState -Type 'Registry' -RootPath $root -ValueName 'WMT_Test' -Enable $true
+                  Assert-True (Test-Path -LiteralPath $approved) 'Set-StartupApprovedState did not create the missing StartupApproved key.'
+                  $value = (Get-ItemProperty -LiteralPath $approved -Name 'WMT_Test' -ErrorAction Stop).WMT_Test
+                  Assert-True ($value -is [byte[]] -and $value.Length -eq 12) 'Set-StartupApprovedState did not write a 12-byte binary state value.'
+                  Assert-Equal 2 ([int]$value[0]) 'Enabling a startup item did not write the enabled state byte.'
+              }
+              finally {
+                  Remove-Item -LiteralPath "HKCU:\Software\WMT_StartupApproved_$suffix" -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
+          function Test-ReviewOnlyAutoSelection {
+              Invoke-Expression (Get-ProductionFunctionText -Name 'Test-WmtRegistryFindingAutoSelected')
+
+              # These findings either delete a whole key or discard user
+              # configuration, and their path checks can be fooled by
+              # temporarily unavailable media. They must stay review-only even
+              # when the scanner omits or sets a permissive SafeToFix value.
+              foreach ($problem in @(
+                      'ActiveX Issue',
+                      'Invalid App Execution Alias',
+                      'Invalid FileExt MRU',
+                      'Missing Installer Folder',
+                      'Invalid Uninstall Metadata',
+                      'Invalid Firewall Rule',
+                      'Invalid Drive Letter Reference',
+                      'Broken Autoplay Handler',
+                      'Broken Startup',
+                      'Broken Startup Extension',
+                      'Invalid App Paths PATH Entry',
+                      'Invalid PATH Entry',
+                      'Obsolete AppCompat Layer',
+                      'Obsolete Notify Icon'
+                  )) {
+                  $explicit = [pscustomobject]@{ Problem = $problem; Type = 'Key'; SafeToFix = $false }
+                  Assert-True (-not (Test-WmtRegistryFindingAutoSelected -Item $explicit)) "$problem is still auto-selected when SafeToFix is false."
+                  $fallback = [pscustomobject]@{ Problem = $problem; Type = 'Value' }
+                  Assert-True (-not (Test-WmtRegistryFindingAutoSelected -Item $fallback)) "$problem is still auto-selected by the review-only pattern fallback."
+              }
+
+              # A missing icon removes only the DefaultIcon value, never the
+              # handler key, and must not be auto-selected.
+              $icon = [pscustomobject]@{ Problem = 'Missing Autoplay Handler Icon'; Type = 'Value'; SafeToFix = $false; ValueName = 'DefaultIcon' }
+              Assert-True (-not (Test-WmtRegistryFindingAutoSelected -Item $icon)) 'A missing autoplay icon is still auto-selected.'
+
+              # Drive-letter findings must consider every assigned drive, not
+              # only fixed volumes, or valid paths on USB/network drives become
+              # false positives.
+              $driveStart = $source.IndexOf('$liveDrives = ')
+              Assert-True ($driveStart -ge 0) 'Could not locate the drive-letter inventory.'
+              if ($driveStart -ge 0) {
+                  $driveBlock = $source.Substring($driveStart, [Math]::Min(900, $source.Length - $driveStart))
+                  Assert-True ($driveBlock -match [regex]::Escape('[System.IO.DriveInfo]::GetDrives()')) 'Drive-letter findings still ignore removable/network drives.'
+                  Assert-True ($driveBlock -notmatch "DriveType\s+-eq\s+'Fixed'") 'Drive-letter findings still restrict the inventory to fixed volumes.'
+              }
+              # Consolidated rows create a new SafeToFix property. They must
+              # preserve the review-only verdict of originals that relied on
+              # the pattern fallback instead of an explicit SafeToFix value.
+              $consolidateStart = $source.IndexOf('$consolidatePattern = ')
+              Assert-True ($consolidateStart -ge 0) 'Could not locate the registry finding consolidation block.'
+              if ($consolidateStart -ge 0) {
+                  $consolidateBlock = $source.Substring($consolidateStart, [Math]::Min(6000, $source.Length - $consolidateStart))
+                  Assert-True ($consolidateBlock -match [regex]::Escape('Test-WmtRegistryFindingAutoSelected -Item $ci')) 'Consolidated rows no longer preserve the review-only fallback verdict.'
+              }
+          }
+
+          function Test-DemotedFindingSafety {
+              # Some findings deliberately stay review-only even though an
+              # explicit SafeToFix property overrides the pattern fallback.
+              # Deleting security, printing, networking, keyboard, recovery, or
+              # COM registration configuration based on a missing-file probe can
+              # break a working feature when the media is temporarily offline.
+              $findingAsts = @($ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.HashtableAst]
+                      }, $true))
+
+              foreach ($case in @(
+                      'Invalid Defender Exclusion',
+                      'Invalid Keyboard Layout DLL',
+                      'Invalid Network Provider DLL',
+                      'Invalid Print Monitor DLL',
+                      'Invalid Print Processor DLL',
+                      'Invalid App Recovery Entry',
+                      'Orphaned COM+ Application',
+                      'Orphaned DCOM Application',
+                      'Invalid App Execution Alias',
+                      'Invalid Firewall Rule',
+                      'Broken Startup',
+                      'Broken Startup Extension',
+                      'Invalid App Paths PATH Entry',
+                      'Invalid PATH Entry',
+                      'Invalid FileExt MRU',
+                      'Invalid Uninstall Metadata',
+                      'Missing Installer Folder',
+                      'Obsolete AppCompat Layer',
+                      'Obsolete Notify Icon',
+                      'Missing Sound File',
+                      'Invalid Mic Permission Package',
+                      'Invalid Window Placement',
+                      'Broken Autoplay Handler'
+                  )) {
+                  $found = 0
+                  foreach ($candidate in $findingAsts) {
+                      $problem = $null
+                      $safeText = $null
+                      foreach ($kv in $candidate.KeyValuePairs) {
+                          if ($kv.Item1 -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+                          if ($kv.Item1.Value -eq 'Problem') { $problem = $kv.Item2.Extent.Text.Trim('"') }
+                          elseif ($kv.Item1.Value -eq 'SafeToFix') { $safeText = $kv.Item2.Extent.Text }
+                      }
+                      if ($problem -ne $case) { continue }
+                      $found++
+                      Assert-True ($safeText -eq '$false') "$case is still auto-fixable (SafeToFix=$safeText)."
+                  }
+                  Assert-True ($found -gt 0) "Could not locate the finding: $case"
+              }
+
+              # A key-scoped finding can remove unrelated values and sibling
+              # registrations, so no production finding may hard-code
+              # SafeToFix=$true while its Type is "Key". Protected COM rows use
+              # a dynamic verdict and stay review-only when protected.
+              $unsafeKeyFindings = [System.Collections.Generic.List[string]]::new()
+              foreach ($candidate in $findingAsts) {
+                  $problem = $null
+                  $typeText = $null
+                  $safeText = $null
+                  foreach ($kv in $candidate.KeyValuePairs) {
+                      if ($kv.Item1 -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+                      switch ($kv.Item1.Value) {
+                          'Problem' { $problem = $kv.Item2.Extent.Text.Trim('"') }
+                          'Type' { $typeText = $kv.Item2.Extent.Text }
+                          'SafeToFix' { $safeText = $kv.Item2.Extent.Text }
+                      }
+                  }
+                  if ($typeText -eq '"Key"' -and $safeText -eq '$true') {
+                      [void]$unsafeKeyFindings.Add([string]$problem)
+                  }
+              }
+              Assert-Equal 0 $unsafeKeyFindings.Count ("Key findings that are still auto-fixable: " + ($unsafeKeyFindings -join ', '))
+
+              # ActiveX findings delete a COM server subkey. They stay
+              # review-only even for non-protected CLSIDs because another server
+              # value may still be valid and the file may be on offline media.
+              $comStart = $source.IndexOf('function Add-WmtMissingComServerFinding')
+              Assert-True ($comStart -ge 0) 'Could not locate the missing COM server finding builder.'
+              if ($comStart -ge 0) {
+                  $comBlock = $source.Substring($comStart, [Math]::Min(9000, $source.Length - $comStart))
+                  Assert-True ($comBlock -match 'SafeToFix\s*=\s*\$false') 'ActiveX findings are no longer explicitly review-only.'
+                  Assert-True ($comBlock -notmatch 'SafeToFix\s*=\s*\(-not\s*\$isProtectedCom\)') 'ActiveX findings still auto-select non-protected COM registrations.'
+              }
+
+              # App Paths PATH cleanup must probe 32-bit %ProgramFiles%
+              # entries in the registry view where the value lives.
+              Assert-True ($source -match [regex]::Escape('Get-WmtMissingPathSegments -PathValue $pathValue -RegistryView $view')) 'App Paths PATH cleanup no longer probes missing segments in the registry view where the value lives.'
           }
 
           function Test-RegExeDeleteFallbackSafety {
@@ -1536,6 +1829,11 @@ jobs:
               Test-WorkerHelperInjection
               Test-ComScanShadowSafety
               Test-PhysicalClassStoreScans
+              Test-AppxPackageFamilySafety
+              Test-AutoplayIconSafety
+              Test-StartupApprovedKeyCreation
+              Test-ReviewOnlyAutoSelection
+              Test-DemotedFindingSafety
               Test-RegExeDeleteFallbackSafety
               Test-HiveRootAndRegExeGuards
               Test-SharedValueListSafety

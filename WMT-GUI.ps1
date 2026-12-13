@@ -24938,10 +24938,19 @@ function Test-WmtRegistryFindingAutoSelected {
             '^Orphaned (InprocServer32|LocalServer32|LocalServer)$',
             '^Missing AppPath Executable$',
             '^Ghosted USB Device$',
+            '^Broken Startup( Extension)?$',
+            '^Invalid (App Paths )?PATH Entry$',
+            '^Obsolete AppCompat Layer$',
+            '^Obsolete Notify Icon$',
             '^Invalid Drive Letter Reference$',
+            '^Invalid FileExt MRU$',
+            '^Missing Installer Folder$',
+            '^Invalid App Execution Alias$',
+            '^Invalid Firewall Rule$',
             '^Invalid EventLog (Message|Category|Parameter) DLL$',
             '^Orphaned AppID$',
             '^Missing Sound File$',
+            '^Invalid Uninstall Metadata$',
             '^Invalid Mic Permission Package$',
             '^Invalid Window Placement$',
             '^Invalid Print (Monitor|Processor) DLL$',
@@ -24959,7 +24968,7 @@ function Test-WmtRegistryFindingAutoSelected {
     }
     if ($script:WmtRegistryReviewOnlyRegex.IsMatch($problem)) { return $false }
 
-    if ($type -eq "Key" -and $problem -ne "Obsolete Notify Icon") {
+    if ($type -eq "Key") {
         return $false
     }
 
@@ -26537,11 +26546,16 @@ foreach ($view in $views) {
         $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($parts.Hive, $view)
         $key = $baseKey.OpenSubKey($parts.SubPath, $true)
         if ($key) {
-            $kind = [Microsoft.Win32.RegistryValueKind]::String
+            $kind = $null
             try { $kind = $key.GetValueKind($ValueName) } catch {}
-            if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
-                $kind = [Microsoft.Win32.RegistryValueKind]::String
+            # SetValue findings rewrite command/PATH strings. If the target is
+            # actually a DWORD, binary, multi-string, or another structured
+            # value, fail closed instead of replacing it with a REG_SZ and
+            # silently discarding its original type and data.
+            if ($null -ne $kind -and $kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+                return $false
             }
+            if ($null -eq $kind) { $kind = [Microsoft.Win32.RegistryValueKind]::String }
             $key.SetValue($ValueName, [string]$ValueData, $kind)
             $written = [string]$key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             return ($written -eq [string]$ValueData)
@@ -27302,6 +27316,14 @@ try {
     & $AddAttempt "normalized=$normalizedPath"
 
     if (-not $IsKey) {
+        # A value action must name the value it intends to remove. $null is
+        # not the default value ("(Default)" or "") and must never be treated
+        # as an already-absent target that reports success without changing
+        # anything.
+        if ($null -eq $ValName) {
+            & $SetDeleteFailure "Value cleanup item did not name a registry value. No registry changes were made."
+            return $false
+        }
         $targetPaths = @()
         foreach ($target in @(ConvertTo-WmtRegistryDeleteTargetSet -Path $normalizedPath)) {
             if ($target.Kind -eq "Provider" -and -not [string]::IsNullOrWhiteSpace([string]$target.Path)) {
@@ -29223,6 +29245,103 @@ if ($Action -eq "DeepClean") {
                 return ($mappedDrive + $match.Groups['Rest'].Value)
             }
 
+            function Get-WmtAppxPackageFamilyInventory {
+                param(
+                    [Microsoft.Win32.RegistryKey]$IndexRootKey = $null,
+                    [string]$IndexPath = "SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\PackageFamily\Index\PackageFamilyName",
+                    [scriptblock]$GetCurrentUserPackages = $null,
+                    [scriptblock]$GetAllUsersPackages = $null
+                )
+
+                # A package family can be registered for any loaded user, so a
+                # current-user query alone must never be treated as a complete
+                # inventory. The StateRepository index is machine-wide, and
+                # -AllUsers is authoritative when it succeeds. If neither
+                # source can be read, MachineWide stays false and callers must
+                # treat the result as inconclusive instead of "not installed".
+                $inventory = [PSCustomObject]@{
+                    Families    = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                    MachineWide = $false
+                }
+
+                $rootKey = $IndexRootKey
+                if ($null -eq $rootKey) { $rootKey = [Microsoft.Win32.Registry]::LocalMachine }
+                $indexRoot = $null
+                try {
+                    $indexRoot = $rootKey.OpenSubKey($IndexPath, $false)
+                    if ($indexRoot) {
+                        try {
+                            foreach ($family in @($indexRoot.GetSubKeyNames())) {
+                                if (-not [string]::IsNullOrWhiteSpace($family)) {
+                                    [void]$inventory.Families.Add(([string]$family).Trim())
+                                }
+                            }
+                            $inventory.MachineWide = $true
+                        }
+                        finally {
+                            $indexRoot.Close()
+                        }
+                    }
+                }
+                catch {}
+
+                if ($null -eq $GetCurrentUserPackages) {
+                    $GetCurrentUserPackages = { @(Get-AppxPackage -ErrorAction Stop) }
+                }
+                if ($null -eq $GetAllUsersPackages) {
+                    $GetAllUsersPackages = { @(Get-AppxPackage -AllUsers -ErrorAction Stop) }
+                }
+
+                try {
+                    foreach ($package in @(& $GetCurrentUserPackages)) {
+                        $family = [string]$package.PackageFamilyName
+                        if (-not [string]::IsNullOrWhiteSpace($family)) {
+                            [void]$inventory.Families.Add($family.Trim())
+                        }
+                    }
+                }
+                catch {}
+
+                try {
+                    foreach ($package in @(& $GetAllUsersPackages)) {
+                        $family = [string]$package.PackageFamilyName
+                        if (-not [string]::IsNullOrWhiteSpace($family)) {
+                            [void]$inventory.Families.Add($family.Trim())
+                        }
+                    }
+                    $inventory.MachineWide = $true
+                }
+                catch {}
+
+                return $inventory
+            }
+
+            function Test-WmtAppxPackageFamilyMissing {
+                param(
+                    [string]$PackageFamilyName,
+                    [System.Collections.Generic.HashSet[string]]$InstalledFamilies,
+                    [bool]$InventoryIsMachineWide
+                )
+
+                if ([string]::IsNullOrWhiteSpace($PackageFamilyName)) { return $false }
+                if ($null -eq $InstalledFamilies) { return $false }
+                if (-not $InventoryIsMachineWide) { return $false }
+                return (-not $InstalledFamilies.Contains($PackageFamilyName.Trim()))
+            }
+
+            function Get-WmtAppxPackageFamilyState {
+                param([string]$PackageFamilyName)
+
+                if ([string]::IsNullOrWhiteSpace($PackageFamilyName)) { return "Unknown" }
+                if ($null -eq $script:WmtAppxPackageFamilyInventory) {
+                    $script:WmtAppxPackageFamilyInventory = Get-WmtAppxPackageFamilyInventory
+                }
+                $inventory = $script:WmtAppxPackageFamilyInventory
+                if ($inventory.Families.Contains($PackageFamilyName.Trim())) { return "Present" }
+                if ($inventory.MachineWide) { return "Absent" }
+                return "Unknown"
+            }
+
             function Test-PathExists {
                 param(
                     $Path,
@@ -29390,39 +29509,46 @@ if ($Action -eq "DeepClean") {
                                     }
                                     catch {}
                                     # StateRepository hit but file gone — version was likely
-                                    # superseded. Do NOT cache as true; fall through to
-                                    # Get-AppxPackage as final check.
+                                    # superseded. Fall through to the machine-wide
+                                    # package-family check below.
                                 }
                             }
                             catch {}
-                            # Fallback: use Get-AppxPackage to verify the package is installed.
-                            # Some systems lack StateRepository keys but have live packages registered.
+                            # Fallback: verify the package family through the
+                            # machine-wide inventory. A query that is unavailable
+                            # or inconclusive must not be treated as evidence
+                            # that the package is gone.
                             try {
-                                $appxCacheKey = "__appx_$packageFamily"
-                                if (-not $RegistryPathExistsCache.ContainsKey($appxCacheKey)) {
-                                    $found = $false
-                                    try {
-                                        $pkg = Get-AppxPackage -PackageFamilyFilter $packageFamily -ErrorAction SilentlyContinue | Select-Object -First 1
-                                        $found = ($null -ne $pkg)
-                                    }
-                                    catch {}
-                                    $RegistryPathExistsCache[$appxCacheKey] = $found
-                                }
-                                if ($RegistryPathExistsCache[$appxCacheKey]) {
-                                    # Package is installed, but the versioned path may be stale.
-                                    # Verify the specific file/dir still exists.
-                                    try {
-                                        if ([System.IO.File]::Exists($candidate) -or [System.IO.Directory]::Exists($candidate)) {
-                                            $RegistryPathExistsCache[$cacheKey] = $true
-                                            return $true
-                                        }
-                                    }
-                                    catch {}
-                                    # Package exists but this specific versioned path is gone.
-                                    # The file is genuinely missing — do not return true.
-                                }
+                                $packageState = Get-WmtAppxPackageFamilyState -PackageFamilyName $packageFamily
                             }
-                            catch {}
+                            catch {
+                                $RegistryPathExistsCache[$cacheKey] = $true
+                                return $true
+                            }
+                            if ($packageState -eq "Unknown") {
+                                # Other users' packages cannot be enumerated
+                                # without elevation and the index was unreadable.
+                                # Assume the path is valid rather than offering a
+                                # live package path for removal.
+                                $RegistryPathExistsCache[$cacheKey] = $true
+                                return $true
+                            }
+                            if ($packageState -eq "Present") {
+                                # Package is installed, but the versioned path may be stale.
+                                # Verify the specific file/dir still exists.
+                                try {
+                                    if ([System.IO.File]::Exists($candidate) -or [System.IO.Directory]::Exists($candidate)) {
+                                        $RegistryPathExistsCache[$cacheKey] = $true
+                                        return $true
+                                    }
+                                }
+                                catch {}
+                                # Package exists but this specific versioned path is gone.
+                                # The file is genuinely missing — do not return true.
+                            }
+                            # "Absent" means the index or an all-users query
+                            # confirmed that no user has this package family.
+                            # The versioned path is stale, so fall through.
                         }
                     }
                 }
@@ -30091,7 +30217,10 @@ if ($Action -eq "DeepClean") {
             }
 
             function Get-WmtMissingPathSegments {
-                param([string]$PathValue)
+                param(
+                    [string]$PathValue,
+                    [string]$RegistryView = $null
+                )
                 $missing = New-Object System.Collections.Generic.List[string]
                 if ([string]::IsNullOrWhiteSpace($PathValue)) { return $missing.ToArray() }
 
@@ -30100,7 +30229,7 @@ if ($Action -eq "DeepClean") {
                     if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
                     if ($candidate -match '[\*\?]' -or $candidate -match '^\.+$') { continue }
                     if ($candidate -notmatch '^(?i)([a-z]:\\|%[^%]+%\\|\\\\)') { continue }
-                    if (-not (Test-PathExists $candidate)) { [void]$missing.Add($candidate) }
+                    if (-not (Test-PathExists -Path $candidate -RegistryView $RegistryView)) { [void]$missing.Add($candidate) }
                 }
 
                 return $missing.ToArray()
@@ -30411,13 +30540,13 @@ if ($Action -eq "DeepClean") {
                         $isProtectedCom = [bool]$protection.IsProtected
                         $findingProblem = if ($isProtectedCom) { "Protected ActiveX Issue" } else { "ActiveX Issue" }
                         $findingType = if ($isProtectedCom) { "ReviewOnly" } else { "Key" }
-                        $findingRisk = if ($isProtectedCom) { [string]$protection.Risk } else { "Medium" }
-                        $findingConfidence = if ($isProtectedCom) { [string]$protection.Confidence } else { "High" }
+                        $findingRisk = if ($isProtectedCom) { [string]$protection.Risk } else { "Review" }
+                        $findingConfidence = if ($isProtectedCom) { [string]$protection.Confidence } else { "Medium" }
                         $findingDetails = if ($isProtectedCom) {
                             "$serverKind registration points to a missing file, but WMT will not select or delete it automatically because it appears to be a protected/merged Microsoft COM registration. $($protection.Reason) Registry view/source: $TargetLabel. Raw value: $RawServerPath"
                         }
                         else {
-                            "$serverKind registration points to a missing file. The target file does not exist and the path is not under a protected Windows folder, so this stale COM server key is selected by default. Registry view/source: $TargetLabel. Raw value: $RawServerPath"
+                            "$serverKind registration points to a missing file. Review before deleting because the other server values may still be valid and the file may be on temporarily unavailable media. Registry view/source: $TargetLabel. Raw value: $RawServerPath"
                         }
 
                         [void]$SyncHash.Findings.Add([PSCustomObject]@{
@@ -30427,7 +30556,7 @@ if ($Action -eq "DeepClean") {
                                 RegPath    = $RegPath
                                 ValueName  = $null
                                 Type       = $findingType
-                                SafeToFix  = (-not $isProtectedCom)
+                                SafeToFix  = $false
                                 Risk       = $findingRisk
                                 Confidence = $findingConfidence
                                 Details    = $findingDetails
@@ -30596,7 +30725,20 @@ if ($Action -eq "DeepClean") {
                                         $val = $owl.GetValue($valName)
                                         if ($val -match '^[a-zA-Z]:\\') {
                                             $cleanPath = Get-RealExePath $val
-                                            if (-not (Test-PathExists $cleanPath)) { [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Invalid FileExt MRU"; Data = $cleanPath; DisplayKey = $ext; RegPath = "HKCU:\$path\$ext\OpenWithList"; ValueName = $valName; Type = "Value" }) }
+                                            if (-not (Test-PathExists $cleanPath)) {
+                                                [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                        Problem    = "Invalid FileExt MRU"
+                                                        Data       = $cleanPath
+                                                        DisplayKey = $ext
+                                                        RegPath    = "HKCU:\$path\$ext\OpenWithList"
+                                                        ValueName  = $valName
+                                                        Type       = "Value"
+                                                        SafeToFix  = $false
+                                                        Risk       = "Review"
+                                                        Confidence = "Medium"
+                                                        Details    = "This Open With list entry points to '$cleanPath', which does not exist. Review before deleting because the file may be on temporarily unavailable media and deleting the value changes the user's Open With choices."
+                                                    })
+                                            }
                                         }
                                     }
                                 }
@@ -30630,7 +30772,7 @@ if ($Action -eq "DeepClean") {
                                             if (-not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists $clean)) { [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing App Path"; Data = $clean; DisplayKey = "$app ($viewLabel)"; RegPath = "$(ConvertTo-WmtHklmViewPath -SubPath $key -View $view)\$app"; ValueName = $null; Type = "Key"; Details = "App Paths target is missing in the $viewLabel registry view." }) }
                                         }
                                         $pathValue = [string]$sub.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                                        $missingSegments = @(Get-WmtMissingPathSegments $pathValue)
+                                        $missingSegments = @(Get-WmtMissingPathSegments -PathValue $pathValue -RegistryView $view)
                                         if ($missingSegments.Count -gt 0) {
                                             $newPath = Get-WmtCleanedPathValue -PathValue $pathValue -MissingSegments $missingSegments
                                             $data = $missingSegments[0]
@@ -30643,10 +30785,10 @@ if ($Action -eq "DeepClean") {
                                                     ValueName  = "Path"
                                                     Type       = "SetValue"
                                                     NewData    = $newPath
-                                                    SafeToFix  = $true
-                                                    Risk       = "Low"
+                                                    SafeToFix  = $false
+                                                    Risk       = "Review"
                                                     Confidence = "High"
-                                                    Details    = "Rewrites this App Paths PATH value after removing missing segment(s): $($missingSegments -join '; ')"
+                                                    Details    = "This App Paths PATH value contains missing segment(s): $($missingSegments -join '; '). Review before rewriting because a disconnected drive or temporarily unavailable network share is not proof that the entry is obsolete."
                                                 })
                                         }
                                         $sub.Close()
@@ -30857,10 +30999,10 @@ if ($Action -eq "DeepClean") {
                                                 RegPath    = $target.RegPrefix
                                                 ValueName  = $valName
                                                 Type       = "Value"
-                                                SafeToFix  = $true
-                                                Risk       = "Low"
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
                                                 Confidence = "High"
-                                                Details    = "Compatibility layer value points to a missing executable. Cleanup deletes only this value."
+                                                Details    = "Compatibility layer value points to a missing executable. Review before deleting because the executable may be on temporarily unavailable media and the shim may still be needed."
                                             })
                                     }
                                 }
@@ -30935,7 +31077,18 @@ if ($Action -eq "DeepClean") {
                                             if (-not [string]::IsNullOrWhiteSpace($exePath)) {
                                                 $clean = Get-ServiceImageExecutablePath $exePath
                                                 if ($clean -and -not (Test-IsWhitelisted $clean) -and -not (Test-IsProtectedWindowsPath $clean) -and -not (Test-PathExists $clean)) {
-                                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Obsolete Notify Icon"; Data = $clean; DisplayKey = "$($target.Label)\$entry"; RegPath = "$($target.RegPrefix)\$entry"; ValueName = $null; Type = "Key" })
+                                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                            Problem    = "Obsolete Notify Icon"
+                                                            Data       = $clean
+                                                            DisplayKey = "$($target.Label)\$entry"
+                                                            RegPath    = "$($target.RegPrefix)\$entry"
+                                                            ValueName  = $null
+                                                            Type       = "Key"
+                                                            SafeToFix  = $false
+                                                            Risk       = "Review"
+                                                            Confidence = "Medium"
+                                                            Details    = "Notification icon settings reference '$clean', which does not exist. Review before deleting because the key also stores the user's tray icon preferences and the executable may be on temporarily unavailable media."
+                                                        })
                                                 }
                                             }
                                             $sub.Close()
@@ -31293,7 +31446,10 @@ if ($Action -eq "DeepClean") {
                                                     RegPath    = "$($target.RegPrefix)\$aliasName"
                                                     ValueName  = $null
                                                     Type       = "Key"
-                                                    Details    = "Per-user App Paths alias target is missing."
+                                                    SafeToFix  = $false
+                                                    Risk       = "Review"
+                                                    Confidence = "Medium"
+                                                    Details    = "Per-user App Paths alias target is missing. Review before deleting because the key may contain additional values or the target may be on temporarily unavailable media."
                                                 })
                                         }
                                     }
@@ -31525,6 +31681,10 @@ if ($Action -eq "DeepClean") {
 
                                             $isCommandMetadata = ($valueName -eq "ModifyPath" -or $valueName -eq "QuietUninstallString")
 
+                                            # Uninstall metadata supports repair, modify and
+                                            # uninstall actions. A missing path can be a
+                                            # disconnected source or removable media, so
+                                            # never discard the value automatically.
                                             [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                                     Problem    = "Invalid Uninstall Metadata"
                                                     Data       = $candidate
@@ -31532,10 +31692,10 @@ if ($Action -eq "DeepClean") {
                                                     RegPath    = "$($target.RegPrefix)\$appKeyName"
                                                     ValueName  = $valueName
                                                     Type       = "Value"
-                                                    SafeToFix  = (-not $isCommandMetadata)
-                                                    Risk       = if ($isCommandMetadata) { "Review" } else { "Low" }
-                                                    Confidence = "High"
-                                                    Details    = if ($isCommandMetadata) { "Uninstall command metadata points to a missing executable. Review before deleting because the app may still be installed." } else { "Uninstall metadata value points to a missing local path. Cleanup deletes only this value, not the uninstall key." }
+                                                    SafeToFix  = $false
+                                                    Risk       = "Review"
+                                                    Confidence = "Medium"
+                                                    Details    = if ($isCommandMetadata) { "Uninstall command metadata points to a missing executable. Review before deleting because the app may still be installed and the media may be temporarily unavailable." } else { "Uninstall metadata points to a missing local path used for repair or uninstall. Review before deleting because the source may be temporarily unavailable." }
                                                 })
                                         }
                                     }
@@ -31603,7 +31763,10 @@ if ($Action -eq "DeepClean") {
                                             ValueName  = "Path"
                                             Type       = "SetValue"
                                             NewData    = $newPath
-                                            Details    = "Rewrites PATH after removing missing segment(s): $($missingSegments -join '; ')"
+                                            SafeToFix  = $false
+                                            Risk       = "Review"
+                                            Confidence = "High"
+                                            Details    = "PATH contains missing segment(s): $($missingSegments -join '; '). Review before rewriting because a disconnected drive or temporarily unavailable network share is not proof that the entry is obsolete."
                                         })
                                 }
                             }
@@ -31815,7 +31978,20 @@ if ($Action -eq "DeepClean") {
                             if ($data -match "App=([^|]+)") {
                                 $appPath = $matches[1]; $expanded = [Environment]::ExpandEnvironmentVariables($appPath)
                                 if ($expanded -match '^[a-zA-Z]:\\' -and -not (Test-IsWhitelisted $expanded)) {
-                                    if (-not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists $expanded)) { [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Invalid Firewall Rule"; Data = $expanded; DisplayKey = $valName; RegPath = "HKLM:\$key"; ValueName = $valName; Type = "Value" }) }
+                                    if (-not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists $expanded)) {
+                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                Problem    = "Invalid Firewall Rule"
+                                                Data       = $expanded
+                                                DisplayKey = $valName
+                                                RegPath    = "HKLM:\$key"
+                                                ValueName  = $valName
+                                                Type       = "Value"
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
+                                                Confidence = "Medium"
+                                                Details    = "Firewall rule application path '$expanded' does not exist. Review before deleting because the path may be on temporarily unavailable media and removing the rule discards the user's firewall configuration."
+                                            })
+                                    }
                                 }
                             }
                         }
@@ -32058,7 +32234,20 @@ if ($Action -eq "DeepClean") {
                                 $v = $props.$n
                                 if ($v -is [string] -and $v -match '^[a-zA-Z]:\\') { 
                                     $cleanExe = Get-RealExePath $v
-                                    if (-not (Test-IsProtectedWindowsPath $cleanExe) -and -not (Test-PathExists $cleanExe)) { [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Broken Startup"; Data = $cleanExe; DisplayKey = $n; RegPath = $p; ValueName = $n; Type = "Value" }) } 
+                                    if (-not (Test-IsProtectedWindowsPath $cleanExe) -and -not (Test-PathExists $cleanExe)) {
+                                        [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                                Problem    = "Broken Startup"
+                                                Data       = $cleanExe
+                                                DisplayKey = $n
+                                                RegPath    = $p
+                                                ValueName  = $n
+                                                Type       = "Value"
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
+                                                Confidence = "Medium"
+                                                Details    = "Run value points to '$cleanExe', which does not exist. Review before deleting because the executable may be installed on temporarily unavailable media or restored by reinstalling the app."
+                                            })
+                                    }
                                 } 
                             } 
                         } 
@@ -32106,10 +32295,10 @@ if ($Action -eq "DeepClean") {
                                                 RegPath    = $target.RegPrefix
                                                 ValueName  = $valName
                                                 Type       = "Value"
-                                                SafeToFix  = $true
-                                                Risk       = "Low"
-                                                Confidence = "High"
-                                                Details    = "RunOnce or policy startup value points to a missing executable. Cleanup deletes only this startup value."
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
+                                                Confidence = "Medium"
+                                                Details    = "RunOnce or policy startup value points to a missing executable. Review before deleting because the executable may be on temporarily unavailable media or restored by reinstalling the app."
                                             })
                                     }
                                 }
@@ -32133,7 +32322,20 @@ if ($Action -eq "DeepClean") {
                         $names = $rk.GetValueNames(); $total = $names.Count; $i = 0
                         foreach ($val in $names) { 
                             $i++; & $Tick "Scanning Installer: $val" $i $total
-                            if ($val -match '^[a-zA-Z]:\\' -and -not (Test-IsProtectedWindowsPath $val) -and -not(Test-PathExists $val)) { [void]$SyncHash.Findings.Add([PSCustomObject]@{ Problem = "Missing Installer Folder"; Data = $val; DisplayKey = "Installer"; RegPath = "HKLM:\$k"; ValueName = $val; Type = "Value" }) } 
+                            if ($val -match '^[a-zA-Z]:\\' -and -not (Test-IsProtectedWindowsPath $val) -and -not(Test-PathExists $val)) {
+                                [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                        Problem    = "Missing Installer Folder"
+                                        Data       = $val
+                                        DisplayKey = "Installer"
+                                        RegPath    = "HKLM:\$k"
+                                        ValueName  = $val
+                                        Type       = "Value"
+                                        SafeToFix  = $false
+                                        Risk       = "Review"
+                                        Confidence = "Medium"
+                                        Details    = "Windows Installer recorded this cached source folder, which now appears missing. Review before deleting because an offline or disconnected source may be temporarily unavailable and the entry supports repair or uninstall."
+                                    })
+                            }
                         }; $rk.Close() 
                     } 
                     & $EndCategory
@@ -32525,8 +32727,17 @@ if ($Action -eq "DeepClean") {
                     $SyncHash.Status = "Scanning Invalid Drive Letter References..."
                     $liveDrives = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                     try {
-                        foreach ($vol in @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.DriveLetter -and $_.DriveType -eq 'Fixed' })) {
-                            [void]$liveDrives.Add(("{0}:" -f $vol.DriveLetter))
+                        # Include removable, network, and other mounted drives.
+                        # Get-Volume only reports volumes, so a valid path on a
+                        # mapped network drive or an inserted USB drive looked
+                        # like a dead drive reference. Include every assigned
+                        # logical drive letter, even when the media is not ready,
+                        # because an absent drive can be temporary.
+                        foreach ($driveInfo in [System.IO.DriveInfo]::GetDrives()) {
+                            if ($null -eq $driveInfo -or [string]::IsNullOrWhiteSpace([string]$driveInfo.Name)) { continue }
+                            if ($driveInfo.Name -match '^(?i)([a-z]):\\') {
+                                [void]$liveDrives.Add($Matches[1] + ":")
+                            }
                         }
                     }
                     catch {}
@@ -32940,10 +33151,10 @@ if ($Action -eq "DeepClean") {
                                                     # label as every other default-value finding.
                                                     ValueName  = "(Default)"
                                                     Type       = "Value"
-                                                    SafeToFix  = $true
-                                                    Risk       = "Low"
+                                                    SafeToFix  = $false
+                                                    Risk       = "Review"
                                                     Confidence = "High"
-                                                    Details    = "Sound event references a missing .wav file: $expanded. Cleanup removes this event's default sound value, leaving it silent."
+                                                    Details    = "Sound event references a missing .wav file: $expanded. Review before removing the value because custom sounds may be stored on temporarily unavailable media."
                                                 })
                                         }
                                     }
@@ -32998,10 +33209,10 @@ if ($Action -eq "DeepClean") {
                                                 RegPath    = "HKCU:\$micNonPackedRoot\$entry"
                                                 ValueName  = $null
                                                 Type       = "Key"
-                                                SafeToFix  = $true
-                                                Risk       = "Low"
-                                                Confidence = "High"
-                                                Details    = "CapabilityAccessManager references a non-packaged app '$expandedEntry' for microphone permission, but the executable no longer exists. The stale permission entry can be safely removed."
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
+                                                Confidence = "Medium"
+                                                Details    = "CapabilityAccessManager references a non-packaged app '$expandedEntry' for microphone permission, but the executable does not exist. Review before deleting because the app may be installed on temporarily unavailable media and the key contains the user's consent state."
                                             })
                                         }
                                     }
@@ -33020,19 +33231,18 @@ if ($Action -eq "DeepClean") {
                     $micHKLM = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($micPackedRoot, $false)
                     if ($micHKLM) {
                         $entries = $micHKLM.GetSubKeyNames()
+                        # Enumerate installed package families once. A plain
+                        # Get-AppxPackage query only sees the current user, so it
+                        # cannot prove that a machine-wide consent entry is stale.
+                        $micPackageInventory = Get-WmtAppxPackageFamilyInventory
                         $total = [math]::Max($entries.Count, 1); $i = 0
                         foreach ($entry in $entries) {
                             $i++; & $Tick "Scanning Mic Package Permission: $entry" $i $total
 
-                            # Entry names are PackageFamilyNames like "Microsoft.SkypeApp_kzf8qxf38zg5c"
-                            # Check if the package is still registered
-                            $pkg = $null
-                            try {
-                                $pkg = Get-AppxPackage -PackageFamilyName $entry -ErrorAction Stop
-                            }
-                            catch {}
-
-                            if (-not $pkg) {
+                            # Entry names are PackageFamilyNames like "Microsoft.SkypeApp_kzf8qxf38zg5c".
+                            # Only report absence when the machine-wide inventory
+                            # could actually be read and did not contain the family.
+                            if (Test-WmtAppxPackageFamilyMissing -PackageFamilyName $entry -InstalledFamilies $micPackageInventory.Families -InventoryIsMachineWide $micPackageInventory.MachineWide) {
                                 [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                     Problem    = "Invalid Mic Permission Package"
                                     Data       = "Packaged app no longer installed: $entry"
@@ -33040,10 +33250,10 @@ if ($Action -eq "DeepClean") {
                                     RegPath    = "HKLM:\$micPackedRoot\$entry"
                                     ValueName  = $null
                                     Type       = "Key"
-                                    SafeToFix  = $true
-                                    Risk       = "Low"
-                                    Confidence = "High"
-                                    Details    = "CapabilityAccessManager holds a microphone permission entry for package family '$entry', but the AppX package is no longer installed. The stale entry can be safely removed."
+                                    SafeToFix  = $false
+                                    Risk       = "Review"
+                                    Confidence = "Medium"
+                                    Details    = "CapabilityAccessManager holds a microphone permission entry for package family '$entry', but the machine-wide AppX package inventory does not contain it for any user. Review before deleting because the inventory can lag package registration and the key contains the user's consent state."
                                 })
                             }
                         }
@@ -33086,8 +33296,8 @@ if ($Action -eq "DeepClean") {
                                 RegPath    = $RegPath
                                 ValueName  = $ValueName
                                 Type       = $fixType
-                                SafeToFix  = $true
-                                Risk       = "Low"
+                                SafeToFix  = $false
+                                Risk       = "Review"
                                 Confidence = "Medium"
                                 Details    = $Details
                             })
@@ -33218,10 +33428,10 @@ if ($Action -eq "DeepClean") {
                                             RegPath    = "HKLM:\$monRoot\$mon"
                                             ValueName  = "Driver"
                                             Type       = "Value"
-                                            SafeToFix  = $true
-                                            Risk       = "Medium"
+                                            SafeToFix  = $false
+                                            Risk       = "Review"
                                             Confidence = "High"
-                                            Details    = "Print monitor '$mon' references driver DLL '$expanded' which does not exist. Stale print monitors can cause print spooler issues. Remove only if you do not use this printer/monitor."
+                                            Details    = "Print monitor '$mon' references driver DLL '$expanded' which does not exist. Stale print monitors can cause print spooler issues. Review before deleting because the driver may be restored by an optional component or driver update."
                                         })
                                     }
                                 }
@@ -33259,10 +33469,10 @@ if ($Action -eq "DeepClean") {
                                             RegPath    = "HKLM:\$procRoot\$proc"
                                             ValueName  = "Driver"
                                             Type       = "Value"
-                                            SafeToFix  = $true
-                                            Risk       = "Medium"
+                                            SafeToFix  = $false
+                                            Risk       = "Review"
                                             Confidence = "High"
-                                            Details    = "Print processor '$proc' references driver DLL '$expanded' which does not exist. Stale print processors can cause print spooler issues."
+                                            Details    = "Print processor '$proc' references driver DLL '$expanded' which does not exist. Stale print processors can cause print spooler issues. Review before deleting because the driver may be restored by an optional component or driver update."
                                         })
                                     }
                                 }
@@ -33500,10 +33710,10 @@ if ($Action -eq "DeepClean") {
                                                     DefenderExclusionType  = $exType
                                                     DefenderExclusionValue = $valName
                                                     Type       = "Value"
-                                                    SafeToFix  = $true
-                                                    Risk       = "Medium"
+                                                    SafeToFix  = $false
+                                                    Risk       = "Review"
                                                     Confidence = "High"
-                                                    Details    = "Windows Defender exclusion ($defHive) '$expanded' references a path that no longer exists. Stale exclusions should be reviewed and removed."
+                                                    Details    = "Windows Defender exclusion ($defHive) '$expanded' references a path that no longer exists. Review before deleting because the path may be on temporarily unavailable media and removing the exclusion changes Defender policy."
                                                 })
                                             }
                                         } elseif ($exType -eq "Processes" -and $expanded -notmatch '^(?i)\*') {
@@ -33541,10 +33751,10 @@ if ($Action -eq "DeepClean") {
                                                         DefenderExclusionType  = $exType
                                                         DefenderExclusionValue = $valName
                                                         Type       = "Value"
-                                                        SafeToFix  = $true
-                                                        Risk       = "Low"
+                                                        SafeToFix  = $false
+                                                        Risk       = "Review"
                                                         Confidence = "Medium"
-                                                        Details    = "Windows Defender process exclusion ($defHive) '$procName' was not found on the system."
+                                                        Details    = "Windows Defender process exclusion ($defHive) '$procName' was not found on the system. Review before deleting because the process may be installed outside the searched folders and removing the exclusion changes Defender policy."
                                                     })
                                                 }
                                             }
@@ -33569,10 +33779,10 @@ if ($Action -eq "DeepClean") {
                                                         DefenderExclusionType  = $exType
                                                         DefenderExclusionValue = $val
                                                         Type       = "Value"
-                                                        SafeToFix  = $true
-                                                        Risk       = "Medium"
+                                                        SafeToFix  = $false
+                                                        Risk       = "Review"
                                                         Confidence = "High"
-                                                        Details    = "Windows Defender exclusion ($defHive) '$expanded' references a path that no longer exists."
+                                                        Details    = "Windows Defender exclusion ($defHive) '$expanded' references a path that no longer exists. Review before deleting because the path may be on temporarily unavailable media and removing the exclusion changes Defender policy."
                                                     })
                                                 }
                                             }
@@ -33634,10 +33844,10 @@ if ($Action -eq "DeepClean") {
                                             RegPath    = "HKLM:\$kbRoot\$layout"
                                             ValueName  = $dllValue
                                             Type       = "Value"
-                                            SafeToFix  = $true
-                                            Risk       = "Low"
+                                            SafeToFix  = $false
+                                            Risk       = "Review"
                                             Confidence = "High"
-                                            Details    = "Keyboard layout '$layout' references $dllValue '$expanded' which does not exist. This can cause issues with input language switching. Remove only if you do not need this layout."
+                                            Details    = "Keyboard layout '$layout' references $dllValue '$expanded' which does not exist. This can cause issues with input language switching. Review before deleting because optional language features can restore the DLL."
                                         })
                                     }
                                 }
@@ -33693,10 +33903,10 @@ if ($Action -eq "DeepClean") {
                                                 RegPath    = "HKCU:\$arRoot\$arType\$entry"
                                                 ValueName  = $null
                                                 Type       = "Key"
-                                                SafeToFix  = $true
-                                                Risk       = "Low"
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
                                                 Confidence = "Medium"
-                                                Details    = "Application $arType entry '$entry' references '$expanded' which no longer exists. Windows uses this to restart/recover apps after crashes. The app should re-register when reinstalled."
+                                                Details    = "Application $arType entry '$entry' references '$expanded' which no longer exists. Windows uses this to restart/recover apps after crashes. Review before deleting because the key can hold other recovery values and the executable may be on temporarily unavailable media."
                                             })
                                             break  # Only flag once per entry
                                         }
@@ -33728,19 +33938,23 @@ if ($Action -eq "DeepClean") {
                                 $hk = $apKey.OpenSubKey($handler, $false)
                                 if (-not $hk) { continue }
 
-                                $missing = $false
+                                $missingExecutable = $false
+                                $missingIcon = $false
 
                                 # Method 1: Check "ProviderExePath" value directly (used by some handlers)
                                 $exePath = [string]$hk.GetValue("ProviderExePath")
                                 if (-not [string]::IsNullOrWhiteSpace($exePath)) {
-                                    $expanded = [Environment]::ExpandEnvironmentVariables($exePath)
-                                    if ($expanded -match '^(?i)[a-z]:\\' -and -not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists $expanded)) {
-                                        $missing = $true
+                                    # Parse quotes and command-line arguments before
+                                    # probing, so a live quoted path is not treated
+                                    # as missing because of its surrounding text.
+                                    $providerPath = Get-ServiceImageExecutablePath -RawString $exePath
+                                    if ($providerPath -and $providerPath -match '^(?i)[a-z]:\\' -and -not (Test-IsProtectedWindowsPath $providerPath) -and -not (Test-PathExists $providerPath)) {
+                                        $missingExecutable = $true
                                     }
                                 }
 
                                 # Method 2: Resolve via ProgID → CLSID → InprocServer32/LocalServer32
-                                if (-not $missing) {
+                                if (-not $missingExecutable) {
                                     $progId = [string]$hk.GetValue("ProgId")
                                     if (-not [string]::IsNullOrWhiteSpace($progId)) {
                                         $clsidKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("$progId\CLSID", $false)
@@ -33757,52 +33971,58 @@ if ($Action -eq "DeepClean") {
                                                     $bin = [string]$svr.GetValue("")
                                                     if (-not [string]::IsNullOrWhiteSpace($bin)) {
                                                         $binClean = $bin.Trim('"').Trim()
-                                                        if ($binClean -match '^(?i)([a-z]:\\[^\s"]+\.(?:exe|dll))') { $binClean = $matches[1] }
-                                                        $expanded = [Environment]::ExpandEnvironmentVariables($binClean)
-                                                        if ($expanded -match '^(?i)[a-z]:\\') {
-                                                            if (-not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists $expanded)) {
-                                                                $missing = $true
+                                                        # Parse quotes and attached arguments
+                                                        # before probing. A quoted path with
+                                                        # spaces must not be reported missing
+                                                        # just because the raw command text
+                                                        # includes quotes or arguments.
+                                                        $binPath = Get-ServiceImageExecutablePath -RawString $bin
+                                                        if (-not [string]::IsNullOrWhiteSpace($binPath)) {
+                                                            if (-not (Test-IsProtectedWindowsPath $binPath) -and -not (Test-PathExists $binPath)) {
+                                                                $missingExecutable = $true
                                                             }
-                                                        } else {
+                                                        } elseif ($binClean.Length -ge 4 -and $binClean -notmatch '[\\/:]' -and $binClean -notmatch '\s') {
                                                             # Bare DLL name (e.g. "shell32.dll") — resolve against System32
                                                             $sysPath = Join-Path $winDir $binClean
                                                             if ($binClean -notmatch '\.') { $sysPath = "$sysPath.dll" }
-                                                            $expanded = [Environment]::ExpandEnvironmentVariables($sysPath)
-                                                            if (-not (Test-IsProtectedWindowsPath $expanded) -and -not (Test-PathExists $expanded)) {
-                                                                $missing = $true
+                                                            $sysPath = [Environment]::ExpandEnvironmentVariables($sysPath)
+                                                            if (-not (Test-IsProtectedWindowsPath $sysPath) -and -not (Test-PathExists $sysPath)) {
+                                                                $missingExecutable = $true
                                                             }
                                                         }
                                                     }
                                                     $svr.Close()
                                                 }
-                                                if ($missing) { break }
+                                                if ($missingExecutable) { break }
                                             }
                                             $clsidKey.Close()
                                         }
                                     }
                                 }
 
-                                # Method 3: Check DefaultIcon for missing icon file (exe or dll)
-                                if (-not $missing) {
+                                # Method 3: Check DefaultIcon for missing icon file (exe or dll).
+                                # An icon is cosmetic: a missing icon must not make the
+                                # whole handler look broken or auto-delete its key.
+                                if (-not $missingExecutable) {
                                     $iconVal = [string]$hk.GetValue("DefaultIcon")
                                     if (-not [string]::IsNullOrWhiteSpace($iconVal)) {
                                         $iconPath = ($iconVal -split ',')[0].Trim('"').Trim()
                                         if ($iconPath -match '^(?i)[a-z]:\\') {
                                             if (-not (Test-IsProtectedWindowsPath $iconPath) -and -not (Test-PathExists $iconPath)) {
-                                                $missing = $true
+                                                $missingIcon = $true
                                             }
                                         } elseif ($iconPath.Length -ge 4 -and $iconPath -notmatch '[\\/:]') {
                                             # Bare filename (e.g. "shell32.dll,-1") — resolve against System32
                                             $iconSysPath = Join-Path $winDir $iconPath
                                             if ($iconPath -notmatch '\.') { $iconSysPath = "$iconSysPath.dll" }
                                             if (-not (Test-IsProtectedWindowsPath $iconSysPath) -and -not (Test-PathExists $iconSysPath)) {
-                                                $missing = $true
+                                                $missingIcon = $true
                                             }
                                         }
                                     }
                                 }
 
-                                if ($missing) {
+                                if ($missingExecutable) {
                                     [void]$SyncHash.Findings.Add([PSCustomObject]@{
                                         Problem    = "Broken Autoplay Handler"
                                         Data       = "Handler references missing files"
@@ -33810,10 +34030,25 @@ if ($Action -eq "DeepClean") {
                                         RegPath    = "HKLM:\$apRoot\$handler"
                                         ValueName  = $null
                                         Type       = "Key"
-                                        SafeToFix  = $true
+                                        SafeToFix  = $false
+                                        Risk       = "Review"
+                                        Confidence = "Medium"
+                                        Details    = "Autoplay handler '$handler' references executables or DLLs that do not exist. Review before deleting because another registration path or temporarily unavailable media may still make the handler usable."
+                                    })
+                                } elseif ($missingIcon) {
+                                    # Review-only and value-scoped: removing the stale icon
+                                    # leaves the working handler registered.
+                                    [void]$SyncHash.Findings.Add([PSCustomObject]@{
+                                        Problem    = "Missing Autoplay Handler Icon"
+                                        Data       = "DefaultIcon path does not exist: $iconPath"
+                                        DisplayKey = $handler
+                                        RegPath    = "HKLM:\$apRoot\$handler"
+                                        ValueName  = "DefaultIcon"
+                                        Type       = "Value"
+                                        SafeToFix  = $false
                                         Risk       = "Low"
                                         Confidence = "High"
-                                        Details    = "Autoplay handler '$handler' references executables, DLLs, or icons that no longer exist. This handler will appear as a dead option when inserting media. It can be safely removed."
+                                        Details    = "Autoplay handler '$handler' points its DefaultIcon value at '$iconPath', which no longer exists. The handler can still run; only its icon registration is stale. Removing the value makes Windows fall back to a generic icon."
                                     })
                                 }
                                 $hk.Close()
@@ -34038,10 +34273,10 @@ if ($Action -eq "DeepClean") {
                                         RegPath    = "HKLM:\$npSvcRoot\$prov\NetworkProvider"
                                         ValueName  = "ProviderPath"
                                         Type       = "Value"
-                                        SafeToFix  = $true
-                                        Risk       = "Medium"
+                                        SafeToFix  = $false
+                                        Risk       = "Review"
                                         Confidence = "High"
-                                        Details    = "Network provider '$prov' references ProviderPath '$expanded' which does not exist. Missing network providers can delay network connectivity during logon."
+                                        Details    = "Network provider '$prov' references ProviderPath '$expanded' which does not exist. Missing network providers can delay network connectivity during logon. Review before deleting because the DLL may be restored by a Windows feature or driver update."
                                     })
                                 }
                             }
@@ -34104,10 +34339,10 @@ if ($Action -eq "DeepClean") {
                                         RegPath    = "HKLM:\$com3Root\$guid"
                                         ValueName  = $null
                                         Type       = "Key"
-                                        SafeToFix  = $true
-                                        Risk       = "Low"
+                                        SafeToFix  = $false
+                                        Risk       = "Review"
                                         Confidence = "Medium"
-                                        Details    = "COM+ application '$guid' references executables/DLLs that no longer exist, or is completely empty. Orphaned COM+ registrations can slow COM+ activation."
+                                        Details    = "COM+ application '$guid' references executables/DLLs that no longer exist, or is completely empty. Review before deleting because one missing path can coexist with valid recovery or surrogate configuration and the file may be on temporarily unavailable media."
                                     })
                                 }
                                 $gk.Close()
@@ -34185,10 +34420,10 @@ if ($Action -eq "DeepClean") {
                                                 RegPath    = $dcomRegPath
                                                 ValueName  = $null
                                                 Type       = "Key"
-                                                SafeToFix  = $true
-                                                Risk       = "Low"
+                                                SafeToFix  = $false
+                                                Risk       = "Review"
                                                 Confidence = "Medium"
-                                                Details    = "DCOM AppID '$appId' in $($dcomTarget.Label) has a LocalServer32 or ServiceParameters value referencing '$missingPath' which no longer exists. This DCOM activation entry is orphaned."
+                                                Details    = "DCOM AppID '$appId' in $($dcomTarget.Label) has a LocalServer32 or ServiceParameters value referencing '$missingPath' which no longer exists. Review before deleting because the other value may still be valid and the file may be on temporarily unavailable media."
                                             })
                                         }
                                     }
@@ -34247,8 +34482,13 @@ if ($Action -eq "DeepClean") {
                             # Use SafeToFix from originals: safe only if ALL originals agree.
                             $anyUnsafe = $false
                             foreach ($ci in $items) {
-                                if ($ci.PSObject.Properties["SafeToFix"] -and -not [bool]$ci.SafeToFix) { $anyUnsafe = $true; break }
-                                if ([string]$ci.Type -eq "Key" -and [string]$ci.Problem -ne "Obsolete Notify Icon") { $anyUnsafe = $true; break }
+                                if ($ci.PSObject.Properties["SafeToFix"]) {
+                                    if (-not [bool]$ci.SafeToFix) { $anyUnsafe = $true; break }
+                                }
+                                elseif (-not (Test-WmtRegistryFindingAutoSelected -Item $ci)) {
+                                    $anyUnsafe = $true; break
+                                }
+                                if ([string]$ci.Type -eq "Key") { $anyUnsafe = $true; break }
                             }
                             [void]$consolidated.Add([PSCustomObject]@{
                                 Problem      = $first.Problem
@@ -40063,7 +40303,7 @@ function Set-StartupApprovedState {
         if ($RootPath -match "(?i)Roaming") { "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" }
         else { "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" }
     }
-    if (-not (Test-Path -LiteralPath $approvedPath)) { New-Item -LiteralPath $approvedPath -Force -ErrorAction Stop | Out-Null }
+    if (-not (Test-Path -LiteralPath $approvedPath)) { New-Item -Path $approvedPath -Force -ErrorAction Stop | Out-Null }
     $stateByte = if ($Enable) { [byte]0x02 } else { [byte]0x03 }
     $payload = [byte[]](($stateByte, 0x00, 0x00, 0x00) + [BitConverter]::GetBytes([DateTime]::Now.ToFileTime()))
     Set-ItemProperty -LiteralPath $approvedPath -Name $ValueName -Value $payload -Type Binary -ErrorAction Stop
