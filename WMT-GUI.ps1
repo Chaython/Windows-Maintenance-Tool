@@ -25000,7 +25000,7 @@ function Test-WmtRegistryFindingAutoSelected {
     <Border Grid.Row="0" Background="{DynamicResource BgPanel}" BorderThickness="0" CornerRadius="4" Padding="14" Margin="16,16,16,12">
         <StackPanel>
             <TextBlock Name="lblStatus" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/>
-            <TextBlock Text="Review checked findings before fixing. Missing-file COM server entries are selected by default unless WMT classifies them as protected/merged Microsoft COM registrations. Press Enter to check highlighted rows. Right-click a row to open its key in Regedit or copy details. Review-only rows are never fixed automatically." Margin="0,4,0,0" Foreground="{DynamicResource TextSecondary}"/>
+            <TextBlock Text="Review checked findings before fixing. Missing-file COM server entries are not selected by default because another server value may still be valid or the file may be on temporarily unavailable media. Press Enter to check highlighted rows. Right-click a row to open its key in Regedit or copy details. Review-only rows are never fixed automatically." Margin="0,4,0,0" Foreground="{DynamicResource TextSecondary}"/>
         </StackPanel>
     </Border>
 
