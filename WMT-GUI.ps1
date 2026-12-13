@@ -1657,7 +1657,13 @@ function Start-WmtBackgroundOperation {
     $async = $null; $id = $null
     try {
         if ($RunspacePool) { $ps.RunspacePool = $RunspacePool }
-        [void]$ps.AddScript($ScriptBlock.ToString())
+        # Run each operation in its own scope. AddScript defaults to the
+        # runspace's global scope, so a typed variable from one worker (for
+        # example param([string]$Operation)) survives into later operations
+        # that reuse the runspace. That silently coerced another worker's
+        # $operation loop variable to a string and made the ignore save apply
+        # zero operations while still reporting success.
+        [void]$ps.AddScript($ScriptBlock.ToString(), $true)
         foreach ($argument in $ArgumentList) { [void]$ps.AddArgument($argument) }
         [System.Threading.Monitor]::Enter($state.SyncRoot)
         try {
@@ -13247,28 +13253,31 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
         foreach ($property in @($patch.PSObject.Properties)) {
             $settings | Add-Member -MemberType NoteProperty -Name $property.Name -Value $property.Value -Force
         }
+        # Deliberately specific loop names: a generic $operation variable can be
+        # type-constrained by state left in a reused runspace by another worker,
+        # which previously made every list/map operation silently skip.
         $listOperations = @($ListOperations)
-        foreach ($operation in $listOperations) {
-            if (-not $operation -or [string]::IsNullOrWhiteSpace([string]$operation.Property)) { continue }
+        foreach ($settingsListOperation in $listOperations) {
+            if (-not $settingsListOperation -or [string]::IsNullOrWhiteSpace([string]$settingsListOperation.Property)) { continue }
             # Package IDs are matched case-insensitively by the providers. Use
             # the same rule for persisted ignore entries so case-variant
             # duplicates collapse and un-ignore removes every matching spelling.
             $list = [System.Collections.Generic.List[string]]::new()
             $listKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            $existing = $settings.PSObject.Properties[[string]$operation.Property]
+            $existing = $settings.PSObject.Properties[[string]$settingsListOperation.Property]
             if ($existing) {
                 foreach ($value in @($existing.Value)) {
                     $text = ([string]$value).Trim()
                     if (-not [string]::IsNullOrWhiteSpace($text) -and $listKeys.Add($text)) { [void]$list.Add($text) }
                 }
             }
-            foreach ($value in @($operation.Values)) {
+            foreach ($value in @($settingsListOperation.Values)) {
                 $text = ([string]$value).Trim()
                 if ([string]::IsNullOrWhiteSpace($text)) { continue }
-                if ([string]$operation.Action -eq 'Add') {
+                if ([string]$settingsListOperation.Action -eq 'Add') {
                     if ($listKeys.Add($text)) { [void]$list.Add($text) }
                 }
-                elseif ([string]$operation.Action -eq 'Remove') {
+                elseif ([string]$settingsListOperation.Action -eq 'Remove') {
                     [void]$listKeys.Remove($text)
                     for ($listIndex = $list.Count - 1; $listIndex -ge 0; $listIndex--) {
                         if ([string]::Equals([string]$list[$listIndex], $text, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -13276,9 +13285,9 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
                         }
                     }
                 }
-                else { throw "Unsupported settings list operation '$($operation.Action)'." }
+                else { throw "Unsupported settings list operation '$($settingsListOperation.Action)'." }
             }
-            $settings | Add-Member -MemberType NoteProperty -Name ([string]$operation.Property) -Value $list.ToArray() -Force
+            $settings | Add-Member -MemberType NoteProperty -Name ([string]$settingsListOperation.Property) -Value $list.ToArray() -Force
         }
         $mapOperations = @($MapOperations)
         $ignoredNamesAcceleratorAvailable = $false
@@ -13286,11 +13295,11 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
             $ignoredNamesAcceleratorAvailable = [bool]([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type
         }
         catch {}
-        foreach ($operation in $mapOperations) {
-            if (-not $operation -or [string]::IsNullOrWhiteSpace([string]$operation.Property)) { continue }
-            $propertyName = ([string]$operation.Property).Trim()
-            $action = ([string]$operation.Action).Trim().ToLowerInvariant()
-            if ($action -notin @('add', 'remove')) { throw "Unsupported settings map operation '$($operation.Action)'." }
+        foreach ($settingsMapOperation in $mapOperations) {
+            if (-not $settingsMapOperation -or [string]::IsNullOrWhiteSpace([string]$settingsMapOperation.Property)) { continue }
+            $propertyName = ([string]$settingsMapOperation.Property).Trim()
+            $action = ([string]$settingsMapOperation.Action).Trim().ToLowerInvariant()
+            if ($action -notin @('add', 'remove')) { throw "Unsupported settings map operation '$($settingsMapOperation.Action)'." }
 
             # A case-insensitive ordered dictionary keeps the merge linear:
             # every lookup is a hash hit instead of a scan through the map.
@@ -13299,7 +13308,7 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
             if ($ignoredNamesAcceleratorAvailable) {
                 $map = [WmtIgnoredNames.Accelerator]::MergeNames(
                     $existingValue,
-                    @($operation.Values),
+                    @($settingsMapOperation.Values),
                     ($action -eq 'remove')
                 )
             }
@@ -13314,7 +13323,7 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
                     }
                 }
 
-                foreach ($entry in @($operation.Values)) {
+                foreach ($entry in @($settingsMapOperation.Values)) {
                     if ($null -eq $entry) { continue }
                     $key = ""
                     $value = ""
@@ -78144,7 +78153,7 @@ function Start-WmtStartWithWindowsTaskOperation {
     }.GetNewClosure()
     $job = Invoke-WmtUiBackgroundCommand -Name "StartWithWindowsTask" -Msg "Checking Start with Windows task..." `
         -ArgumentList $arguments -SuppressResultLog -OnComplete $completed -OnError $onError -Sb {
-        param([string]$Operation, [string]$TaskName, [string]$FilePath, [string]$CommandArguments)
+        param([string]$StartupTaskOperation, [string]$TaskName, [string]$FilePath, [string]$CommandArguments)
         $service = $null
         $root = $null
         $task = $null
@@ -78157,21 +78166,21 @@ function Start-WmtStartWithWindowsTaskOperation {
             $root = $service.GetFolder("\")
             try { $task = $root.GetTask($TaskName) } catch { $task = $null }
             $isEnabled = [bool]($task -and [int]$task.State -ne 1 -and [bool]$task.Enabled)
-            if ($Operation -eq "Toggle" -and $isEnabled) {
+            if ($StartupTaskOperation -eq "Toggle" -and $isEnabled) {
                 $task.Enabled = $false
                 [PSCustomObject]@{ Enabled = $false; Message = "Startup task disabled." }
                 return
             }
-            if ($Operation -eq "Refresh" -and -not $isEnabled) {
+            if ($StartupTaskOperation -eq "Refresh" -and -not $isEnabled) {
                 [PSCustomObject]@{ Enabled = $false; Message = "" }
                 return
             }
             if ([string]::IsNullOrWhiteSpace($FilePath)) {
-                if ($Operation -eq "Toggle") { throw "WMT's launch file could not be located." }
+                if ($StartupTaskOperation -eq "Toggle") { throw "WMT's launch file could not be located." }
                 [PSCustomObject]@{ Enabled = $isEnabled; Message = "WMT's launch file could not be located; task validation was skipped." }
                 return
             }
-            if ($Operation -eq "Refresh" -and $isEnabled) {
+            if ($StartupTaskOperation -eq "Refresh" -and $isEnabled) {
                 $actions = @($task.Definition.Actions)
                 if ($actions.Count -gt 0 -and
                     ([string]$actions[0].Path).Trim() -ieq $FilePath.Trim() -and
@@ -78199,7 +78208,7 @@ function Start-WmtStartWithWindowsTaskOperation {
             try { $definition.Settings.StopIfGoingOnBatteries = $false } catch {}
             try { $definition.Settings.ExecutionTimeLimit = "PT0S" } catch {}
             [void]$root.RegisterTaskDefinition($TaskName, $definition, 6, $null, $null, 3, $null)
-            $message = if ($Operation -eq "Refresh" -and $isEnabled) { "Startup task repaired to use the current WMT launch file." } else { "Startup task enabled." }
+            $message = if ($StartupTaskOperation -eq "Refresh" -and $isEnabled) { "Startup task repaired to use the current WMT launch file." } else { "Startup task enabled." }
             [PSCustomObject]@{ Enabled = $true; Message = $message }
         }
         finally {
