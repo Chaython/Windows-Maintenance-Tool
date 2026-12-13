@@ -26032,10 +26032,15 @@ try {
         [System.Security.AccessControl.PropagationFlags]::None,
         [System.Security.AccessControl.AccessControlType]::Allow
     )
-    $openRights = [System.Security.AccessControl.RegistryRights]::TakeOwnership -bor `
-        [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor `
-        [System.Security.AccessControl.RegistryRights]::ReadKey -bor `
-        [System.Security.AccessControl.RegistryRights]::WriteKey
+    # Protected keys often deny WriteKey and ChangePermissions to Administrators.
+    # Requesting either right together with TakeOwnership makes the open fail
+    # before ownership can be taken, so split this into two phases: first open
+    # with just WRITE_OWNER + READ_CONTROL, take ownership, then reopen with
+    # WRITE_DAC + READ_CONTROL to grant FullControl.
+    $ownerRights = [System.Security.AccessControl.RegistryRights]::TakeOwnership -bor `
+        [System.Security.AccessControl.RegistryRights]::ReadPermissions
+    $aclRights = [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor `
+        [System.Security.AccessControl.RegistryRights]::ReadPermissions
 
     $stack = [System.Collections.Generic.Stack[string]]::new()
     $stack.Push(([string]$SubPath).TrimStart('\'))
@@ -26045,18 +26050,28 @@ try {
         $current = $stack.Pop()
         if ([string]::IsNullOrWhiteSpace($current) -or -not $seen.Add($current)) { continue }
 
+        $ownerKey = $null
+        try {
+            $ownerKey = $root.OpenSubKey($current, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $ownerRights)
+            if ($ownerKey) {
+                try {
+                    $ownerSecurity = $ownerKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+                    $ownerSecurity.SetOwner($adminAccount)
+                    $ownerKey.SetAccessControl($ownerSecurity)
+                    $changedAny = $true
+                }
+                catch {}
+            }
+        }
+        catch {}
+        finally {
+            if ($ownerKey) { $ownerKey.Close() }
+        }
+
         $key = $null
         try {
-            $key = $root.OpenSubKey($current, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $openRights)
+            $key = $root.OpenSubKey($current, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
             if (-not $key) { continue }
-
-            try {
-                $ownerSecurity = $key.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
-                $ownerSecurity.SetOwner($adminAccount)
-                $key.SetAccessControl($ownerSecurity)
-                $changedAny = $true
-            }
-            catch {}
 
             try {
                 $accessSecurity = $key.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
