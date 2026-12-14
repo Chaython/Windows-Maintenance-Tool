@@ -199,6 +199,7 @@ Alternatively, with internet access, `gh attestation verify .\WindowsMaintenance
 - Delete temporary files, recycle-bin contents, Windows Error Reporting data, thumbnail caches, browser traces, Explorer traces, and other selected targets.
 - Analyze/preview cleanup targets before deleting files, including status for protected or in-use items.
 - Run advanced cleanup rules from WMT's internal cleaners, Winapp2, Winapp3, and BleachBit CleanerML.
+- Clean WMT's own installer/package and diagnostic logs, and optionally its registry-cleaner backup files, from the advanced cleanup selection.
 - CleanerML support includes broader action parsing such as truncate, registry actions, SQLite vacuum, and process guarding where the source rules define them.
 - Cache parsed cleaner rules for faster repeat startup and optionally skip downloads/use cached definitions.
 - Configure how often WMT refreshes local parsed cleaner caches and how often it checks upstream cleaner definitions for changes.

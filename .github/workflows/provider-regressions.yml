@@ -3918,3 +3918,124 @@ jobs:
           try { $script:WmtTestRunspacePool.Dispose() } catch {}
           if ($failures.Count) { throw ($failures -join "`n") }
           Write-Host 'All WPF component tests passed.'
+
+      - name: Test cleaner rule evidence and concurrent settings saves
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $scriptPath = (Resolve-Path ".\WMT-GUI.ps1").Path
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | ForEach-Object Message | Out-String) }
+
+          $functions = @($ast.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+              -not ($node.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst])
+          }, $true))
+          foreach ($name in @(
+              "Expand-WmtRuleArray",
+              "Read-WmtJsonRuleCache",
+              "Read-WmtSharedTextFile",
+              "ConvertTo-WmtRegistryProviderPath",
+              "Test-WmtCleanerMlWindowsPath",
+              "Test-WmtCleanerMlGenericEvidenceRoot",
+              "Test-WmtCleanerMlPathEvidence",
+              "Test-WmtCleanerMlRegistryEvidence",
+              "Test-WmtCleanerMlRuleEvidence",
+              "Select-WmtCleanerMlUsableRules",
+              "Read-WmtSettingsText",
+              "Write-WmtSettingsFileAtomic",
+              "Get-WmtLastSettingsSaveError"
+          )) {
+              $definition = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+              if (-not $definition) { throw "Missing function definition: $name" }
+              . ([scriptblock]::Create($definition.Extent.Text))
+          }
+
+          # Windows PowerShell 5.1 returns a JSON array as one nested pipeline
+          # object. Cache readers must flatten it before exposing rule counts.
+          $nested = @(, @([pscustomobject]@{ ID = "a" }, [pscustomobject]@{ ID = "b" }))
+          $flat = @(Expand-WmtRuleArray -Rules $nested)
+          if ($flat.Count -ne 2) { throw "Expand-WmtRuleArray returned $($flat.Count) rules instead of 2." }
+
+          # Cache readers must not fail while the refresh worker replaces a cache.
+          $sharedPath = Join-Path $env:TEMP ("wmt-shared-read-" + [Guid]::NewGuid().ToString("N") + ".json")
+          try {
+              [System.IO.File]::WriteAllText($sharedPath, '{"rules":[1,2,3]}', [System.Text.UTF8Encoding]::new($false))
+              $writer = [System.IO.FileStream]::new(
+                  $sharedPath,
+                  [System.IO.FileMode]::Open,
+                  [System.IO.FileAccess]::ReadWrite,
+                  ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+              try {
+                  $sharedText = Read-WmtSharedTextFile -Path $sharedPath
+              }
+              finally { $writer.Dispose() }
+              if ($sharedText -notmatch '"rules"') { throw "Read-WmtSharedTextFile could not read a shared cache file." }
+          }
+          finally {
+              Remove-Item -LiteralPath $sharedPath -Force -ErrorAction SilentlyContinue
+          }
+
+          # Registry-only CleanerML rules are evidence only when the target key
+          # exists. Absent definitions used to appear for uninstalled software.
+          $presentKey = [pscustomobject]@{ Paths = @([pscustomobject]@{ Command = "winreg"; Path = "HKCU\Software\Microsoft" }) }
+          $absentKey = [pscustomobject]@{ Paths = @([pscustomobject]@{ Command = "winreg"; Path = "HKCU\Software\WmtNoSuchVendor\NoSuchKey" }) }
+          $processOnly = [pscustomobject]@{ Paths = @(); ProcessActions = @([pscustomobject]@{ Command = "process"; Cmd = "echo test" }) }
+          if (-not (Test-WmtCleanerMlRuleEvidence -Rule $presentKey)) { throw "An existing registry key was not accepted as evidence." }
+          if (Test-WmtCleanerMlRuleEvidence -Rule $absentKey) { throw "An absent registry key was accepted as evidence." }
+          if (-not (Test-WmtCleanerMlRuleEvidence -Rule $processOnly)) { throw "A process-only rule was rejected." }
+
+          $kept = @(Select-WmtCleanerMlUsableRules -Rules @($presentKey, $absentKey, $processOnly))
+          if ($kept.Count -ne 2) { throw "CleanerML revalidation kept $($kept.Count) rules instead of 2." }
+
+          # The atomic settings writer must survive a concurrent reader. Before
+          # retries and FileShare.Delete reads this intermittently failed with a
+          # sharing violation and produced the Cleaner Settings Not Saved dialog.
+          $script:WmtSettingsWriteMutexName = "Local\WMT-regression-" + [Guid]::NewGuid().ToString("N")
+          $root = Join-Path $env:TEMP ("wmt-settings-" + [Guid]::NewGuid().ToString("N"))
+          [void][System.IO.Directory]::CreateDirectory($root)
+          try {
+              $target = Join-Path $root "settings.json"
+              [System.IO.File]::WriteAllText($target, '{"value":0}', [System.Text.UTF8Encoding]::new($false))
+
+              $stop = $false
+              $reader = [PowerShell]::Create()
+              try {
+                  $null = $reader.AddScript({
+                      param($Path, $Stop)
+                      $count = 0
+                      while (-not $Stop.Value) {
+                          try { [void][System.IO.File]::ReadAllText($Path) } catch {}
+                          $count++
+                      }
+                      return $count
+                  }).AddArgument($target).AddArgument([ref]$stop)
+                  $async = $reader.BeginInvoke()
+                  Start-Sleep -Milliseconds 100
+
+                  $failures = 0
+                  for ($i = 1; $i -le 30; $i++) {
+                      $json = '{"value":' + $i + ',"pad":"' + ("x" * 4096) + '"}'
+                      try { Write-WmtSettingsFileAtomic -Path $target -Json $json }
+                      catch { $failures++ }
+                  }
+                  $stop = $true
+                  [void]$reader.EndInvoke($async)
+                  if ($failures -gt 0) { throw "$failures of 30 settings saves failed with a concurrent reader." }
+
+                  $persisted = Read-WmtSettingsText -Path $target | ConvertFrom-Json
+                  if ([int]$persisted.value -ne 30) { throw "The last settings save was not persisted." }
+              }
+              finally {
+                  $stop = $true
+                  try { $reader.Dispose() } catch {}
+              }
+          }
+          finally {
+              Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "Cleaner rule evidence and concurrent settings save tests passed."

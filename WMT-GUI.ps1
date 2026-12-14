@@ -13100,6 +13100,7 @@ finally {
 $script:WmtSettingsCache = $null
 $script:WmtSettingsCacheStamp = $null
 $script:WmtSettingsWriteMutexName = "Local\Chaython_WindowsMaintenanceTool_Settings_v2"
+$script:WmtLastSettingsSaveError = ""
 
 function Get-WmtSettingsFileStamp {
 param([string]$Path)
@@ -13109,6 +13110,26 @@ try {
     return "$($fi.Length):$($fi.LastWriteTimeUtc.Ticks)"
 }
 catch { return "<unknown>" }
+}
+
+function Read-WmtSettingsText {
+# Allow the atomic writer to replace settings.json while a background reader is
+# loading it. File.ReadAllText/Get-Content can hold a share mode that briefly
+# blocks File.Replace, which used to surface as a spurious save failure.
+param([Parameter(Mandatory = $true)][string]$Path)
+
+$stream = [System.IO.File]::Open(
+    $Path,
+    [System.IO.FileMode]::Open,
+    [System.IO.FileAccess]::Read,
+    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+)
+try {
+    $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
+    try { return $reader.ReadToEnd() }
+    finally { $reader.Dispose() }
+}
+finally { $stream.Dispose() }
 }
 
 function Set-WmtSettingsCacheFromPersistedState {
@@ -13235,7 +13256,7 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
         $baselineSettings = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Baseline -Depth 8) -ErrorAction Stop
         if ($null -eq $baselineSettings) { throw "Could not load the current settings defaults." }
         $settings = if ([System.IO.File]::Exists($Path)) {
-            $raw = [System.IO.File]::ReadAllText($Path)
+            $raw = Read-WmtSettingsText -Path $Path
             if ([string]::IsNullOrWhiteSpace($raw)) { throw "settings.json is empty." }
             $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
             if ($null -eq $parsed) { throw "settings.json contains no settings object." }
@@ -13422,7 +13443,7 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
         if (-not [System.IO.File]::Exists($Path)) {
             throw "settings.json was not present after the save operation."
         }
-        $persistedJson = [System.IO.File]::ReadAllText($Path)
+        $persistedJson = Read-WmtSettingsText -Path $Path
         if ([string]::IsNullOrWhiteSpace($persistedJson)) {
             throw "settings.json is empty after the save operation."
         }
@@ -13537,18 +13558,32 @@ try {
 
     if ([System.IO.File]::Exists($Path)) {
         $backupPath = "$Path.bak"
-        try {
-            if ([System.IO.File]::Exists($backupPath)) { [System.IO.File]::Delete($backupPath) }
-            [System.IO.File]::Replace($tempPath, $Path, $backupPath, $true)
-            $tempPath = $null
+        $replaceError = $null
+        # A background reader can hold settings.json open just long enough for
+        # File.Replace or the Move-Item fallback to fail. Retry briefly instead
+        # of reporting a failed save for a transient sharing violation.
+        for ($attempt = 0; $attempt -lt 6; $attempt++) {
+            try {
+                if ([System.IO.File]::Exists($backupPath)) { [System.IO.File]::Delete($backupPath) }
+                try {
+                    [System.IO.File]::Replace($tempPath, $Path, $backupPath, $true)
+                }
+                catch {
+                    # File.Replace may be unavailable on some removable/non-NTFS media.
+                    # Keep a known-good previous copy, then use same-directory Move-Item.
+                    try { [System.IO.File]::Copy($Path, $backupPath, $true) } catch {}
+                    Move-Item -LiteralPath $tempPath -Destination $Path -Force -ErrorAction Stop
+                }
+                $tempPath = $null
+                $replaceError = $null
+                break
+            }
+            catch {
+                $replaceError = $_
+                if ($attempt -lt 5) { Start-Sleep -Milliseconds (120 * ($attempt + 1)) }
+            }
         }
-        catch {
-            # File.Replace may be unavailable on some removable/non-NTFS media.
-            # Keep a known-good previous copy, then use same-directory Move-Item.
-            try { [System.IO.File]::Copy($Path, $backupPath, $true) } catch {}
-            Move-Item -LiteralPath $tempPath -Destination $Path -Force -ErrorAction Stop
-            $tempPath = $null
-        }
+        if ($replaceError) { throw $replaceError }
     }
     else {
         [System.IO.File]::Move($tempPath, $Path)
@@ -13995,7 +14030,7 @@ try {
     # Verify the destination file, not merely the temporary file, before
     # updating the cache or reporting success to callers.
     if (-not [System.IO.File]::Exists($path)) { throw "settings.json was not present after the save operation." }
-    $persistedJson = [System.IO.File]::ReadAllText($path)
+    $persistedJson = Read-WmtSettingsText -Path $path
     if ([string]::IsNullOrWhiteSpace($persistedJson)) { throw "settings.json is empty after the save operation." }
     $persistedSettings = ConvertFrom-Json -InputObject $persistedJson -ErrorAction Stop
     if ($null -eq $persistedSettings) { throw "settings.json could not be read back after the save operation." }
@@ -14008,14 +14043,24 @@ try {
     # Cache only after disk persistence and read-back validation succeed.
     $script:WmtSettingsCache = Copy-WmtSettings -Settings $persistedSettings
     $script:WmtSettingsCacheStamp = Get-WmtSettingsFileStamp -Path $path
+    $script:WmtLastSettingsSaveError = ""
     return $true
 }
 catch {
     # A failed write must not make memory claim a setting was persisted.
+    $script:WmtLastSettingsSaveError = $_.Exception.Message
     try { Write-GuiLog "Settings save failed: $($_.Exception.Message)" } catch {}
     Write-Warning "Failed to save settings: $($_.Exception.Message)"
     return $false
 }
+}
+
+function Get-WmtLastSettingsSaveError {
+# Event handlers created with GetNewClosure() run in a dynamic module, so their
+# $script: is not WMT's script scope. Read the saved error through a function
+# whose session state belongs to the main script.
+try { return [string]$script:WmtLastSettingsSaveError }
+catch { return "" }
 }
 
 function Get-WmtSettings {
@@ -14087,7 +14132,7 @@ $defaults = @{
 $json = $null
 if (Test-Path -LiteralPath $path -PathType Leaf) {
     try {
-        $rawSettings = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+        $rawSettings = Read-WmtSettingsText -Path $path
         if ([string]::IsNullOrWhiteSpace($rawSettings)) { throw "settings.json is empty." }
         $json = $rawSettings | ConvertFrom-Json -ErrorAction Stop
         if ($null -eq $json) { throw "settings.json contains no settings object." }
@@ -14099,7 +14144,7 @@ if (Test-Path -LiteralPath $path -PathType Leaf) {
 
         if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
             try {
-                $backupRaw = Get-Content -LiteralPath $backupPath -Raw -ErrorAction Stop
+                $backupRaw = Read-WmtSettingsText -Path $backupPath
                 if ([string]::IsNullOrWhiteSpace($backupRaw)) { throw "settings backup is empty." }
                 $backupJson = $backupRaw | ConvertFrom-Json -ErrorAction Stop
                 if ($null -eq $backupJson) { throw "settings backup contains no settings object." }
@@ -15230,6 +15275,33 @@ try {
 catch {
     return $true
 }
+}
+
+function Test-WmtCleanerRefreshActive {
+# Called from GetNewClosure() handlers, where $script: points at the dynamic
+# module rather than WMT's real script scope. Resolve the worker here.
+try { return [bool]($script:WmtCleanerRefreshProcess -and -not $script:WmtCleanerRefreshProcess.HasExited) }
+catch { return $false }
+}
+
+function Test-WmtCleanerCacheUpdatedSince {
+# Return true only when a refresh actually rewrote a local rule cache after the
+# supplied time. A completed upstream check that found no changes needs no
+# re-render, and a failed refresh must not trigger an expensive reparse.
+param([DateTime]$SinceUtc)
+
+$dataPath = Get-DataPath
+foreach ($name in @("winapp2_cache.meta.json", "winapp3_cache.meta.json", "cleanerml_cache.meta.json")) {
+    $path = Join-Path $dataPath $name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    try {
+        $meta = Read-WmtSharedTextFile -Path $path | ConvertFrom-Json -ErrorAction Stop
+        if (-not $meta.PSObject.Properties["LastLocalRefreshUtc"] -or [string]::IsNullOrWhiteSpace([string]$meta.LastLocalRefreshUtc)) { continue }
+        if ([DateTimeOffset]::Parse([string]$meta.LastLocalRefreshUtc).UtcDateTime -ge $SinceUtc) { return $true }
+    }
+    catch {}
+}
+return $false
 }
 
 function Clear-WmtCleanerRuleMemoryCaches {
@@ -19357,7 +19429,12 @@ param([string]$Path)
 
 if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
 
-return $Path -replace "^(?i)HKCU\\?", "Registry::HKEY_CURRENT_USER\" `
+return $Path -replace "^(?i)HKEY_CURRENT_USER\\?", "Registry::HKEY_CURRENT_USER\" `
+    -replace "^(?i)HKEY_LOCAL_MACHINE\\?", "Registry::HKEY_LOCAL_MACHINE\" `
+    -replace "^(?i)HKEY_CLASSES_ROOT\\?", "Registry::HKEY_CLASSES_ROOT\" `
+    -replace "^(?i)HKEY_USERS\\?", "Registry::HKEY_USERS\" `
+    -replace "^(?i)HKEY_CURRENT_CONFIG\\?", "Registry::HKEY_CURRENT_CONFIG\" `
+    -replace "^(?i)HKCU\\?", "Registry::HKEY_CURRENT_USER\" `
     -replace "^(?i)HKLM\\?", "Registry::HKEY_LOCAL_MACHINE\" `
     -replace "^(?i)HKCR\\?", "Registry::HKEY_CLASSES_ROOT\" `
     -replace "^(?i)HKU\\?", "Registry::HKEY_USERS\"
@@ -19468,6 +19545,72 @@ try {
 catch { if ($script:WmtDebug) { Write-GuiLog "PathEvidence error ($Path): $($_.Exception.Message)" } }
 
 return $false
+}
+
+function Test-WmtCleanerMlRegistryEvidence {
+param([string]$Path)
+
+if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+
+# Registry actions are evidence only when the key they target actually exists.
+# Previously every winreg action was treated as evidence, so CleanerML
+# definitions for software that was never installed appeared in the selection
+# list with nothing to clean.
+$registryPath = ConvertTo-WmtRegistryProviderPath -Path ([Environment]::ExpandEnvironmentVariables($Path) -replace '/', '\')
+if ([string]::IsNullOrWhiteSpace($registryPath) -or $registryPath -notmatch '^(?i)Registry::HKEY_') { return $false }
+
+try {
+    if ($registryPath -match '[\*\?\[]') {
+        $testPath = $registryPath -replace '\[', '`[' -replace '\]', '`]'
+        return [bool](Test-Path -Path $testPath -ErrorAction SilentlyContinue)
+    }
+    return [bool](Test-Path -LiteralPath $registryPath -ErrorAction SilentlyContinue)
+}
+catch { return $false }
+}
+
+function Test-WmtCleanerMlRuleEvidence {
+param($Rule)
+
+if ($null -eq $Rule) { return $false }
+
+$paths = @()
+try { if ($Rule.Paths) { $paths = @($Rule.Paths) } } catch {}
+$processActions = @()
+try { if ($Rule.ProcessActions) { $processActions = @($Rule.ProcessActions) } } catch {}
+$hasProcessActions = ($processActions.Count -gt 0)
+
+if ($paths.Count -eq 0) { return $hasProcessActions }
+
+foreach ($pathRule in $paths) {
+    $command = [string]$pathRule.Command
+    if ($command -eq "winreg") {
+        if (Test-WmtCleanerMlRegistryEvidence -Path ([string]$pathRule.Path)) { return $true }
+        continue
+    }
+    if ($command -eq "sqlite.vacuum") {
+        if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search "file" -Command $command) { return $true }
+        continue
+    }
+    if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search ([string]$pathRule.Search) -Command $command) { return $true }
+}
+
+# Process-only rules have no path to probe, so keep them. A rule with file or
+# registry actions must have at least one target that exists on this system.
+return $hasProcessActions
+}
+
+function Select-WmtCleanerMlUsableRules {
+# Revalidate cached CleanerML rules on every load. Caches built before the
+# registry evidence fix can still contain rules for absent software; filtering
+# here fixes those caches immediately instead of waiting for a rebuild.
+param($Rules)
+
+$kept = [System.Collections.Generic.List[object]]::new()
+foreach ($rule in @(Expand-WmtRuleArray -Rules $Rules)) {
+    if (Test-WmtCleanerMlRuleEvidence -Rule $rule) { [void]$kept.Add($rule) }
+}
+return $kept.ToArray()
 }
 
 function Test-WmtCleanerMlWindowsPath {
@@ -19657,7 +19800,7 @@ $path = Get-WmtCleanerSourceStatePath -Source $Source
 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $state }
 
 try {
-    $json = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $json = Read-WmtSharedTextFile -Path $path | ConvertFrom-Json -ErrorAction Stop
     foreach ($name in @("Source", "LastCheckedUtc", "LastUpdatedUtc", "ETag", "LastModified", "ContentSha256", "Url")) {
         if ($json.PSObject.Properties[$name]) { $state.$name = [string]$json.$name }
     }
@@ -19694,23 +19837,73 @@ function Test-WmtCleanerLocalCacheFresh {
 param(
     [Parameter(Mandatory = $true)][string]$CachePath,
     [Parameter(Mandatory = $true)][string]$MetaPath,
-    [int]$Minutes = (Get-WmtCleanerLocalRefreshMinutes)
+    [int]$Minutes = (Get-WmtCleanerLocalRefreshMinutes),
+    [int]$CacheVersion = -1
 )
 if (-not (Test-Path -LiteralPath $CachePath -PathType Leaf) -or -not (Test-Path -LiteralPath $MetaPath -PathType Leaf)) { return $false }
 try {
-    $meta = Get-Content -LiteralPath $MetaPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $meta = Read-WmtSharedTextFile -Path $MetaPath | ConvertFrom-Json -ErrorAction Stop
     if (-not $meta.PSObject.Properties["LastLocalRefreshUtc"] -or [string]::IsNullOrWhiteSpace([string]$meta.LastLocalRefreshUtc)) { return $false }
+    # A fresh timestamp is not enough: a cache written by an older parser must
+    # be rebuilt even when the local refresh window has not elapsed yet.
+    if ($CacheVersion -ge 0) {
+        if (-not $meta.PSObject.Properties["CacheVersion"] -or [int]$meta.CacheVersion -ne $CacheVersion) { return $false }
+    }
     $last = [DateTimeOffset]::Parse([string]$meta.LastLocalRefreshUtc).UtcDateTime
     return (([DateTime]::UtcNow - $last).TotalMinutes -lt [Math]::Max(1, $Minutes))
 }
 catch { return $false }
 }
 
+function Expand-WmtRuleArray {
+# ConvertFrom-Json is invoked through the pipeline in several cache paths. In
+# Windows PowerShell 5.1 that returns the whole JSON array wrapped in a
+# one-element array, so callers end up with a nested rule list. Flatten exactly
+# one level here without touching individual rule objects.
+param($Rules)
+
+$flat = [System.Collections.Generic.List[object]]::new()
+foreach ($item in @($Rules)) {
+    if ($null -eq $item) { continue }
+    if ($item -is [System.Collections.IEnumerable] -and -not ($item -is [string])) {
+        foreach ($child in $item) { if ($null -ne $child) { [void]$flat.Add($child) } }
+    }
+    else { [void]$flat.Add($item) }
+}
+return $flat.ToArray()
+}
+
+function Read-WmtSharedTextFile {
+# Cache files are replaced atomically by the definition refresh worker while
+# the interactive GUI may be reading them. Open with delete sharing so a
+# concurrent replace never fails or leaves the GUI with a half-read cache.
+param([Parameter(Mandatory = $true)][string]$Path)
+
+$stream = [System.IO.FileStream]::new(
+    $Path,
+    [System.IO.FileMode]::Open,
+    [System.IO.FileAccess]::Read,
+    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+try {
+    $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
+    try { return $reader.ReadToEnd() }
+    finally { $reader.Dispose() }
+}
+finally { $stream.Dispose() }
+}
+
+function Read-WmtJsonRuleCache {
+param([Parameter(Mandatory = $true)][string]$Path)
+
+$parsed = Read-WmtSharedTextFile -Path $Path | ConvertFrom-Json -ErrorAction Stop
+return (Expand-WmtRuleArray -Rules $parsed)
+}
+
 function Set-WmtCleanerLocalRefreshStamp {
 param([Parameter(Mandatory = $true)][string]$MetaPath)
 if (-not (Test-Path -LiteralPath $MetaPath -PathType Leaf)) { return }
 try {
-    $meta = Get-Content -LiteralPath $MetaPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $meta = Read-WmtSharedTextFile -Path $MetaPath | ConvertFrom-Json -ErrorAction Stop
     $stamp = [DateTime]::UtcNow.ToString("o")
     if ($meta.PSObject.Properties["LastLocalRefreshUtc"]) { $meta.LastLocalRefreshUtc = $stamp }
     else { $meta | Add-Member -MemberType NoteProperty -Name "LastLocalRefreshUtc" -Value $stamp -Force }
@@ -20136,10 +20329,15 @@ foreach ($option in @($cleaner.option)) {
     $hasNonPathActions = ($processActions.Count -gt 0)
     foreach ($pathRule in @($paths.ToArray())) {
         $ruleCmd = [string]$pathRule.Command
-        # winreg and sqlite.vacuum rules do not require path evidence
-        if ($ruleCmd -in @("winreg", "sqlite.vacuum")) {
-            $hasCleanerMlEvidence = $true
-            break
+        # winreg and sqlite.vacuum actions target non-file resources, so they
+        # need their own existence checks rather than unconditional acceptance.
+        if ($ruleCmd -eq "winreg") {
+            if (Test-WmtCleanerMlRegistryEvidence -Path ([string]$pathRule.Path)) { $hasCleanerMlEvidence = $true; break }
+            continue
+        }
+        if ($ruleCmd -eq "sqlite.vacuum") {
+            if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search "file" -Command $ruleCmd) { $hasCleanerMlEvidence = $true; break }
+            continue
         }
         if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search ([string]$pathRule.Search) -Command $ruleCmd) {
             $hasCleanerMlEvidence = $true
@@ -20174,12 +20372,31 @@ param([switch]$Download, [switch]$IncludePending, [switch]$SkipDownloads, [switc
 $dataPath = Get-DataPath
 $cachePath = Join-Path $dataPath "cleanerml_cache.json"
 $cacheMetaPath = Join-Path $dataPath "cleanerml_cache.meta.json"
-$cacheVersion = if ($IncludePending) { 6 } else { 5 }
+$cacheVersion = if ($IncludePending) { 7 } else { 6 }
 
-if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath)) {
+if (Test-WmtCleanerRuleMemoryCacheEnabled) {
+    if (-not $script:CleanerMlRulesMemoryCache) { $script:CleanerMlRulesMemoryCache = @{} }
+}
+$fastMemoryKey = ""
+if (-not $Download) {
     try {
-        $fastRules = @(Get-Content -LiteralPath $cachePath -Raw -ErrorAction Stop | ConvertFrom-Json)
-        if ($fastRules.Count -gt 0) { return $fastRules }
+        $fastCacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
+        $fastMemoryKey = "fast|{0}|{1}|{2}|{3}" -f $cacheVersion, [int64]$fastCacheInfo.Length, $fastCacheInfo.LastWriteTimeUtc.Ticks, [bool]$CacheOnly
+    }
+    catch {}
+}
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey -and $script:CleanerMlRulesMemoryCache.ContainsKey($fastMemoryKey)) {
+    return (Select-WmtCleanerMlUsableRules -Rules $script:CleanerMlRulesMemoryCache[$fastMemoryKey])
+}
+
+if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath -CacheVersion $cacheVersion)) {
+    try {
+        $fastRules = @(Read-WmtJsonRuleCache -Path $cachePath)
+        if ($fastRules.Count -gt 0) {
+            $fastRules = @(Select-WmtCleanerMlUsableRules -Rules $fastRules)
+            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:CleanerMlRulesMemoryCache -Key $fastMemoryKey -Rules $fastRules }
+            return $fastRules
+        }
     }
     catch {}
 }
@@ -20205,14 +20422,15 @@ elseif (Test-Path $cachePath) {
 else { "" }
 
 if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $Download -and $memoryKey -and $script:CleanerMlRulesMemoryCache -and $script:CleanerMlRulesMemoryCache.ContainsKey($memoryKey)) {
-    return $script:CleanerMlRulesMemoryCache[$memoryKey]
+    return (Select-WmtCleanerMlUsableRules -Rules $script:CleanerMlRulesMemoryCache[$memoryKey])
 }
 
 # --- CACHE ONLY MODE ---
 if ($CacheOnly -and (Test-Path $cachePath)) {
     try {
-        $cachedRules = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
         if ($cachedRules.Count -gt 0) {
+            $cachedRules = @(Select-WmtCleanerMlUsableRules -Rules $cachedRules)
             if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:CleanerMlRulesMemoryCache -Key $memoryKey -Rules $cachedRules }
             return $cachedRules
         }
@@ -20227,7 +20445,7 @@ if (Test-Path $cachePath) {
             $cacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
             $meta = $null
             if (Test-Path $cacheMetaPath) {
-                $meta = Get-Content -LiteralPath $cacheMetaPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                $meta = Read-WmtSharedTextFile -Path $cacheMetaPath | ConvertFrom-Json -ErrorAction Stop
             }
 
             if ($meta) {
@@ -20246,7 +20464,7 @@ if (Test-Path $cachePath) {
         else {
             # No source XML files found — check if cache was built from files that no longer exist
             if (Test-Path $cacheMetaPath) {
-                $meta = Get-Content -LiteralPath $cacheMetaPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                $meta = Read-WmtSharedTextFile -Path $cacheMetaPath | ConvertFrom-Json -ErrorAction Stop
                 if ([int]$meta.CacheVersion -ne $cacheVersion) { $forceRebuild = $true }
                 elseif ([int]$meta.FileCount -gt 0) { $forceRebuild = $true }
             }
@@ -20257,8 +20475,9 @@ if (Test-Path $cachePath) {
 
 if (-not $forceRebuild -and (Test-Path $cachePath)) {
     try {
-        $cachedRules = @(Get-Content -LiteralPath $cachePath -Raw -ErrorAction Stop | ConvertFrom-Json)
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
         if ($cachedRules.Count -gt 0) {
+            $cachedRules = @(Select-WmtCleanerMlUsableRules -Rules $cachedRules)
             if (($sourceSignature.FileCount -gt 0) -and -not (Test-Path $cacheMetaPath)) {
                 try {
                     Set-WmtJsonCacheFile -Path $cacheMetaPath -InputObject ([PSCustomObject]@{
@@ -20317,10 +20536,27 @@ $iniPath = Join-Path $dataPath "winapp2.ini"
 $cachePath = Join-Path $dataPath "winapp2_cache.json" 
 $cacheMetaPath = Join-Path $dataPath "winapp2_cache.meta.json"
 $cacheVersion = 2
-if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath)) {
+if (Test-WmtCleanerRuleMemoryCacheEnabled) {
+    if (-not $script:Winapp2RulesMemoryCache) { $script:Winapp2RulesMemoryCache = @{} }
+}
+$fastMemoryKey = ""
+if (-not $Download) {
     try {
-        $fastRules = @(Get-Content -LiteralPath $cachePath -Raw -ErrorAction Stop | ConvertFrom-Json)
-        if ($fastRules.Count -gt 0) { return $fastRules }
+        $fastCacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
+        $fastMemoryKey = "fast|{0}|{1}|{2}|{3}" -f $cacheVersion, [int64]$fastCacheInfo.Length, $fastCacheInfo.LastWriteTimeUtc.Ticks, [bool]$CacheOnly
+    }
+    catch {}
+}
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey -and $script:Winapp2RulesMemoryCache.ContainsKey($fastMemoryKey)) {
+    return (Expand-WmtRuleArray -Rules $script:Winapp2RulesMemoryCache[$fastMemoryKey])
+}
+if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath -CacheVersion $cacheVersion)) {
+    try {
+        $fastRules = @(Read-WmtJsonRuleCache -Path $cachePath)
+        if ($fastRules.Count -gt 0) {
+            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:Winapp2RulesMemoryCache -Key $fastMemoryKey -Rules $fastRules }
+            return $fastRules
+        }
     }
     catch {}
 }
@@ -20339,13 +20575,13 @@ elseif (Test-Path $cachePath) {
 else { "" }
 
 if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $Download -and $memoryKey -and $script:Winapp2RulesMemoryCache -and $script:Winapp2RulesMemoryCache.ContainsKey($memoryKey)) {
-    return $script:Winapp2RulesMemoryCache[$memoryKey]
+    return (Expand-WmtRuleArray -Rules $script:Winapp2RulesMemoryCache[$memoryKey])
 }
 
 # --- 0. CACHE ONLY MODE ---
 if ($CacheOnly -and (Test-Path $cachePath)) {
     try {
-        $cachedRules = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
         if ($cachedRules.Count -gt 0) {
             if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:Winapp2RulesMemoryCache -Key $memoryKey -Rules $cachedRules }
             return $cachedRules
@@ -20364,7 +20600,7 @@ if (Test-Path $cachePath) {
             $cacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
             $meta = $null
             if (Test-Path $cacheMetaPath) {
-                $meta = Get-Content -LiteralPath $cacheMetaPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                $meta = Read-WmtSharedTextFile -Path $cacheMetaPath | ConvertFrom-Json -ErrorAction Stop
             }
 
             if ($meta) {
@@ -20400,7 +20636,7 @@ if ($Download -and -not $SkipDownloads) {
 # --- 3. CACHE LOAD ---
 if (-not $forceRebuild -and (Test-Path $cachePath)) {
     try { 
-        $cachedRules = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
         if ($cachedRules.Count -gt 5) {
             if ((Test-Path $iniPath) -and -not (Test-Path $cacheMetaPath)) {
                 try {
@@ -20628,10 +20864,27 @@ $iniPath = Join-Path $dataPath "winapp3.ini"
 $cachePath = Join-Path $dataPath "winapp3_cache.json"
 $cacheMetaPath = Join-Path $dataPath "winapp3_cache.meta.json"
 $cacheVersion = 1
-if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath)) {
+if (Test-WmtCleanerRuleMemoryCacheEnabled) {
+    if (-not $script:Winapp3RulesMemoryCache) { $script:Winapp3RulesMemoryCache = @{} }
+}
+$fastMemoryKey = ""
+if (-not $Download) {
     try {
-        $fastRules = @(Get-Content -LiteralPath $cachePath -Raw -ErrorAction Stop | ConvertFrom-Json)
-        if ($fastRules.Count -gt 0) { return $fastRules }
+        $fastCacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
+        $fastMemoryKey = "fast|{0}|{1}|{2}|{3}" -f $cacheVersion, [int64]$fastCacheInfo.Length, $fastCacheInfo.LastWriteTimeUtc.Ticks, [bool]$CacheOnly
+    }
+    catch {}
+}
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey -and $script:Winapp3RulesMemoryCache.ContainsKey($fastMemoryKey)) {
+    return (Expand-WmtRuleArray -Rules $script:Winapp3RulesMemoryCache[$fastMemoryKey])
+}
+if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath -CacheVersion $cacheVersion)) {
+    try {
+        $fastRules = @(Read-WmtJsonRuleCache -Path $cachePath)
+        if ($fastRules.Count -gt 0) {
+            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:Winapp3RulesMemoryCache -Key $fastMemoryKey -Rules $fastRules }
+            return $fastRules
+        }
     }
     catch {}
 }
@@ -20650,13 +20903,13 @@ elseif (Test-Path $cachePath) {
 else { "" }
 
 if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $Download -and $memoryKey -and $script:Winapp3RulesMemoryCache -and $script:Winapp3RulesMemoryCache.ContainsKey($memoryKey)) {
-    return $script:Winapp3RulesMemoryCache[$memoryKey]
+    return (Expand-WmtRuleArray -Rules $script:Winapp3RulesMemoryCache[$memoryKey])
 }
 
 # --- 0. CACHE ONLY MODE ---
 if ($CacheOnly -and (Test-Path $cachePath)) {
     try {
-        $cachedRules = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
         if ($cachedRules.Count -gt 0) {
             if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:Winapp3RulesMemoryCache -Key $memoryKey -Rules $cachedRules }
             return $cachedRules
@@ -20674,7 +20927,7 @@ if (Test-Path $cachePath) {
             $cacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
             $meta = $null
             if (Test-Path $cacheMetaPath) {
-                $meta = Get-Content -LiteralPath $cacheMetaPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                $meta = Read-WmtSharedTextFile -Path $cacheMetaPath | ConvertFrom-Json -ErrorAction Stop
             }
             if ($meta) {
                 if ([int]$meta.CacheVersion -ne $cacheVersion -or
@@ -20706,7 +20959,7 @@ if ($Download -and -not $SkipDownloads) {
 # --- 3. CACHE LOAD ---
 if (-not $forceRebuild -and (Test-Path $cachePath)) {
     try {
-        $cachedRules = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
         if ($cachedRules.Count -gt 5) {
             if ((Test-Path $iniPath) -and -not (Test-Path $cacheMetaPath)) {
                 try {
@@ -20945,6 +21198,33 @@ return [PSCustomObject]@{
 }
 }
 
+function Start-WmtCleanerDefinitionWarmup {
+# The refresh worker runs in a separate process, so the GUI process never shares
+# its parsed rule objects. Read the already-updated JSON caches here, while the
+# app is idle, so opening the Cleaner dialog does not have to parse and filter
+# definitions synchronously for the first time.
+try {
+    if (Get-WmtDisableBackgroundJobs) { return }
+    if (Test-WmtAggressiveTrayMemoryMode) { return }
+    if (-not (Test-WmtCleanerRuleMemoryCacheEnabled)) { return }
+    if (Test-WmtCleanerRefreshActive) { return }
+    # Warm only when every enabled local cache bridge is current. This checks
+    # local freshness only (not the remote-check clock) so a successful local
+    # rebuild is still usable while an upstream check remains due.
+    $settings = Get-WmtSettings
+    $dataPath = Get-DataPath
+    if ([bool]$settings.LoadWinapp2 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp2_cache.json") -MetaPath (Join-Path $dataPath "winapp2_cache.meta.json") -CacheVersion 2)) { return }
+    if ([bool]$settings.LoadWinapp3 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp3_cache.json") -MetaPath (Join-Path $dataPath "winapp3_cache.meta.json") -CacheVersion 1)) { return }
+    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 7 } else { 6 }
+    if ([bool]$settings.LoadCleanerML -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "cleanerml_cache.json") -MetaPath (Join-Path $dataPath "cleanerml_cache.meta.json") -CacheVersion $cleanerMlVersion)) { return }
+
+    if ([bool]$settings.LoadWinapp2) { [void]@(Get-Winapp2Rules) }
+    if ([bool]$settings.LoadWinapp3) { [void]@(Get-Winapp3Rules) }
+    if ([bool]$settings.LoadCleanerML) { [void]@(Get-BleachBitCleanerMlRules -IncludePending:([bool]$settings.LoadCleanerMLPending)) }
+}
+catch { if ($script:WmtDebug) { Write-GuiLog "Cleaner definition warmup warning: $($_.Exception.Message)" } }
+}
+
 function Test-WmtSavedCleanerSelectionEnabled {
 param($State, [string]$Key)
 if (-not $State -or [string]::IsNullOrWhiteSpace($Key)) { return $false }
@@ -20968,7 +21248,8 @@ $selected = [System.Collections.Generic.List[object]]::new()
 # opt users into cleaners they have never selected.
 $internalKeys = @(
     "TempFiles", "RecycleBin", "WER", "DNS", "Thumbnails", "ThumbsDb",
-    "Recent", "RunMRU", "Chrome", "Edge", "Firefox", "Brave", "Opera", "OperaGX"
+    "Recent", "RunMRU", "WmtLogs", "WmtRegistryBackups",
+    "Chrome", "Edge", "Firefox", "Brave", "Opera", "OperaGX"
 )
 foreach ($key in $internalKeys) {
     if (Test-WmtSavedCleanerSelectionEnabled -State $saved -Key $key) { [void]$selected.Add($key) }
@@ -21012,8 +21293,11 @@ return $selected.ToArray()
 function Show-WmtAdvancedCleanupSelectionWpf {
 $currentSettings = Get-WmtSettings
 # TempCleanup is persisted as a JSON object and loads as PSCustomObject, which
-# supports neither ContainsKey() nor index assignment. Use the hashtable view.
+# supports neither ContainsKey() nor index assignment. Use one mutable map for
+# both the initial checkbox states and the save path.
 $savedStates = Get-WmtSettingsMapMember -Settings $currentSettings -Name "TempCleanup"
+if ($currentSettings -is [System.Collections.IDictionary]) { $currentSettings["TempCleanup"] = $savedStates }
+else { $currentSettings.TempCleanup = $savedStates }
 $isWinapp2Enabled = [bool]$currentSettings.LoadWinapp2
 $isCleanerMlEnabled = [bool]$currentSettings.LoadCleanerML
 $isCleanerMlPendingEnabled = [bool]$currentSettings.LoadCleanerMLPending
@@ -21224,6 +21508,8 @@ $internalRules = @(
     [PSCustomObject]@{ Section = "System"; AppGroup = "Explorer"; Name = "Deep Scan: Thumbs.db"; Key = "ThumbsDb"; Desc = "Finds scattered Thumbs.db files under your user profile. Can be slow."; IsInternal = $true; DefaultChecked = $false }
     [PSCustomObject]@{ Section = "System"; AppGroup = "Explorer"; Name = "Recent Items"; Key = "Recent"; Desc = "Recent files list"; IsInternal = $true }
     [PSCustomObject]@{ Section = "System"; AppGroup = "Explorer"; Name = "Run History"; Key = "RunMRU"; Desc = "Run dialog history"; IsInternal = $true }
+    [PSCustomObject]@{ Section = "System"; AppGroup = "WMT"; Name = "WMT Logs"; Key = "WmtLogs"; Desc = "WMT installer/package logs plus crash, native theme, and SSD diagnostic logs"; IsInternal = $true }
+    [PSCustomObject]@{ Section = "System"; AppGroup = "WMT"; Name = "WMT Registry Backups"; Key = "WmtRegistryBackups"; Desc = "Registry backup files (.reg) from the WMT Registry Cleaner. Deleting these removes the ability to restore those backups."; IsInternal = $true; DefaultChecked = $false }
     [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Google Chrome"; Name = "Cache (Internal)"; Key = "Chrome"; Desc = "Standard Cache"; IsInternal = $true }
     [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Microsoft Edge"; Name = "Cache (Internal)"; Key = "Edge"; Desc = "Standard Cache"; IsInternal = $true }
     [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Mozilla Firefox"; Name = "Cache (Internal)"; Key = "Firefox"; Desc = "Standard Cache"; IsInternal = $true }
@@ -21249,6 +21535,7 @@ $preferredGroupOrder = @{
     "System|Explorer"                     = 1
     "System|Windows Update"               = 2
     "System|Windows Logs"                 = 3
+    "System|WMT"                          = 4
     "Browsers / Internet|Google Chrome"   = 0
     "Browsers / Internet|Microsoft Edge"  = 1
     "Browsers / Internet|Mozilla Firefox" = 2
@@ -21274,9 +21561,9 @@ $normalizeCleanerName = {
 }.GetNewClosure()
 
 $getCleanerDisplayGroup = {
-    param($item)
+    param($item, [string]$NormalizedName)
     $rawGroup = ([string]$item.AppGroup).Trim()
-    $name = & $normalizeCleanerName $item.Name
+    $name = if (-not [string]::IsNullOrEmpty($NormalizedName)) { $NormalizedName } else { & $normalizeCleanerName $item.Name }
     if ([bool]$item.IsInternal) {
         if (-not [string]::IsNullOrWhiteSpace($rawGroup)) { return $rawGroup }
         return "Windows"
@@ -21330,12 +21617,12 @@ $getCleanerDisplayGroup = {
 }.GetNewClosure()
 
 $getCleanerDisplayName = {
-    param($item)
+    param($item, [string]$Group, [string]$NormalizedName)
     $itemKey = if ($item.Key) { [string]$item.Key } else { [string]$item.ID }
     if ($itemKey -eq "Thumbnails") { return "Thumbnail / Thumbs Cache" }
-    $name = & $normalizeCleanerName $item.Name
+    $name = if (-not [string]::IsNullOrEmpty($NormalizedName)) { $NormalizedName } else { & $normalizeCleanerName $item.Name }
     if (-not [bool]$item.IsInternal) {
-        $displayGroup = & $getCleanerDisplayGroup $item
+        $displayGroup = if (-not [string]::IsNullOrEmpty($Group)) { $Group } else { & $getCleanerDisplayGroup $item $name }
         if (-not [string]::IsNullOrWhiteSpace($displayGroup) -and $displayGroup -ne "Other Apps") {
             $name = ($name -replace ("^" + [regex]::Escape($displayGroup) + "\s*[-:]?\s*"), "").Trim()
         }
@@ -21345,10 +21632,10 @@ $getCleanerDisplayName = {
 }.GetNewClosure()
 
 $getCleanerDisplaySection = {
-    param($item)
+    param($item, [string]$Group, [string]$NormalizedName)
     $rawSection = ([string]$item.Section).Trim()
-    $name = & $normalizeCleanerName $item.Name
-    $group = & $getCleanerDisplayGroup $item
+    $name = if (-not [string]::IsNullOrEmpty($NormalizedName)) { $NormalizedName } else { & $normalizeCleanerName $item.Name }
+    $group = if (-not [string]::IsNullOrEmpty($Group)) { $Group } else { & $getCleanerDisplayGroup $item $name }
     if ([bool]$item.IsInternal) {
         if (-not [string]::IsNullOrWhiteSpace($rawSection)) { return $rawSection }
         return "System"
@@ -21469,21 +21756,56 @@ $RenderAllRules = {
         $prevStates[$k] = [bool]$cleanupCheckboxes[$k].IsChecked
     }
 
+    # Resolve themed brushes once. The dialog is modal, so the palette cannot
+    # change while it is open; re-resolving a resource key for every checkbox
+    # was measurable overhead on large rule sets.
+    $brushTextPrimary = New-WmtBrush "TextPrimary"
+    $brushTextSecondary = New-WmtBrush "TextSecondary"
+    $brushAccent = New-WmtBrush "Accent"
+    $brushWarning = New-WmtBrush "Warning"
+    $brushBgPanel = New-WmtBrush "BgPanel"
+    $brushBorder = New-WmtBrush "BorderBrush"
+
+    # Resolve section/group/display names once per rule. The old renderer ran
+    # these scriptblocks from Group-Object and four Sort-Object keys, which cost
+    # more than building the visible controls for large rule sets.
+    $preparedRules = foreach ($rule in @($allRules)) {
+        $normalizedName = & $normalizeCleanerName $rule.Name
+        $group = & $getCleanerDisplayGroup $rule $normalizedName
+        $section = & $getCleanerDisplaySection $rule $group $normalizedName
+        $groupKey = "$section|$group"
+        [PSCustomObject]@{
+            Rule          = $rule
+            Section       = $section
+            SectionOrder  = & $getCleanerSectionOrder $section
+            Group         = $group
+            GroupOrder    = if ($preferredGroupOrder.ContainsKey($groupKey)) { [int]$preferredGroupOrder[$groupKey] } else { 50 }
+            InternalOrder = if ([bool]$rule.IsInternal) { 0 } else { 1 }
+            DisplayName   = & $getCleanerDisplayName $rule $group $normalizedName
+            IsInternal    = [bool]$rule.IsInternal
+        }
+    }
+
+    # A single pair of handlers is enough for every checkbox. Creating a new
+    # dynamic-module closure per checkbox added hundreds of allocations to each
+    # dialog render.
+    $sharedToggleHandler = { if ($showEnabledStateRef.Enabled) { & $applyCleanerSearchRef } }.GetNewClosure()
+
     $pnlRules.Children.Clear()
     $cleanupCheckboxes.Clear()
     $checkboxSearchText.Clear()
     $sectionEntries.Clear()
 
-    $grouped = $allRules |
-    Group-Object -Property { & $getCleanerDisplaySection $_ } |
-    Sort-Object @{ Expression = { & $getCleanerSectionOrder $_.Name } }, Name
+    $grouped = $preparedRules |
+    Group-Object -Property Section |
+    Sort-Object @{ Expression = { $_.Group[0].SectionOrder } }, Name
 
     foreach ($group in $grouped) {
         $sec = $group.Name
 
         $header = [System.Windows.Controls.Border]::new()
-        $header.Background = New-WmtBrush "BgPanel"
-        $header.BorderBrush = New-WmtBrush "BorderBrush"
+        $header.Background = $brushBgPanel
+        $header.BorderBrush = $brushBorder
         $header.BorderThickness = "1"
         $header.CornerRadius = "4"
         $header.Padding = "10,7"
@@ -21493,24 +21815,21 @@ $RenderAllRules = {
         $secChk.Content = $sec
         $secChk.FontSize = 15
         $secChk.FontWeight = [System.Windows.FontWeights]::SemiBold
-        Set-WmtThemedBrush -Object $secChk -Property ([System.Windows.Controls.CheckBox]::ForegroundProperty) -ColorOrKey "Accent"
+        $secChk.Foreground = $brushAccent
         $header.Child = $secChk
 
         $flow = [System.Windows.Controls.StackPanel]::new()
         $flow.Margin = "16,0,0,4"
 
-        $secItems = $group.Group | Sort-Object `
-        @{ Expression = { & $getCleanerGroupOrder $_ } }, `
-        @{ Expression = { & $getCleanerDisplayGroup $_ } }, `
-        @{ Expression = { if ([bool]$_.IsInternal) { 0 } else { 1 } } }, `
-        @{ Expression = { & $getCleanerDisplayName $_ } }
+        $secItems = $group.Group | Sort-Object GroupOrder, Group, InternalOrder, DisplayName
 
         $childChecks = [System.Collections.Generic.List[object]]::new()
         $currentGroup = $null
         $isSecChecked = $true
 
-        foreach ($item in $secItems) {
-            $displayGroup = & $getCleanerDisplayGroup $item
+        foreach ($entry in $secItems) {
+            $item = $entry.Rule
+            $displayGroup = $entry.Group
             if ($displayGroup -ne $currentGroup) {
                 $currentGroup = $displayGroup
                 $grpLbl = [System.Windows.Controls.TextBlock]::new()
@@ -21518,12 +21837,12 @@ $RenderAllRules = {
                 $grpLbl.Tag = "GROUPHEADER"
                 $grpLbl.Margin = "0,10,0,4"
                 $grpLbl.FontWeight = [System.Windows.FontWeights]::SemiBold
-                Set-WmtThemedBrush -Object $grpLbl -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey "TextSecondary"
+                $grpLbl.Foreground = $brushTextSecondary
                 [void]$flow.Children.Add($grpLbl)
             }
 
             $itemKey = if ($item.Key) { [string]$item.Key } else { [string]$item.ID }
-            $displayName = & $getCleanerDisplayName $item
+            $displayName = $entry.DisplayName
 
             $chk = [System.Windows.Controls.CheckBox]::new()
             $chk.Margin = "10,0,0,5"
@@ -21532,19 +21851,19 @@ $RenderAllRules = {
 
             if ($item.IsInternal) {
                 $chk.Content = $displayName
-                Set-WmtThemedBrush -Object $chk -Property ([System.Windows.Controls.CheckBox]::ForegroundProperty) -ColorOrKey "TextPrimary"
+                $chk.Foreground = $brushTextPrimary
             }
             elseif ($item.IsWinapp3) {
                 $chk.Content = "$displayName (winapp3.ini)"
-                Set-WmtThemedBrush -Object $chk -Property ([System.Windows.Controls.CheckBox]::ForegroundProperty) -ColorOrKey "Warning"
+                $chk.Foreground = $brushWarning
             }
             elseif ($item.IsCleanerML) {
                 $chk.Content = "$displayName (CleanerML)"
-                Set-WmtThemedBrush -Object $chk -Property ([System.Windows.Controls.CheckBox]::ForegroundProperty) -ColorOrKey "Accent"
+                $chk.Foreground = $brushAccent
             }
             else {
                 $chk.Content = "$displayName (winapp2.ini)"
-                Set-WmtThemedBrush -Object $chk -Property ([System.Windows.Controls.CheckBox]::ForegroundProperty) -ColorOrKey "Accent"
+                $chk.Foreground = $brushAccent
             }
 
             $searchParts = [System.Collections.Generic.List[string]]::new()
@@ -21556,6 +21875,12 @@ $RenderAllRules = {
             }
             elseif ($itemKey -eq "ThumbsDb") {
                 $searchParts.AddRange([string[]]@("thumbs", "thumbnail", "thumbs.db", "deep scan"))
+            }
+            elseif ($itemKey -eq "WmtLogs") {
+                $searchParts.AddRange([string[]]@("installer logs", "package logs", "crash log", "theme log", "ssd log", "wmt"))
+            }
+            elseif ($itemKey -eq "WmtRegistryBackups") {
+                $searchParts.AddRange([string[]]@("registry files", "reg files", "registry backups", "wmt"))
             }
             elseif (-not $item.IsInternal -and $item.Paths) {
                 foreach ($pathRule in $item.Paths) {
@@ -21581,12 +21906,8 @@ $RenderAllRules = {
             if (-not [bool]$chk.IsChecked) { $isSecChecked = $false }
             if ($item.Desc) { $chk.ToolTip = [string]$item.Desc }
 
-            $chk.Add_Checked({
-                    if ($showEnabledStateRef.Enabled) { & $applyCleanerSearchRef }
-                }.GetNewClosure())
-            $chk.Add_Unchecked({
-                    if ($showEnabledStateRef.Enabled) { & $applyCleanerSearchRef }
-                }.GetNewClosure())
+            $chk.Add_Checked($sharedToggleHandler)
+            $chk.Add_Unchecked($sharedToggleHandler)
 
             [void]$flow.Children.Add($chk)
             $cleanupCheckboxes[$itemKey] = $chk
@@ -21643,52 +21964,68 @@ $loadExternalCleanerRules = {
     param(
         [switch]$ForceWinapp2Download,
         [switch]$ForceWinapp3Download,
-        [switch]$ForceCleanerMlDownload
+        [switch]$ForceCleanerMlDownload,
+        [switch]$Winapp2Only,
+        [switch]$Winapp3Only,
+        [switch]$CleanerMlOnly
     )
 
-    $lblStatus.Text = "Loading cleaner rules..."
+    $loadAllSources = -not ($Winapp2Only -or $Winapp3Only -or $CleanerMlOnly)
+    $refreshInProgress = $false
+    $refreshInProgress = Test-WmtCleanerRefreshActive
+    $lblStatus.Text = if ($refreshInProgress) { "Loading cached cleaner rules while definitions refresh..." } else { "Loading cleaner rules..." }
     $dialog.Cursor = [System.Windows.Input.Cursors]::Wait
     Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
 
     $skipDl = $toggleState.SkipDownloads
     $cacheOnly = $toggleState.CacheOnly
+    # If the refresh worker is active, read the last complete cache instead of
+    # competing with its downloads and reparses. The caches are atomically
+    # replaced, and the next Cleaner open picks up the refreshed definitions.
+    $effectiveCacheOnly = ($cacheOnly -or $refreshInProgress)
 
     try {
+        if ($loadAllSources -or $Winapp2Only) {
         if ($toggleState.Winapp2) {
             $lblStatus.Text = "Loading Winapp2 rules..."
             Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
             $iniPath = Join-Path (Get-DataPath) "winapp2.ini"
             $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
-            $shouldDownload = (-not $skipDl) -and (-not $cacheOnly) -and ($ForceWinapp2Download -or (-not (Test-Path $iniPath)) -or (Test-WmtCleanerRemoteRefreshDue -Source "Winapp2" -Minutes $remoteMinutes))
-            $externalRuleState.Winapp2 = @(Get-Winapp2Rules -Download:$shouldDownload -SkipDownloads:$skipDl -CacheOnly:$cacheOnly)
+            $shouldDownload = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceWinapp2Download -or (-not (Test-Path $iniPath)) -or (Test-WmtCleanerRemoteRefreshDue -Source "Winapp2" -Minutes $remoteMinutes))
+            $externalRuleState.Winapp2 = @(Get-Winapp2Rules -Download:$shouldDownload -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
         }
         else {
             $externalRuleState.Winapp2 = @()
         }
+        }
 
+        if ($loadAllSources -or $Winapp3Only) {
         if ($toggleState.Winapp3) {
            $lblStatus.Text = "Loading Winapp3 rules..."
            Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
            $w3IniPath = Join-Path (Get-DataPath) "winapp3.ini"
            $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
-           $w3ShouldDownload = (-not $skipDl) -and (-not $cacheOnly) -and ($ForceWinapp3Download -or (-not (Test-Path $w3IniPath)) -or (Test-WmtCleanerRemoteRefreshDue -Source "Winapp3" -Minutes $remoteMinutes))
-           $externalRuleState.Winapp3 = @(Get-Winapp3Rules -Download:$w3ShouldDownload -SkipDownloads:$skipDl -CacheOnly:$cacheOnly)
-       }
-       else {
+           $w3ShouldDownload = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceWinapp3Download -or (-not (Test-Path $w3IniPath)) -or (Test-WmtCleanerRemoteRefreshDue -Source "Winapp3" -Minutes $remoteMinutes))
+           $externalRuleState.Winapp3 = @(Get-Winapp3Rules -Download:$w3ShouldDownload -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
+        }
+        else {
            $externalRuleState.Winapp3 = @()
-       }
+        }
+        }
 
+        if ($loadAllSources -or $CleanerMlOnly) {
         if ($toggleState.CleanerML) {
             $lblStatus.Text = "Loading BleachBit CleanerML..."
             Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
             $hasLocalCleanerMl = ((Get-WmtBleachBitCleanerXmlDirectories).Count -gt 0)
             $cachePath = Join-Path (Get-DataPath) "cleanerml_cache.json"
             $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
-            $shouldDownloadCleanerMl = (-not $skipDl) -and (-not $cacheOnly) -and ($ForceCleanerMlDownload -or ((-not $hasLocalCleanerMl) -and (-not (Test-Path $cachePath))) -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
-            $externalRuleState.CleanerML = @(Get-BleachBitCleanerMlRules -Download:$shouldDownloadCleanerMl -IncludePending:$toggleState.CleanerMLPending -SkipDownloads:$skipDl -CacheOnly:$cacheOnly)
+            $shouldDownloadCleanerMl = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceCleanerMlDownload -or ((-not $hasLocalCleanerMl) -and (-not (Test-Path $cachePath))) -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
+            $externalRuleState.CleanerML = @(Get-BleachBitCleanerMlRules -Download:$shouldDownloadCleanerMl -IncludePending:$toggleState.CleanerMLPending -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
         }
         else {
             $externalRuleState.CleanerML = @()
+        }
         }
         & $renderCurrentCleanerRules
         if ($lblCleanerFreshness) { $lblCleanerFreshness.Text = Get-WmtCleanerSourceStatusSummary }
@@ -21699,19 +22036,42 @@ $loadExternalCleanerRules = {
     }
     finally {
         $dialog.Cursor = [System.Windows.Input.Cursors]::Arrow
-        $lblStatus.Text = ""
+        $lblStatus.Text = if ($refreshInProgress) { "Loaded cached cleaner rules. A background refresh is still running." } else { "" }
     }
 }.GetNewClosure()
 
-$communityLoadState = @{ Started = $false }
+$communityLoadState = @{ Started = $false; LoadedAtUtc = $null }
 $loadCommunityRulesIfEnabled = {
     if ($communityLoadState.Started -or (-not $toggleState.Winapp2 -and -not $toggleState.Winapp3 -and -not $toggleState.CleanerML)) { return }
     $communityLoadState.Started = $true
+    $communityLoadState.LoadedAtUtc = [DateTime]::UtcNow
     & $loadExternalCleanerRules
 }.GetNewClosure()
 
 $dialog.Add_ContentRendered({ & $loadCommunityRulesIfEnabled }.GetNewClosure())
 $dialog.Add_Activated({ & $loadCommunityRulesIfEnabled }.GetNewClosure())
+
+# If the dialog had to use cached definitions because a refresh worker was
+# active, replace the list once that worker exits. Re-rendering preserves the
+# user's checked states and active search filter.
+$refreshWatchTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$refreshWatchTimer.Interval = [TimeSpan]::FromSeconds(1)
+$refreshWatchTimer.Add_Tick({
+        try {
+            if (Test-WmtCleanerRefreshActive) { return }
+            $refreshWatchTimer.Stop()
+            if ($communityLoadState.Started) {
+                $cacheUpdated = $false
+                try { $cacheUpdated = Test-WmtCleanerCacheUpdatedSince -SinceUtc ([DateTime]$communityLoadState.LoadedAtUtc) } catch {}
+                if ($cacheUpdated) { & $loadExternalCleanerRules }
+                else { $lblStatus.Text = "Definitions refresh finished. Showing cached rules." }
+            }
+        }
+        catch { try { $refreshWatchTimer.Stop() } catch {} }
+    }.GetNewClosure())
+$dialog.Add_Closed({ try { $refreshWatchTimer.Stop() } catch {} }.GetNewClosure())
+$refreshActiveAtOpen = Test-WmtCleanerRefreshActive
+if ($refreshActiveAtOpen) { $refreshWatchTimer.Start() }
 
 if ($chkToggleWinapp2) { $chkToggleWinapp2.Add_Click({
         $toggleState.Winapp2 = -not $toggleState.Winapp2
@@ -21726,7 +22086,7 @@ if ($chkToggleWinapp2) { $chkToggleWinapp2.Add_Click({
         & $setCleanerToggle $chkToggleWinapp2 $toggleState.Winapp2
         $iniPath = Join-Path (Get-DataPath) "winapp2.ini"
         $forceDownload = $toggleState.Winapp2 -and (-not (Test-Path $iniPath))
-        & $loadExternalCleanerRules -ForceWinapp2Download:$forceDownload
+        & $loadExternalCleanerRules -Winapp2Only -ForceWinapp2Download:$forceDownload
     }.GetNewClosure()) }
 
 if ($chkToggleCleanerML) { $chkToggleCleanerML.Add_Click({
@@ -21742,7 +22102,7 @@ if ($chkToggleCleanerML) { $chkToggleCleanerML.Add_Click({
         & $setCleanerToggle $chkToggleCleanerML $toggleState.CleanerML
         $cachePath = Join-Path (Get-DataPath) "cleanerml_cache.json"
         $forceDownload = $toggleState.CleanerML -and ((Get-WmtBleachBitCleanerXmlDirectories).Count -eq 0) -and (-not (Test-Path $cachePath))
-        & $loadExternalCleanerRules -ForceCleanerMlDownload:$forceDownload
+        & $loadExternalCleanerRules -CleanerMlOnly -ForceCleanerMlDownload:$forceDownload
     }.GetNewClosure()) }
 
 if ($chkToggleCleanerMLPending) { $chkToggleCleanerMLPending.Add_Click({
@@ -21756,7 +22116,7 @@ if ($chkToggleCleanerMLPending) { $chkToggleCleanerMLPending.Add_Click({
             return
         }
         & $setCleanerToggle $chkToggleCleanerMLPending $toggleState.CleanerMLPending
-        & $loadExternalCleanerRules
+        & $loadExternalCleanerRules -CleanerMlOnly
     }.GetNewClosure()) }
 
 if ($chkToggleWinapp3) { $chkToggleWinapp3.Add_Click({
@@ -21770,26 +22130,7 @@ if ($chkToggleWinapp3) { $chkToggleWinapp3.Add_Click({
             return
         }
         & $setCleanerToggle $chkToggleWinapp3 $toggleState.Winapp3
-        try {
-            if ($toggleState.Winapp3) {
-                $lblStatus.Text = "Loading Winapp3 rules..."
-                $dialog.Cursor = [System.Windows.Input.Cursors]::Wait
-                Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
-                $w3IniPath = Join-Path (Get-DataPath) "winapp3.ini"
-                $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
-                $w3ShouldDownload = (-not $toggleState.SkipDownloads) -and (-not $toggleState.CacheOnly) -and ((-not (Test-Path $w3IniPath)) -or (Test-WmtCleanerRemoteRefreshDue -Source "Winapp3" -Minutes $remoteMinutes))
-                $externalRuleState.Winapp3 = @(Get-Winapp3Rules -Download:$w3ShouldDownload -SkipDownloads:$toggleState.SkipDownloads -CacheOnly:$toggleState.CacheOnly)
-            } else {
-                $externalRuleState.Winapp3 = @()
-            }
-            & $renderCurrentCleanerRules
-        } catch {
-            Write-GuiLog "Winapp3 rules warning: $($_.Exception.Message)"
-            & $renderCurrentCleanerRules
-        } finally {
-            $dialog.Cursor = [System.Windows.Input.Cursors]::Arrow
-            $lblStatus.Text = ""
-        }
+        & $loadExternalCleanerRules -Winapp3Only
     }.GetNewClosure()) }
 
 if ($chkSkipDownloads) { $chkSkipDownloads.Add_Click({
@@ -21852,9 +22193,17 @@ if ($btnApplyCleanerIntervals) { $btnApplyCleanerIntervals.Add_Click({
         $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
         $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
         $currentSettings.CacheOnly = $toggleState.CacheOnly
-        if (-not (Save-WmtSettings -Settings $currentSettings)) {
+        $saved = Save-WmtSettings -Settings $currentSettings
+        if (-not $saved) {
+            Start-Sleep -Milliseconds 200
+            $saved = Save-WmtSettings -Settings $currentSettings
+        }
+        if (-not $saved) {
+            $detail = ""
+            $saveError = Get-WmtLastSettingsSaveError
+            if (-not [string]::IsNullOrWhiteSpace($saveError)) { $detail = "`n`nDetails: $saveError" }
             $lblStatus.Text = "Could not save cleaner selections or intervals. Your changes were not applied."
-            Show-WmtMessageBox -Owner $dialog -Message "WMT could not verify that the Cleaner settings were saved. Check the WMT log and available disk space/permissions, then try again." -Title "Cleaner Settings Not Saved" -Image Error | Out-Null
+            Show-WmtMessageBox -Owner $dialog -Message ("WMT could not verify that the Cleaner settings were saved. Check the WMT log and available disk space/permissions, then try again." + $detail) -Title "Cleaner Settings Not Saved" -Image Error | Out-Null
             return
         }
 
@@ -21978,8 +22327,16 @@ $submitCleanupSelection = {
     $currentSettings.LoadWinapp3 = $toggleState.Winapp3
     $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
     $currentSettings.CacheOnly = $toggleState.CacheOnly
-    if (-not (Save-WmtSettings -Settings $currentSettings)) {
-        Show-WmtMessageBox -Owner $dialog -Message "WMT could not verify that your cleaner selections were saved. The Cleaner will remain open and no cleanup will start." -Title "Cleaner Settings Not Saved" -Image Error | Out-Null
+    $saved = Save-WmtSettings -Settings $currentSettings
+    if (-not $saved) {
+        Start-Sleep -Milliseconds 200
+        $saved = Save-WmtSettings -Settings $currentSettings
+    }
+    if (-not $saved) {
+        $detail = ""
+        $saveError = Get-WmtLastSettingsSaveError
+        if (-not [string]::IsNullOrWhiteSpace($saveError)) { $detail = "`n`nDetails: $saveError" }
+        Show-WmtMessageBox -Owner $dialog -Message ("WMT could not verify that your cleaner selections were saved. The Cleaner will remain open and no cleanup will start." + $detail) -Title "Cleaner Settings Not Saved" -Image Error | Out-Null
         return
     }
 
@@ -22787,9 +23144,11 @@ if (-not $Automatic) {
         Show-WmtMessageBox -Message "Automatic cleaning is already running in the background. The manual Cleaner will be available when it finishes." -Title "Cleaner Busy" -Image Information | Out-Null
         return
     }
+    # A definition refresh only replaces JSON caches atomically; it never touches
+    # user files. The dialog loads the existing cache while the worker runs, so a
+    # refresh must not make the manual Cleaner unavailable.
     if ($script:WmtCleanerRefreshProcess -and -not $script:WmtCleanerRefreshProcess.HasExited) {
-        Show-WmtMessageBox -Message "Cleaner definitions are being refreshed in the background. The manual Cleaner will be available when that refresh finishes." -Title "Cleaner Busy" -Image Information | Out-Null
-        return
+        Write-GuiLog "Manual Cleaner opened with cached definitions while a background refresh is running."
     }
 }
 
@@ -23818,6 +24177,28 @@ function New-WmtAnalyzeScanTasks {
                 }
                 "RecycleBin" { [void]$tasks.Add([PSCustomObject]@{ Engine = "RecycleBin"; RuleName = $itemName }) }
                 "WER" { [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = "$env:ProgramData\Microsoft\Windows\WER"; Pattern = "*"; Recurse = $true }) }
+                "WmtLogs" {
+                    $dataPath = Get-DataPath
+                    foreach ($logDir in @((Join-Path $dataPath "package-install-logs"), (Join-Path $dataPath "network-repair-logs"), (Join-Path $env:TEMP "WMT-PackageInstallLogs"))) {
+                        if (Test-Path -LiteralPath $logDir -PathType Container) {
+                            [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = $logDir; Pattern = "*"; Recurse = $true })
+                        }
+                    }
+                    foreach ($logFile in @((Join-Path $dataPath "last-crash.txt"), (Join-Path $env:TEMP "WMT-native-window-theme.log"))) {
+                        if (Test-Path -LiteralPath $logFile -PathType Leaf) {
+                            [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = $logFile; Pattern = "*"; Recurse = $false })
+                        }
+                    }
+                    if (Test-Path -LiteralPath $dataPath -PathType Container) {
+                        [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = $dataPath; Pattern = "*.log"; Recurse = $false })
+                    }
+                }
+                "WmtRegistryBackups" {
+                    $backupDir = Join-Path (Get-DataPath) "RegistryBackups"
+                    if (Test-Path -LiteralPath $backupDir -PathType Container) {
+                        [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = $backupDir; Pattern = "*"; Recurse = $true })
+                    }
+                }
                 "Thumbnails" { [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = "$env:LOCALAPPDATA\Microsoft\Windows\Explorer"; Pattern = "thumbcache_*.db"; Recurse = $false }) }
                 "ThumbsDb" { [void]$tasks.Add([PSCustomObject]@{ Engine = "CleanerML"; RuleName = $itemName; Path = $env:USERPROFILE; Search = "deep"; Regex = "^Thumbs\.db(:encryptable)?$"; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "f" }) }
                 "Recent" { [void]$tasks.Add([PSCustomObject]@{ Engine = "Robust"; RuleName = $itemName; Path = "$env:APPDATA\Microsoft\Windows\Recent"; Pattern = "*"; Recurse = $true }) }
@@ -24264,6 +24645,8 @@ $internalRuleDisplayNames = @{
     "ThumbsDb"   = "Deep Scan: Thumbs.db"
     "Recent"     = "Recent Items"
     "RunMRU"     = "Run History"
+    "WmtLogs"            = "WMT Logs"
+    "WmtRegistryBackups" = "WMT Registry Backups"
     "Edge"       = "Microsoft Edge Cache"
     "Chrome"     = "Google Chrome Cache"
     "Brave"      = "Brave Cache"
@@ -24426,6 +24809,18 @@ try {
                         }
                     }
                     "WER" { Invoke-RobustClean "$env:ProgramData\Microsoft\Windows\WER" -RuleName $itemName }
+                    "WmtLogs" {
+                        $dataPath = Get-DataPath
+                        Invoke-RobustClean (Join-Path $dataPath "package-install-logs") -RuleName $itemName
+                        Invoke-RobustClean (Join-Path $dataPath "network-repair-logs") -RuleName $itemName
+                        Invoke-RobustClean $dataPath -Pattern "*.log" -Recurse:$false -RuleName $itemName
+                        Invoke-RobustClean (Join-Path $dataPath "last-crash.txt") -RuleName $itemName
+                        Invoke-RobustClean (Join-Path $env:TEMP "WMT-PackageInstallLogs") -RuleName $itemName
+                        Invoke-RobustClean (Join-Path $env:TEMP "WMT-native-window-theme.log") -RuleName $itemName
+                    }
+                    "WmtRegistryBackups" {
+                        Invoke-RobustClean (Join-Path (Get-DataPath) "RegistryBackups") -RuleName $itemName
+                    }
                     "DNS" { if (-not $isAnalyze) { Clear-DnsClientCache -ErrorAction SilentlyContinue } }
                     "Thumbnails" { Invoke-RobustClean "$env:LOCALAPPDATA\Microsoft\Windows\Explorer" -Pattern "thumbcache_*.db" -Recurse:$false -RuleName $itemName }
                     "ThumbsDb" { Invoke-ThumbsDbDeepScan -RuleName $itemName }
@@ -63119,6 +63514,7 @@ if ([bool]$settings.LoadWinapp2) {
         SourcePath = Join-Path $dataPath "winapp2.ini"
         CachePath = Join-Path $dataPath "winapp2_cache.json"
         MetaPath = Join-Path $dataPath "winapp2_cache.meta.json"
+        CacheVersion = 2
     }
 }
 if ([bool]$settings.LoadWinapp3) {
@@ -63127,6 +63523,7 @@ if ([bool]$settings.LoadWinapp3) {
         SourcePath = Join-Path $dataPath "winapp3.ini"
         CachePath = Join-Path $dataPath "winapp3_cache.json"
         MetaPath = Join-Path $dataPath "winapp3_cache.meta.json"
+        CacheVersion = 1
     }
 }
 if ([bool]$settings.LoadCleanerML) {
@@ -63135,11 +63532,12 @@ if ([bool]$settings.LoadCleanerML) {
         SourcePath = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master"
         CachePath = Join-Path $dataPath "cleanerml_cache.json"
         MetaPath = Join-Path $dataPath "cleanerml_cache.meta.json"
+        CacheVersion = if ([bool]$settings.LoadCleanerMLPending) { 7 } else { 6 }
     }
 }
 
 foreach ($check in $checks) {
-    if (-not (Test-WmtCleanerLocalCacheFresh -CachePath $check.CachePath -MetaPath $check.MetaPath -Minutes $localMinutes)) { return $true }
+    if (-not (Test-WmtCleanerLocalCacheFresh -CachePath $check.CachePath -MetaPath $check.MetaPath -Minutes $localMinutes -CacheVersion ([int]$check.CacheVersion))) { return $true }
     if ($remoteMinutes -gt 0 -and (Test-WmtCleanerRemoteRefreshDue -Source $check.Source -Minutes $remoteMinutes)) { return $true }
     if (-not (Test-Path -LiteralPath $check.SourcePath)) { return $true }
 }
@@ -63214,6 +63612,7 @@ try {
                 if ($checked.Count -gt 0) { $message += ", $($checked.Count) upstream check(s)" }
                 if ($updated.Count -gt 0) { $message += ", $($updated.Count) updated" }
                 Write-GuiLog ($message + ".")
+                try { Start-WmtCleanerDefinitionWarmup } catch {}
             }
         }
         catch { Write-GuiLog "Cleaner definition refresh result warning: $($_.Exception.Message)" }
@@ -78378,6 +78777,7 @@ try {
     # worker processes so they never block the WPF thread.
     try { Start-WmtCleanerDefinitionRefreshTimer -ResetNextRun } catch {}
     try { Start-WmtCleanerAutoCleanTimer } catch {}
+    try { Start-WmtCleanerDefinitionWarmup } catch {}
 }
 catch {
     try { Write-GuiLog "Background jobs failed to start: $($_.Exception.Message)" } catch {}
@@ -85361,6 +85761,18 @@ $script:preloadDeferTimer.Add_Tick({
         $script:preloadDeferTimer = $null
     })
 $script:preloadDeferTimer.Start()
+
+# Warm parsed cleaner rules in this process after startup settles. The refresh
+# worker only writes JSON caches, so this is what keeps the first Cleaner open
+# from parsing and filtering definitions synchronously on the UI thread.
+$script:cleanerWarmupDeferTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:cleanerWarmupDeferTimer.Interval = [TimeSpan]::FromSeconds(12)
+$script:cleanerWarmupDeferTimer.Add_Tick({
+        try { $script:cleanerWarmupDeferTimer.Stop() } catch {}
+        try { Start-WmtCleanerDefinitionWarmup } catch {}
+        $script:cleanerWarmupDeferTimer = $null
+    })
+$script:cleanerWarmupDeferTimer.Start()
 
 # 3. Trigger the background update check (deferred).
 [System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
