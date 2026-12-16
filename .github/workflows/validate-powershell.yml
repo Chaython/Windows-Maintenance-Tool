@@ -6132,7 +6132,13 @@ jobs:
               'Get-WmtProviderActionPath',
               'Start-WmtProviderCommand',
               'Get-WmtProviderProcessFailureDetail',
-              'Read-WmtSettingsText'
+              'Read-WmtSettingsText',
+              'Get-WmtPythonExecutablePath',
+              'ConvertTo-WmtPipPackageKey',
+              'ConvertFrom-WmtPipCheckText',
+              'Get-WmtPipDependencyState',
+              'Compare-WmtPipDependencyState',
+              'Get-WmtPipCandidateConstraintConflicts'
           )
           foreach ($helperName in $requiredPoolHelpers) {
               $helperAst = $ast.Find({
@@ -6205,6 +6211,11 @@ jobs:
           finally {
               try { Remove-Item -LiteralPath $settingsReadPath -Force -ErrorAction SilentlyContinue } catch {}
           }
+          $pipPackageKey = ConvertTo-WmtPipPackageKey -Name 'Backports.ZSTD'
+          $pipConflicts = @(ConvertFrom-WmtPipCheckText -Text 'parent 1.0 has requirement child<2.0, but you have child 1.0.')
+          $pipBefore = [pscustomobject]@{ VerificationFailed = $false; Conflicts = @(); Error = '' }
+          $pipAfter = [pscustomobject]@{ VerificationFailed = $false; Conflicts = @($pipConflicts[0]); Error = '' }
+          $pipComparison = Compare-WmtPipDependencyState -Before $pipBefore -After $pipAfter -PackageId 'child'
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6222,6 +6233,9 @@ jobs:
               PnpmRows = @($pnpmParsed.Rows).Count
               PnpmName = $pnpmParsed.Rows[0].Name
               SettingsTextOk = $settingsReadOk
+              PipPackageKey = $pipPackageKey
+              PipConflictCount = $pipConflicts.Count
+              PipConflictDetected = $pipComparison.HasIssues
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6244,10 +6258,13 @@ jobs:
                   -not $helperResult[0].PnpmValid -or
                   $helperResult[0].PnpmRows -ne 1 -or
                   $helperResult[0].PnpmName -ne 'pooled-tool' -or
-                  -not $helperResult[0].SettingsTextOk) {
+                  -not $helperResult[0].SettingsTextOk -or
+                  $helperResult[0].PipPackageKey -ne 'backports-zstd' -or
+                  $helperResult[0].PipConflictCount -ne 1 -or
+                  -not $helperResult[0].PipConflictDetected) {
                   throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
               }
-              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, and provider-status helpers execute inside the pooled InitialSessionState."
+              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, and pip-conflict helpers execute inside the pooled InitialSessionState."
           }
           finally {
               try { if ($helperPs) { $helperPs.Dispose() } } catch {}

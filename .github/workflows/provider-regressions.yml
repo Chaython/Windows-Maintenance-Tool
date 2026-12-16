@@ -314,6 +314,176 @@ jobs:
               $script:WmtProviderAvailabilityCachePath = $null
           }
 
+      - name: Test pip dependency conflict detection
+        shell: powershell
+        run: |
+          # Pip can exit successfully after installing a version that conflicts
+          # with another installed distribution. These regressions cover the
+          # conflict parser, package-name normalization, dependency-state
+          # comparison, candidate metadata analysis, and action integration.
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput(
+              $source,
+              [ref]$tokens,
+              [ref]$parseErrors
+          )
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ($parseErrors.Message -join '; ')
+          }
+
+          function Get-ProductionFunctionText([string]$Name) {
+              $node = $ast.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $candidate.Name -eq $Name
+                  }, $true)
+              if (-not $node) { throw "Missing production function: $Name" }
+              return $node.Extent.Text
+          }
+
+          function Assert-True([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw $Message }
+          }
+
+          foreach ($name in @(
+                  'Invoke-WmtProcess',
+                  'Get-WmtPythonExecutablePath',
+                  'ConvertTo-WmtPipPackageKey',
+                  'ConvertFrom-WmtPipCheckText',
+                  'Compare-WmtPipDependencyState',
+                  'Get-WmtPipCandidateConstraintConflicts'
+              )) {
+              Invoke-Expression (Get-ProductionFunctionText $name)
+          }
+
+          Assert-True ((ConvertTo-WmtPipPackageKey -Name 'Backports.ZSTD') -eq 'backports-zstd') 'Pip package names are not normalized according to PEP 503.'
+          $checkText = @(
+              'mitmproxy 12.3.2 has requirement urwid<=4.2.5,>=2.6.14, but you have urwid 5.3.1.',
+              'parent 1.0 requires missing-child>=2, but it is not installed.'
+          ) -join [Environment]::NewLine
+          $parsedConflicts = @(ConvertFrom-WmtPipCheckText -Text $checkText)
+          Assert-True ($parsedConflicts.Count -eq 2) 'The pip check parser did not retain both conflict formats.'
+          Assert-True ([string]$parsedConflicts[0].PackageKey -eq 'urwid') 'The pip check parser lost the conflicting package.'
+          Assert-True ([string]$parsedConflicts[0].DependentKey -eq 'mitmproxy') 'The pip check parser lost the dependent package.'
+          Assert-True ([string]$parsedConflicts[1].PackageKey -eq 'missing-child') 'The pip check parser lost a missing dependency.'
+
+          $existingConflict = [PSCustomObject]@{
+              Key = 'parent|child<2.0|child'
+              DependentKey = 'parent'
+              PackageKey = 'child'
+              Message = 'parent 1.0 has requirement child<2.0, but you have child 1.0.'
+          }
+          $beforeState = [PSCustomObject]@{
+              VerificationFailed = $false
+              Conflicts = @($existingConflict)
+              Error = ''
+          }
+          $sameState = [PSCustomObject]@{
+              VerificationFailed = $false
+              Conflicts = @($existingConflict)
+              Error = ''
+          }
+          $unrelatedComparison = Compare-WmtPipDependencyState -Before $beforeState -After $sameState -PackageId 'other-package'
+          Assert-True (-not $unrelatedComparison.HasIssues) 'A pre-existing unrelated pip conflict caused an unrelated update to fail.'
+          $targetComparison = Compare-WmtPipDependencyState -Before $beforeState -After $sameState -PackageId 'child'
+          Assert-True ($targetComparison.HasIssues) 'A pip conflict involving the updated package was not reported.'
+
+          $newConflict = [PSCustomObject]@{
+              Key = 'other-parent|other-child<2.0|other-child'
+              DependentKey = 'other-parent'
+              PackageKey = 'other-child'
+              Message = 'other-parent 1.0 has requirement other-child<2.0, but you have other-child 1.0.'
+          }
+          $newState = [PSCustomObject]@{
+              VerificationFailed = $false
+              Conflicts = @($existingConflict, $newConflict)
+              Error = ''
+          }
+          $newComparison = Compare-WmtPipDependencyState -Before $beforeState -After $newState -PackageId 'child'
+          Assert-True ($newComparison.HasIssues -and $newComparison.NewConflicts.Count -eq 1) 'A newly introduced pip conflict was not detected.'
+
+          $failedState = [PSCustomObject]@{
+              VerificationFailed = $true
+              Conflicts = @()
+              Error = 'pip check could not run'
+          }
+          $failedComparison = Compare-WmtPipDependencyState -Before $beforeState -After $failedState -PackageId 'child'
+          Assert-True ($failedComparison.HasIssues) 'A failed pip dependency verification was treated as success.'
+
+          # Use temporary distribution metadata to exercise the real Python
+          # analyzer without installing anything or depending on CI packages.
+          $fakeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-pip-conflict-' + [Guid]::NewGuid().ToString('N'))
+          $oldPythonPath = $env:PYTHONPATH
+          try {
+              $parentInfo = Join-Path $fakeRoot 'wmt_pip_regression_parent-1.0.dist-info'
+              $childInfo = Join-Path $fakeRoot 'wmt_pip_regression_child-1.0.dist-info'
+              [void][System.IO.Directory]::CreateDirectory($parentInfo)
+              [void][System.IO.Directory]::CreateDirectory($childInfo)
+              $parentMetadata = @(
+                  'Metadata-Version: 2.1',
+                  'Name: wmt-pip-regression-parent',
+                  'Version: 1.0',
+                  'Requires-Dist: wmt-pip-regression-child (<2.0)',
+                  ''
+              ) -join "`n"
+              $childMetadata = @(
+                  'Metadata-Version: 2.1',
+                  'Name: wmt-pip-regression-child',
+                  'Version: 1.0',
+                  ''
+              ) -join "`n"
+              [System.IO.File]::WriteAllText((Join-Path $parentInfo 'METADATA'), $parentMetadata, [System.Text.UTF8Encoding]::new($false))
+              [System.IO.File]::WriteAllText((Join-Path $childInfo 'METADATA'), $childMetadata, [System.Text.UTF8Encoding]::new($false))
+
+              $env:PYTHONPATH = if ([string]::IsNullOrWhiteSpace($oldPythonPath)) {
+                  $fakeRoot
+              }
+              else {
+                  $fakeRoot + ';' + $oldPythonPath
+              }
+              $pythonPath = Get-WmtPythonExecutablePath
+              Assert-True (-not [string]::IsNullOrWhiteSpace($pythonPath)) 'Python is required for the pip dependency analyzer regression.'
+              $candidateState = Get-WmtPipCandidateConstraintConflicts `
+                  -PythonPath ([string]$pythonPath) `
+                  -Packages @([PSCustomObject]@{ Name = 'wmt-pip-regression-child'; Available = '2.0' })
+              Assert-True ($candidateState.Success) ("Pip candidate analysis failed: " + [string]$candidateState.Error)
+              Assert-True ($candidateState.Packages.Count -eq 1) 'Pip candidate analysis did not return the requested package.'
+              $candidateRecord = $candidateState.Packages[0]
+              Assert-True (-not [bool]$candidateRecord.candidate_satisfied) 'Pip candidate analysis did not detect that the installed version remained behind.'
+              Assert-True (@($candidateRecord.conflicts).Count -eq 1) 'Pip candidate analysis did not detect the dependent requirement.'
+              Assert-True ([string]$candidateRecord.conflicts[0].dependent -eq 'wmt-pip-regression-parent') 'Pip candidate analysis attributed the conflict to the wrong package.'
+          }
+          finally {
+              $env:PYTHONPATH = $oldPythonPath
+              try { Remove-Item -LiteralPath $fakeRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
+          $workerAssignment = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $candidate.Left.Extent.Text -eq '$wingetWorkerScript'
+              }, $true)
+          Assert-True ($null -ne $workerAssignment) 'The provider action worker is missing.'
+          $workerText = [string]$workerAssignment.Extent.Text
+          $preflightIndex = $workerText.IndexOf('$constraintState = Get-WmtPipCandidateConstraintConflicts')
+          $commandIndex = $workerText.IndexOf('if ($cmd) {')
+          $beforeIndex = $workerText.IndexOf('$pipDependencyBefore = Get-WmtPipDependencyState')
+          $afterIndex = $workerText.IndexOf('$pipDependencyAfter = Get-WmtPipDependencyState')
+          $resultIndex = $workerText.IndexOf('if ($p.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($pipVerificationIssue))')
+          Assert-True ($preflightIndex -ge 0 -and $preflightIndex -lt $commandIndex) 'Pip dependency preflight does not run before the update command.'
+          Assert-True ($beforeIndex -ge 0 -and $beforeIndex -lt $commandIndex) 'Pip dependency state is not captured before the update command.'
+          Assert-True ($afterIndex -gt $commandIndex) 'Pip dependency state is not verified after the update command.'
+          Assert-True ($resultIndex -gt $afterIndex) 'A failed pip dependency verification can still be reported as success.'
+          Assert-True ($source -match '\$pInfo\.FileName\s*=\s*\[string\]\$PythonPath') 'The pip scan does not use the resolved Python interpreter.'
+          Assert-True ($source.Contains('$pipPythonCommand = ''"'' + $pythonExePath.Replace')) 'The pip action does not use the resolved Python interpreter.'
+
+          Write-Host 'PASS: pip conflict parsing, metadata analysis, state comparison, and action verification.'
+
       - name: Test Steam ownership duplicate-filter seeding
         shell: powershell
         run: |

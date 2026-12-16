@@ -7195,6 +7195,400 @@ if ($errorLines.Count -gt 0) { return $errorLines[0] }
 return "The command returned no valid JSON (exit code $($Result.ExitCode))."
 }
 
+function Get-WmtPythonExecutablePath {
+# Resolve the same interpreter for pip scans and pip actions. Using a bare
+# "python" in one path and "python.exe" in another can silently split the
+# update list across two environments when PATH ordering changes.
+try {
+    $pythonCommands = @(Get-Command "python.exe" -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) })
+    if ($pythonCommands.Count -gt 0) {
+        # Avoid the Microsoft Store execution alias when a real interpreter is
+        # also installed. The alias can open the Store instead of running pip.
+        $storeAliasPath = ""
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            try {
+                $storeAliasPath = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\python.exe"
+            }
+            catch {}
+        }
+        $realPython = @($pythonCommands | Where-Object {
+                [string]::IsNullOrWhiteSpace($storeAliasPath) -or
+                -not ([string]$_.Path).Equals(
+                    $storeAliasPath,
+                    [System.StringComparison]::OrdinalIgnoreCase)
+            } | Select-Object -First 1)
+        if ($realPython.Count -gt 0) { return [string]$realPython[0].Path }
+        return [string]$pythonCommands[0].Path
+    }
+}
+catch {}
+return "python.exe"
+}
+
+function ConvertTo-WmtPipPackageKey {
+param([AllowEmptyString()][string]$Name)
+
+$value = ([string]$Name).Trim().ToLowerInvariant()
+if ([string]::IsNullOrWhiteSpace($value)) { return "" }
+# PEP 503 treats runs of '-', '_' and '.' as equivalent separators.
+return ($value -replace '[-_.]+', '-')
+}
+
+function ConvertFrom-WmtPipCheckText {
+param([AllowEmptyString()][string]$Text)
+
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($rawLine in @(([string]$Text) -split '\r?\n')) {
+    $line = ([string]$rawLine).Trim()
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+    $match = [regex]::Match(
+        $line,
+        '^(?<dependent>\S+)\s+\S+\s+(?:has\s+requirement|requires)\s+(?<requirement>.+?),\s+but\s+you\s+have\s+(?<installed>\S+)(?:\s+(?<installedVersion>\S+))?\.?\s*$',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $packageName = ""
+    $installedVersion = ""
+    $requirement = ""
+    $dependentName = ""
+    if ($match.Success) {
+        $dependentName = ([string]$match.Groups["dependent"].Value).Trim()
+        $requirement = ([string]$match.Groups["requirement"].Value).Trim()
+        $packageName = ([string]$match.Groups["installed"].Value).Trim().TrimEnd('.')
+        $installedVersion = ([string]$match.Groups["installedVersion"].Value).Trim().TrimEnd('.')
+    }
+    else {
+        $match = [regex]::Match(
+            $line,
+            '^(?<dependent>\S+)\s+\S+\s+(?:has\s+requirement|requires)\s+(?<requirement>.+?),\s+(?:but\s+)?(?:which|it)\s+is\s+not\s+installed\.?\s*$',
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $match.Success) { continue }
+        $dependentName = ([string]$match.Groups["dependent"].Value).Trim()
+        $requirement = ([string]$match.Groups["requirement"].Value).Trim()
+        $requirementPackage = [regex]::Match(
+            $requirement,
+            '^\s*(?<package>[A-Za-z0-9][A-Za-z0-9._-]*)',
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $requirementPackage.Success) { continue }
+        $packageName = ([string]$requirementPackage.Groups["package"].Value).Trim()
+    }
+
+    $dependentKey = ConvertTo-WmtPipPackageKey -Name $dependentName
+    $packageKey = ConvertTo-WmtPipPackageKey -Name $packageName
+    if ([string]::IsNullOrWhiteSpace($dependentKey) -or [string]::IsNullOrWhiteSpace($packageKey)) { continue }
+    $requirementKey = ($requirement.ToLowerInvariant() -replace '\s+', '')
+    $conflictKey = "$dependentKey|$requirementKey|$packageKey"
+    [void]$results.Add([PSCustomObject]@{
+            Key              = $conflictKey
+            Dependent       = $dependentName
+            DependentKey    = $dependentKey
+            Package         = $packageName
+            PackageKey      = $packageKey
+            Requirement     = $requirement
+            InstalledVersion = $installedVersion
+            Message         = $line
+        })
+}
+return $results.ToArray()
+}
+
+function Get-WmtPipDependencyState {
+param([string]$PythonPath = "")
+
+if ([string]::IsNullOrWhiteSpace($PythonPath)) { $PythonPath = Get-WmtPythonExecutablePath }
+$state = [PSCustomObject]@{
+    Success             = $false
+    VerificationFailed  = $false
+    ExitCode            = -1
+    Conflicts           = @()
+    Error               = ""
+    Text                = ""
+}
+try {
+    $result = Invoke-WmtProcess `
+        -FilePath $PythonPath `
+        -Arguments "-m pip --disable-pip-version-check --no-input check" `
+        -TimeoutMs 15000 `
+        -Encoding UTF8
+    $combinedText = ((@([string]$result.StdOut, [string]$result.StdErr) |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join [Environment]::NewLine).Trim()
+    $conflicts = @(ConvertFrom-WmtPipCheckText -Text $combinedText)
+    $exitCode = [int]$result.ExitCode
+    $verificationFailed = [bool]$result.TimedOut -or
+        [bool]$result.TerminationFailed -or
+        [bool]$result.OutputTruncated -or
+        ($exitCode -notin @(0, 1)) -or
+        ($exitCode -eq 1 -and $conflicts.Count -eq 0)
+    $errorText = ""
+    if ($verificationFailed) {
+        $errorText = if (-not [string]::IsNullOrWhiteSpace([string]$result.Error)) {
+            [string]$result.Error
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($combinedText)) {
+            $combinedText
+        }
+        else {
+            "pip check exited with code $exitCode"
+        }
+    }
+    $state.Success = -not $verificationFailed
+    $state.VerificationFailed = $verificationFailed
+    $state.ExitCode = $exitCode
+    $state.Conflicts = $conflicts
+    $state.Error = $errorText
+    $state.Text = $combinedText
+}
+catch {
+    $state.VerificationFailed = $true
+    $state.Error = $_.Exception.Message
+}
+return $state
+}
+
+function Compare-WmtPipDependencyState {
+param(
+    $Before,
+    $After,
+    [string]$PackageId = ""
+)
+
+$result = [PSCustomObject]@{
+    HasIssues        = $false
+    NewConflicts     = @()
+    TargetConflicts  = @()
+    Message          = ""
+}
+if (-not $After) {
+    $result.HasIssues = $true
+    $result.Message = "pip dependency verification did not return a result"
+    return $result
+}
+
+$issues = New-Object System.Collections.Generic.List[string]
+if ($After.PSObject.Properties["VerificationFailed"] -and [bool]$After.VerificationFailed) {
+    $detail = ([string]$After.Error).Trim()
+    if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "pip check could not verify dependency consistency" }
+    [void]$issues.Add($detail)
+}
+else {
+    $targetKey = ConvertTo-WmtPipPackageKey -Name $PackageId
+    $beforeKeys = New-Object System.Collections.Generic.HashSet[string]
+    $beforeKnown = ($null -ne $Before -and
+        -not ($Before.PSObject.Properties["VerificationFailed"] -and [bool]$Before.VerificationFailed))
+    if ($beforeKnown) {
+        foreach ($conflict in @($Before.Conflicts)) {
+            if ($null -eq $conflict) { continue }
+            [void]$beforeKeys.Add([string]$conflict.Key)
+        }
+    }
+
+    $newConflicts = New-Object System.Collections.Generic.List[object]
+    $targetConflicts = New-Object System.Collections.Generic.List[object]
+    foreach ($conflict in @($After.Conflicts)) {
+        if ($null -eq $conflict) { continue }
+        $involvesTarget = (-not [string]::IsNullOrWhiteSpace($targetKey) -and
+            ($targetKey -eq [string]$conflict.DependentKey -or
+             $targetKey -eq [string]$conflict.PackageKey))
+        $isNew = ($beforeKnown -and -not $beforeKeys.Contains([string]$conflict.Key))
+        if ($involvesTarget) { [void]$targetConflicts.Add($conflict) }
+        elseif ($isNew) { [void]$newConflicts.Add($conflict) }
+    }
+
+    foreach ($conflict in $targetConflicts.ToArray()) {
+        [void]$issues.Add("pip dependency conflict involving $PackageId`: $($conflict.Message)")
+    }
+    foreach ($conflict in $newConflicts.ToArray()) {
+        [void]$issues.Add("new pip dependency conflict: $($conflict.Message)")
+    }
+    $result.NewConflicts = $newConflicts.ToArray()
+    $result.TargetConflicts = $targetConflicts.ToArray()
+}
+$result.HasIssues = $issues.Count -gt 0
+$result.Message = ($issues.ToArray() -join " | ")
+return $result
+}
+
+function Get-WmtPipCandidateConstraintConflicts {
+param(
+    [string]$PythonPath = "",
+    [object[]]$Packages = @()
+)
+
+$state = [PSCustomObject]@{
+    Success   = $false
+    Packages  = @()
+    Conflicts = @()
+    Error     = ""
+}
+if ($null -eq $Packages -or $Packages.Count -eq 0) {
+    $state.Success = $true
+    return $state
+}
+if ([string]::IsNullOrWhiteSpace($PythonPath)) { $PythonPath = Get-WmtPythonExecutablePath }
+
+$candidates = [ordered]@{}
+foreach ($package in @($Packages)) {
+    if ($null -eq $package) { continue }
+    $name = ""
+    $version = ""
+    try { if ($package.PSObject.Properties["Name"]) { $name = [string]$package.Name } } catch {}
+    try { if ($package.PSObject.Properties["Available"]) { $version = [string]$package.Available } } catch {}
+    if ([string]::IsNullOrWhiteSpace($version) -and $package.PSObject.Properties["LatestVersion"]) {
+        $version = [string]$package.LatestVersion
+    }
+    $key = ConvertTo-WmtPipPackageKey -Name $name
+    if ([string]::IsNullOrWhiteSpace($key) -or [string]::IsNullOrWhiteSpace($version)) { continue }
+    $candidates[$key] = [PSCustomObject]@{ Name = $name.Trim(); Version = $version.Trim() }
+}
+if ($candidates.Count -eq 0) {
+    $state.Success = $true
+    return $state
+}
+
+$pythonSource = @'
+import base64
+import json
+import sys
+
+try:
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import Version
+except ImportError:
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+try:
+    from importlib.metadata import distributions
+
+    payload = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+    candidates = {canonicalize_name(name): value for name, value in payload.items()}
+    installed_versions = {}
+    conflicts_by_package = {key: [] for key in candidates}
+    for distribution in distributions():
+        dependent_name = distribution.metadata.get("Name") or ""
+        dependent_version = distribution.version or ""
+        dependent_key = canonicalize_name(dependent_name)
+        if dependent_key and dependent_key not in installed_versions:
+            installed_versions[dependent_key] = dependent_version
+        for raw_requirement in (distribution.requires or []):
+            try:
+                requirement = Requirement(raw_requirement)
+            except Exception:
+                continue
+            if requirement.marker is not None:
+                try:
+                    if not requirement.marker.evaluate({"extra": ""}):
+                        continue
+                except Exception:
+                    continue
+            target_key = canonicalize_name(requirement.name)
+            candidate = candidates.get(target_key)
+            if candidate is None:
+                continue
+            try:
+                accepted = (not requirement.specifier or
+                            requirement.specifier.contains(candidate["Version"], prereleases=True))
+            except Exception:
+                accepted = True
+            if accepted:
+                continue
+            conflicts_by_package[target_key].append({
+                "package": candidate["Name"],
+                "package_key": target_key,
+                "candidate": candidate["Version"],
+                "dependent": dependent_name,
+                "dependent_version": dependent_version,
+                "requirement": str(requirement.specifier),
+                "message": "%s %s requires %s%s, but the latest available version is %s" % (
+                    dependent_name,
+                    dependent_version,
+                    requirement.name,
+                    str(requirement.specifier),
+                    candidate["Version"]),
+            })
+
+    records = []
+    for package_key, candidate in sorted(candidates.items()):
+        installed_version = installed_versions.get(package_key, "")
+        candidate_satisfied = False
+        if installed_version:
+            try:
+                candidate_satisfied = Version(installed_version) >= Version(candidate["Version"])
+            except Exception:
+                candidate_satisfied = installed_version == candidate["Version"]
+        package_conflicts = conflicts_by_package.get(package_key, [])
+        package_conflicts.sort(key=lambda item: (item["dependent"].lower(), item["requirement"]))
+        records.append({
+            "package": candidate["Name"],
+            "package_key": package_key,
+            "candidate": candidate["Version"],
+            "installed_version": installed_version,
+            "candidate_satisfied": candidate_satisfied,
+            "conflicts": package_conflicts,
+        })
+    print(json.dumps(records))
+except Exception as exc:
+    print(json.dumps({"__error__": str(exc)}))
+'@
+try {
+    $payloadJson = ConvertTo-Json -InputObject $candidates -Compress -Depth 5
+    $payloadBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payloadJson))
+    $sourceBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pythonSource))
+    $launcher = "import base64;exec(compile(base64.b64decode('$sourceBase64'),'wmt-pip-constraints','exec'))"
+    $arguments = "-c `"$launcher`" `"$payloadBase64`""
+    $result = Invoke-WmtProcess `
+        -FilePath $PythonPath `
+        -Arguments $arguments `
+        -TimeoutMs 15000 `
+        -Encoding UTF8
+    $outputText = ([string]$result.StdOut).Trim()
+    if ([bool]$result.TimedOut -or [bool]$result.TerminationFailed -or [bool]$result.OutputTruncated) {
+        $state.Error = if (-not [string]::IsNullOrWhiteSpace([string]$result.Error)) {
+            [string]$result.Error
+        }
+        else {
+            "pip dependency constraint analysis did not complete successfully"
+        }
+        return $state
+    }
+    if ([int]$result.ExitCode -ne 0) {
+        $state.Error = if (-not [string]::IsNullOrWhiteSpace([string]$result.Error)) {
+            [string]$result.Error
+        }
+        else {
+            "pip dependency constraint analysis exited with code $($result.ExitCode)"
+        }
+        return $state
+    }
+    if ([string]::IsNullOrWhiteSpace($outputText)) {
+        $state.Error = "pip dependency constraint analysis returned no result"
+        return $state
+    }
+    $parsed = ConvertFrom-Json -InputObject $outputText -ErrorAction Stop
+    if ($parsed -is [System.Management.Automation.PSCustomObject] -and $parsed.PSObject.Properties["__error__"]) {
+        $state.Error = [string]$parsed.__error__
+        return $state
+    }
+    $records = @($parsed | Where-Object { $null -ne $_ })
+    $conflicts = New-Object System.Collections.Generic.List[object]
+    foreach ($record in $records) {
+        if (-not $record) { continue }
+        foreach ($conflict in @($record.conflicts)) {
+            if ($null -ne $conflict) { [void]$conflicts.Add($conflict) }
+        }
+    }
+    $state.Success = $true
+    $state.Packages = $records
+    $state.Conflicts = $conflicts.ToArray()
+}
+catch {
+    $state.Error = $_.Exception.Message
+}
+return $state
+}
+
 function Read-WmtSettingsText {
 # Allow the atomic writer to replace settings.json while a background reader is
 # loading it. File.ReadAllText/Get-Content can hold a share mode that briefly
@@ -7241,7 +7635,10 @@ $script:WmtRunspaceSharedHelperNames = @(
     "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess",
     "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath",
     "Get-WmtProviderActionPath", "Start-WmtProviderCommand",
-    "Get-WmtProviderProcessFailureDetail", "Read-WmtSettingsText"
+    "Get-WmtProviderProcessFailureDetail", "Read-WmtSettingsText",
+    "Get-WmtPythonExecutablePath", "ConvertTo-WmtPipPackageKey",
+    "ConvertFrom-WmtPipCheckText", "Get-WmtPipDependencyState",
+    "Compare-WmtPipDependencyState", "Get-WmtPipCandidateConstraintConflicts"
 )
 # Other feature tests create runspaces before the pagefile helpers are loaded.
 # Register only functions present in the calling session.
@@ -55953,7 +56350,8 @@ param([string]$ProviderKey)
 
 $key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 switch ($key) {
-    "pip" { return 600 }
+    # Leave room for the command plus local dependency/version verification.
+    "pip" { return 720 }
     "msstore" { return 900 }
     "windowsupdate" { return 1800 }
     "steam" { return 14400 }
@@ -56512,12 +56910,7 @@ $script:SetWingetLastResultUi = {
 
 # 1. Define the Job Arguments
 $wingetIncludeUnknown = Get-WmtWingetIncludeUnknown -Settings (Get-WmtSettings)
-$pythonExePath = "python.exe"
-try {
-    $resolvedPython = Get-Command "python.exe" -ErrorAction Stop
-    if ($resolvedPython.Source) { $pythonExePath = [string]$resolvedPython.Source }
-}
-catch {}
+$pythonExePath = Get-WmtPythonExecutablePath
 $packageInstallLogRoot = ""
 $needsPackageInstallLogRoot = ($ActionName -in @("Install", "Update", "Uninstall", "Repair")) -and (@($uniqueItems | Where-Object {
             [bool]$_.ProviderLogFilesEnabled
@@ -60432,20 +60825,25 @@ exit /b %WMT_EXIT%
             # --- PYTHON PIP ---
             elseif ($src -eq "pip" -or $src -eq "pip3") {
                 $pipSafetyFlags = "--disable-pip-version-check --no-input --timeout 30 --retries 2"
+                # Use the same resolved interpreter as the pip scan. A bare
+                # "python" can resolve differently in an elevated cmd.exe than
+                # it does in the scan worker, leaving the update pending in a
+                # second environment.
+                $pipPythonCommand = '"' + $pythonExePath.Replace('"', '""') + '"'
                 if ($act -eq "Install") {
-                    $cmd = "python -m pip $pipSafetyFlags install `"$id`""
+                    $cmd = "$pipPythonCommand -m pip $pipSafetyFlags install `"$id`""
                     $pipArguments = @("-m", "pip", "--disable-pip-version-check", "--no-input", "--timeout", "30", "--retries", "2", "install", [string]$id)
                 }
                 if ($act -eq "Update") {
-                    $cmd = "python -m pip $pipSafetyFlags install --upgrade `"$id`""
+                    $cmd = "$pipPythonCommand -m pip $pipSafetyFlags install --upgrade `"$id`""
                     $pipArguments = @("-m", "pip", "--disable-pip-version-check", "--no-input", "--timeout", "30", "--retries", "2", "install", "--upgrade", [string]$id)
                 }
                 if ($act -eq "Uninstall") {
-                    $cmd = "python -m pip --disable-pip-version-check --no-input uninstall -y `"$id`""
+                    $cmd = "$pipPythonCommand -m pip --disable-pip-version-check --no-input uninstall -y `"$id`""
                     $pipArguments = @("-m", "pip", "--disable-pip-version-check", "--no-input", "uninstall", "-y", [string]$id)
                 }
                 if ($act -eq "Repair") {
-                    $cmd = "python -m pip $pipSafetyFlags install --force-reinstall `"$id`""
+                    $cmd = "$pipPythonCommand -m pip $pipSafetyFlags install --force-reinstall `"$id`""
                     $pipArguments = @("-m", "pip", "--disable-pip-version-check", "--no-input", "--timeout", "30", "--retries", "2", "install", "--force-reinstall", [string]$id)
                 }
                 $userCmd = $cmd
@@ -60498,10 +60896,66 @@ exit /b %WMT_EXIT%
             }
         }
 
+        $isStandardPipAction = (
+            ($srcKey -eq "pip" -or $srcKey -eq "pip3") -and
+            -not $isCustomUpdateCommand -and
+            [string]::IsNullOrWhiteSpace([string]$tmpl))
+
+        # Pip can report a successful install while leaving an installed
+        # dependent package on an older, incompatible version. Check the target
+        # candidate against current dependency metadata before changing the
+        # environment, and explain the constraint instead of claiming success.
+        if ($isStandardPipAction -and $act -eq "Update" -and
+            $item.PSObject.Properties["Available"] -and
+            -not [string]::IsNullOrWhiteSpace([string]$item.Available)) {
+            try {
+                $constraintState = Get-WmtPipCandidateConstraintConflicts `
+                    -PythonPath $pythonExePath `
+                    -Packages @([PSCustomObject]@{ Name = [string]$id; Available = [string]$item.Available })
+                if ($constraintState.Success) {
+                    $targetKey = ConvertTo-WmtPipPackageKey -Name ([string]$id)
+                    $targetRecord = @($constraintState.Packages | Where-Object {
+                            $null -ne $_ -and [string]$_.package_key -eq $targetKey
+                        } | Select-Object -First 1)
+                    $targetConflicts = if ($targetRecord.Count -gt 0) {
+                        @($targetRecord[0].conflicts)
+                    }
+                    else {
+                        @($constraintState.Conflicts | Where-Object {
+                                $null -ne $_ -and [string]$_.package_key -eq $targetKey
+                            })
+                    }
+                    if ($targetConflicts.Count -gt 0) {
+                        $constraintDetails = (@($targetConflicts | ForEach-Object { [string]$_.message }) -join "; ")
+                        $skipReason = "the latest version $($item.Available) conflicts with installed dependency requirements: $constraintDetails"
+                    }
+                }
+                else {
+                    Write-Output "LOG:[pip] Dependency constraint preflight could not run: $($constraintState.Error)"
+                }
+            }
+            catch {
+                Write-Output "LOG:[pip] Dependency constraint preflight failed: $($_.Exception.Message)"
+            }
+        }
+
         if ($skipReason) {
             Write-Output "LOG:[$act][$index/$total] SKIPPED: $name - $skipReason"
             Write-Output "RESULT:${index}:SKIPPED:$name"
             continue
+        }
+
+        $pipDependencyBefore = $null
+        if ($isStandardPipAction) {
+            try {
+                $pipDependencyBefore = Get-WmtPipDependencyState -PythonPath $pythonExePath
+                if ($pipDependencyBefore.VerificationFailed) {
+                    Write-Output "LOG:[pip] Dependency state could not be verified before the action: $($pipDependencyBefore.Error)"
+                }
+            }
+            catch {
+                Write-Output "LOG:[pip] Dependency state could not be captured before the action: $($_.Exception.Message)"
+            }
         }
 
         if ($cmd) {
@@ -60692,6 +61146,71 @@ exit /b %WMT_EXIT%
                 }
             }
             if (-not $wingetArgs) { Write-Output "LOG:[$act][$index/$total] Process completed with exit code: $($p.ExitCode)" }
+
+            # A zero pip exit code only means that pip accepted the command.
+            # Verify the environment and the requested version before reporting
+            # success so dependency-constrained updates cannot masquerade as
+            # completed and reappear as pending after the next scan.
+            $pipVerificationIssue = ""
+            if ($isStandardPipAction -and $p.ExitCode -eq 0) {
+                $pipVerificationIssues = New-Object System.Collections.Generic.List[string]
+                try {
+                    $pipDependencyAfter = Get-WmtPipDependencyState -PythonPath $pythonExePath
+                    $pipComparison = Compare-WmtPipDependencyState `
+                        -Before $pipDependencyBefore `
+                        -After $pipDependencyAfter `
+                        -PackageId ([string]$id)
+                    if ($pipComparison.HasIssues) {
+                        [void]$pipVerificationIssues.Add([string]$pipComparison.Message)
+                    }
+                }
+                catch {
+                    [void]$pipVerificationIssues.Add("pip dependency verification failed: $($_.Exception.Message)")
+                }
+
+                if ($act -eq "Update" -and $item.PSObject.Properties["Available"] -and
+                    -not [string]::IsNullOrWhiteSpace([string]$item.Available)) {
+                    try {
+                        $installedState = Get-WmtPipCandidateConstraintConflicts `
+                            -PythonPath $pythonExePath `
+                            -Packages @([PSCustomObject]@{ Name = [string]$id; Available = [string]$item.Available })
+                        if ($installedState.Success) {
+                            $targetKey = ConvertTo-WmtPipPackageKey -Name ([string]$id)
+                            $targetRecord = @($installedState.Packages | Where-Object {
+                                    $null -ne $_ -and [string]$_.package_key -eq $targetKey
+                                } | Select-Object -First 1)
+                            if ($targetRecord.Count -gt 0) {
+                                if (-not [bool]$targetRecord[0].candidate_satisfied) {
+                                    $installedVersion = [string]$targetRecord[0].installed_version
+                                    if ([string]::IsNullOrWhiteSpace($installedVersion)) { $installedVersion = "not installed" }
+                                    [void]$pipVerificationIssues.Add(
+                                        "pip reported success, but $id remains at $installedVersion instead of the requested $($item.Available)")
+                                }
+                                $installedConflicts = @($targetRecord[0].conflicts)
+                                if ($installedConflicts.Count -gt 0) {
+                                    $conflictDetails = (@($installedConflicts | ForEach-Object { [string]$_.message }) -join "; ")
+                                    [void]$pipVerificationIssues.Add("pip dependency conflict involving $id`: $conflictDetails")
+                                }
+                            }
+                            else {
+                                [void]$pipVerificationIssues.Add("pip installed-version verification did not return $id")
+                            }
+                        }
+                        else {
+                            [void]$pipVerificationIssues.Add("pip installed-version verification could not run: $($installedState.Error)")
+                        }
+                    }
+                    catch {
+                        [void]$pipVerificationIssues.Add("pip installed-version verification failed: $($_.Exception.Message)")
+                    }
+                }
+
+                if ($pipVerificationIssues.Count -gt 0) {
+                    $pipVerificationIssue = ($pipVerificationIssues.ToArray() -join " | ")
+                    Write-Output "LOG:[pip] Update verification failed for $id`: $pipVerificationIssue"
+                }
+            }
+
             if (-not [string]::IsNullOrWhiteSpace($providerTranscriptPath) -and (Test-Path -LiteralPath $providerTranscriptPath -PathType Leaf)) {
                 Write-Output "LOG:[Diagnostics] $providerLogLabel log saved: $providerTranscriptPath"
             }
@@ -60741,7 +61260,11 @@ exit /b %WMT_EXIT%
             }
 
             # --- CHECK FINAL RESULT ---
-            if ($p.ExitCode -eq 0) {
+            if ($p.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($pipVerificationIssue)) {
+                Write-Output "LOG:[$act][$index/$total] FAILED: $name ($pipVerificationIssue)"
+                Write-Output "RESULT:${index}:FAILED:$name"
+            }
+            elseif ($p.ExitCode -eq 0) {
                 Write-Output "LOG:[$act][$index/$total] SUCCESS: $name"
                 Write-Output "RESULT:${index}:SUCCESS:$name"
             }
@@ -67318,6 +67841,10 @@ $btnWingetScan.Add_Click({
     $script:GlobalScanTimer.Start()
 
     # --- Provider Workers ---
+    # Resolve pip once in the UI session and pass the exact interpreter to the
+    # scan worker. This keeps scans and actions on the same Python environment.
+    $pipPythonPath = Get-WmtPythonExecutablePath
+
     # Each provider has its own startup boundary. A coordinator error must not
     # roll back providers that are already running.
     try {
@@ -67906,11 +68433,12 @@ $btnWingetScan.Add_Click({
         [void](Start-WmtProviderScanWorker -ProviderName "pip" -WorkerFactory {
             $ps = New-WmtPooledPowerShell
             [void]$ps.AddScript({
-                param($IgnoreList)
+                param($IgnoreList, $PythonPath)
                 Write-Output "LOG:Scanning Pip..."
                 try {
+                    if ([string]::IsNullOrWhiteSpace([string]$PythonPath)) { $PythonPath = "python.exe" }
                     $pInfo = New-Object System.Diagnostics.ProcessStartInfo
-                    $pInfo.FileName = "python.exe"
+                    $pInfo.FileName = [string]$PythonPath
                     $pInfo.Arguments = "-m pip --disable-pip-version-check --no-input --timeout 20 --retries 1 list --outdated --format=json"
                     $pInfo.RedirectStandardOutput = $true
                     $pInfo.RedirectStandardError = $true
@@ -67968,7 +68496,7 @@ $btnWingetScan.Add_Click({
                     Write-Output "LOG:Pip check failed: $($_.Exception.Message)"
                     Write-Output (New-WmtProviderScanStatus -Provider "pip" -Success $false -Message $_.Exception.Message)
                 }
-            }).AddArgument($ignoreList)
+            }).AddArgument($ignoreList).AddArgument($pipPythonPath)
             $ps
         })
     }
