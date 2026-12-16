@@ -559,7 +559,10 @@ jobs:
           Assert-True ($workerText.Contains('$visibleCommandTimeoutSeconds')) 'The visible pip command does not use its own process-tree timeout.'
           Assert-True ($source -match 'Get-WmtUpdateActionTimeoutSeconds\s+`?\s*-ProviderKey[\s\S]{0,160}-ItemCount\s+\$providerGroupItems\.Count') 'The pip provider group deadline does not account for the selected item count.'
           Assert-True ($source -match 'PIP_SKIP_REASON' -and $source -match 'Set-WmtUpdateSkipReasonUi') 'The pip dependency skip reason is not connected to the Package Updates header.'
-          Assert-True ($source -match '\$script:WmtPreserveUpdateResultOnNextScan[\s\S]{0,500}\$hasDependencySkipIssue') 'The verification scan can erase a retained pip dependency skip reason.'
+          Assert-True ($source -match 'function Initialize-WmtUpdateScanUi' -and $source -match 'function Set-WmtUpdateScanFailureUi' -and $source -match 'function Set-WmtUpdateScanCompletionStatusUi') 'The Package Updates scan lifecycle does not own the retained pip dependency result.'
+          Assert-True ($source -match '\$btnWingetScan\.Add_Click\([\s\S]{0,50000}Initialize-WmtUpdateScanUi') 'The production Package Updates scan handler does not initialize the retained update-result lifecycle.'
+          Assert-True ($source -match '\$btnWingetScan\.Add_Click\([\s\S]{0,50000}Set-WmtUpdateScanFailureUi') 'The production Package Updates scan handler does not clear stale preparation state.'
+          Assert-True ($source -match 'function Reset-WmtUpdateUiAfterMonitorError[\s\S]{0,5000}Clear-WmtUpdateSkipReasonState') 'Update monitor recovery does not clear the retained pip dependency state.'
           Assert-True ($source -match '-SkipIssues\s+\$completionSkipIssues') 'The final completion summary does not receive the pip dependency skip reason.'
 
           Write-Host 'PASS: pip conflict parsing, metadata analysis, state comparison, coordinated ordering, interpreter carry-over, visible execution, and action verification.'
@@ -780,11 +783,12 @@ jobs:
                   WmtActionIndex = $ActionIndex
               }
           }
-          function Invoke-Worker([object[]]$Items, [bool]$Headless = $true) {
+          function Invoke-Worker([object[]]$Items, [bool]$Headless = $true, [int]$TotalItems = 0) {
+              if ($TotalItems -le 0) { $TotalItems = @($Items).Count }
               $queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
               $workerArgs = @{
                   Items = @($Items)
-                  TotalItems = @($Items).Count
+                  TotalItems = $TotalItems
                   ProviderKey = 'pip'
                   ActionName = 'Update'
                   CmdTemplate = ''
@@ -880,16 +884,16 @@ jobs:
           $script:WorkerCandidateCalls.Clear()
           $script:WorkerDirectCalls.Clear()
           $blockingOutput = @(Invoke-Worker -Items @(
-                  (New-WorkerItem -Name 'Child' -PythonPath $childPython -ActionIndex 1)
-              ))
+                  (New-WorkerItem -Name 'Child' -PythonPath $childPython -ActionIndex 2)
+              ) -TotalItems 2)
           Assert-True ($script:WorkerDirectCalls.Count -eq 0) 'An update blocked by an unselected installed dependent was executed.'
           Assert-True (($blockingOutput -join "`n") -match 'SKIPPED: Child - the latest version 2.0 conflicts with installed dependency requirements') 'The unselected dependency blocker was not reported as skipped with a reason.'
-          Assert-True (($blockingOutput -join "`n") -match 'RESULT:1:SKIPPED:Child') 'The unselected dependency blocker did not produce a skipped result.'
-          $blockingSkipLine = @($blockingOutput | Where-Object { [string]$_ -like 'PIP_SKIP_REASON:1:*' } | Select-Object -First 1)
+          Assert-True (($blockingOutput -join "`n") -match 'RESULT:2:SKIPPED:Child') 'The unselected dependency blocker did not produce a skipped result.'
+          $blockingSkipLine = @($blockingOutput | Where-Object { [string]$_ -like 'PIP_SKIP_REASON:2:*' } | Select-Object -First 1)
           Assert-True ($blockingSkipLine.Count -eq 1) 'The pip dependency skip reason was not carried to the UI through the structured worker message.'
           $parsedBlockingSkip = Get-WmtPipSkipReasonFromWorkerLine -Line ([string]$blockingSkipLine[0])
           $expectedBlockingReason = 'the latest version 2.0 conflicts with installed dependency requirements: installed-parent 1.0 requires child<2.0, but the latest available version is 2.0'
-          Assert-True ($null -ne $parsedBlockingSkip -and [int]$parsedBlockingSkip.ActionIndex -eq 1) 'The structured pip dependency skip message did not retain its action index.'
+          Assert-True ($null -ne $parsedBlockingSkip -and [int]$parsedBlockingSkip.ActionIndex -eq 2) 'The structured pip dependency skip message did not retain its global action index.'
           Assert-True ([string]$parsedBlockingSkip.Reason -eq $expectedBlockingReason) 'The structured pip dependency skip message did not retain the exact skip reason.'
 
           Write-Host 'PASS: pip worker candidate version propagation, ordering, skip classification, structured skip-reason delivery, headless/visible interpreter and timeout dispatch, and result reporting.'
@@ -3019,7 +3023,7 @@ jobs:
               }
           }
 
-          Test-Case 'Pip dependency skip reason stays in the update header and completion summary' {
+          Test-Case 'Pip dependency skip reason survives live progress and scan preservation' {
               $previousStatusLabel = $script:lblWingetStatus
               $previousLastResultLabel = $script:lblWingetLastResult
               $previousActionItems = $script:WingetActionItems
@@ -3030,11 +3034,48 @@ jobs:
               $previousFailureIssues = $script:WingetActionFailureIssues
               $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
               $previousIssueKeys = $script:WingetActionIssueKeys
+              $previousSkipDetailText = $script:WmtUpdateSkipReasonDetailText
+              $previousSkipStatusText = $script:WmtUpdateSkipReasonStatusText
+              $previousSkipPackageText = $script:WmtUpdateSkipReasonPackageText
+              $previousPreserveOnNextScan = $script:WmtPreserveUpdateResultOnNextScan
+              $previousRefreshProgress = $script:RefreshWingetProgressUi
+              $previousDrainOutput = $script:DrainWingetOutputQueue
+              $previousActionJobs = $script:WingetActionJobs
+              $previousProgressTotal = $script:WingetProgressTotal
+              $previousProgressDone = $script:WingetProgressDone
+              $previousProgressSuccess = $script:WingetProgressSuccess
+              $previousProgressSkipped = $script:WingetProgressSkipped
+              $previousProgressFailed = $script:WingetProgressFailed
+              $previousCurrentIndex = $script:WingetCurrentIndex
+              $previousCurrentPercent = $script:WingetCurrentPercent
+              $previousCurrentItemName = $script:WingetCurrentItemName
+              $previousCompletedIndexes = $script:WingetCompletedIndexes
+              $previousActionProviderGroups = $script:WingetActionProviderGroups
+              $previousActionFinalized = $script:WingetActionFinalized
+              $previousActionProviderKey = $script:WingetActionProviderKey
+              $previousActionStoreUpdateOnly = $script:WingetActionStoreUpdateOnly
+              $previousActionForcedTimeout = $script:WingetActionForcedTimeout
+              $previousPreflightSkippedCount = $script:WingetPreflightSkippedCount
+              $previousAutoInstallActive = $script:WmtAutoInstallActive
+              $previousSuppressNextScan = $script:WmtAutoInstallSuppressNextScan
+              $previousCurrentItemSource = $script:WingetCurrentItemSource
+              $previousCurrentItemStartedAt = $script:WingetCurrentItemStartedAt
+              $previousScanPreparedState = $script:WmtWingetScanPreparedState
+              $previousScanPreparationPending = $script:WmtWingetScanPreparationPending
+              $previousScanRunspaceWaitPending = $script:WmtWingetScanRunspaceWaitPending
+              $previousScanSteamCacheAttempted = $script:WmtWingetScanSteamCacheAttempted
+              $previousScanButton = Get-Variable -Name 'btnWingetScan' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+              $previousUpdateSelectedButton = Get-Variable -Name 'btnWingetUpdateSel' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+              $previousUpdateAllButton = Get-Variable -Name 'btnWingetUpdateAll' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+              $previousInstallButton = Get-Variable -Name 'btnWingetInstall' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+              $previousUninstallButton = Get-Variable -Name 'btnWingetUninstall' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+              $previousSearchBox = Get-Variable -Name 'txtWingetSearch' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
               try {
                   $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
                   $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
                   $script:WingetActionItems = @(
-                      [pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip' }
+                      [pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip'; WmtActionIndex = 1 },
+                      [pscustomobject]@{ Name = 'Healthy App'; Id = 'healthy'; Source = 'npm'; WmtActionIndex = 2 }
                   )
                   $script:WingetActiveAction = 'Update'
                   $script:WingetActionSkipIssues = [Collections.Generic.List[string]]::new()
@@ -3043,6 +3084,42 @@ jobs:
                   $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionIssueKeys = @{}
+                  $script:WmtUpdateSkipReasonDetailText = ''
+                  $script:WmtUpdateSkipReasonStatusText = ''
+                  $script:WmtUpdateSkipReasonPackageText = ''
+                  $script:WmtPreserveUpdateResultOnNextScan = $false
+                  $script:RefreshWingetProgressUi = {}
+                  $script:DrainWingetOutputQueue = {}
+                  $script:WingetActionJobs = [Collections.Generic.List[object]]::new()
+                  $script:WingetProgressTotal = 2
+                  $script:WingetProgressDone = 0
+                  $script:WingetProgressSuccess = 0
+                  $script:WingetProgressSkipped = 0
+                  $script:WingetProgressFailed = 0
+                  $script:WingetCurrentIndex = 0
+                  $script:WingetCurrentPercent = 0
+                  $script:WingetCurrentItemName = ''
+                  $script:WingetCompletedIndexes = @{}
+                  $script:WingetActionProviderGroups = @()
+                  $script:WingetActionFinalized = $false
+                  $script:WingetActionProviderKey = ''
+                  $script:WingetActionStoreUpdateOnly = $false
+                  $script:WingetActionForcedTimeout = $false
+                  $script:WingetPreflightSkippedCount = 0
+                  $script:WmtAutoInstallActive = $false
+                  $script:WmtAutoInstallSuppressNextScan = $false
+                  $script:WingetCurrentItemSource = ''
+                  $script:WingetCurrentItemStartedAt = $null
+                  $script:WmtWingetScanPreparedState = $null
+                  $script:WmtWingetScanPreparationPending = $false
+                  $script:WmtWingetScanRunspaceWaitPending = $false
+                  $script:WmtWingetScanSteamCacheAttempted = $false
+                  $btnWingetScan = [Windows.Controls.Button]::new()
+                  $btnWingetUpdateSel = [Windows.Controls.Button]::new()
+                  $btnWingetUpdateAll = [Windows.Controls.Button]::new()
+                  $btnWingetInstall = [Windows.Controls.Button]::new()
+                  $btnWingetUninstall = [Windows.Controls.Button]::new()
+                  $txtWingetSearch = [Windows.Controls.TextBox]::new()
 
                   $processorAssignment = $ast.Find({
                           param($candidate)
@@ -3053,16 +3130,174 @@ jobs:
                   $processorText = [string]$processorAssignment.Right.Expression.Extent.Text
                   $processorText = $processorText.Substring(1, $processorText.Length - 2)
                   $processorScript = [scriptblock]::Create($processorText)
-                  $dependencyReason = 'the latest version 2.0 conflicts with installed dependency requirements: installed-parent 1.0 requires child<2.0, but the latest available version is 2.0'
+
+                  # Locate the production scan click handler and its real
+                  # preparation callbacks. This proves that the lifecycle
+                  # helpers exercised below are still wired into the path that
+                  # the automatic verification scan actually uses.
+                  $scanClickRegistration = $ast.Find({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+                          $candidate.Extent.Text -match '^\$btnWingetScan\.Add_Click'
+                      }, $true)
+                  Assert ($null -ne $scanClickRegistration) 'The Package Updates scan click handler is missing.'
+                  $scanClickScript = @($scanClickRegistration.Arguments | Where-Object {
+                          $_ -is [Management.Automation.Language.ScriptBlockExpressionAst]
+                      })[0]
+                  Assert ($null -ne $scanClickScript) 'The Package Updates scan click callback is missing.'
+                  $scanClickScriptBlock = $scanClickScript.ScriptBlock.GetScriptBlock()
+                  $scanClickAst = $scanClickScriptBlock.Ast
+                  $scanClickCommandNames = @($scanClickAst.FindAll({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.CommandAst]
+                      }, $true) | ForEach-Object { $_.GetCommandName() })
+                  Assert ($scanClickCommandNames -contains 'Initialize-WmtUpdateScanUi') 'The production Package Updates scan handler does not initialize the retained update-result lifecycle.'
+                  Assert ($scanClickCommandNames -contains 'Set-WmtUpdateScanFailureUi') 'The production Package Updates scan handler does not own scan-preparation failures.'
+
+                  $backgroundInvocationAst = $scanClickAst.Find({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.CommandAst] -and
+                          $candidate.GetCommandName() -eq 'Invoke-WmtUiBackgroundCommand'
+                      }, $true)
+                  Assert ($null -ne $backgroundInvocationAst) 'The production Package Updates scan preparation invocation is missing.'
+                  $onCompleteIndex = -1
+                  $onErrorIndex = -1
+                  for ($elementIndex = 0; $elementIndex -lt $backgroundInvocationAst.CommandElements.Count; $elementIndex++) {
+                      $element = $backgroundInvocationAst.CommandElements[$elementIndex]
+                      if ($element -is [Management.Automation.Language.CommandParameterAst]) {
+                          if ($element.ParameterName -eq 'OnComplete') { $onCompleteIndex = $elementIndex + 1 }
+                          if ($element.ParameterName -eq 'OnError') { $onErrorIndex = $elementIndex + 1 }
+                      }
+                  }
+                  Assert ($onCompleteIndex -gt 0 -and $onCompleteIndex -lt $backgroundInvocationAst.CommandElements.Count) 'The production scan-preparation completion callback is missing.'
+                  Assert ($onErrorIndex -gt 0 -and $onErrorIndex -lt $backgroundInvocationAst.CommandElements.Count) 'The production scan-preparation error callback is missing.'
+                  $onCompleteScript = ([Management.Automation.Language.ScriptBlockExpressionAst]$backgroundInvocationAst.CommandElements[$onCompleteIndex]).ScriptBlock.GetScriptBlock()
+                  $onErrorScript = ([Management.Automation.Language.ScriptBlockExpressionAst]$backgroundInvocationAst.CommandElements[$onErrorIndex]).ScriptBlock.GetScriptBlock()
+
+                  $runspaceWaitRegistration = $scanClickAst.Find({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.CommandAst] -and
+                          $candidate.GetCommandName() -eq 'Register-WmtUiPollOperation' -and
+                          $candidate.Extent.Text -match 'WingetScanRunspaceWait'
+                      }, $true)
+                  Assert ($null -ne $runspaceWaitRegistration) 'The production scan runspace-wait registration is missing.'
+                  $readyTimeoutAssignment = @($scanClickAst.FindAll({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.AssignmentStatementAst] -and
+                          $candidate.Left.Extent.Text -eq '$readyTimeout'
+                      }, $true))[0]
+                  Assert ($null -ne $readyTimeoutAssignment -and $readyTimeoutAssignment.Right.Expression -is [Management.Automation.Language.ScriptBlockExpressionAst]) 'The production scan runspace-wait timeout callback is missing.'
+                  $onTimeoutScript = ([Management.Automation.Language.ScriptBlockExpressionAst]$readyTimeoutAssignment.Right.Expression).ScriptBlock.GetScriptBlock()
+
+                  $scanFinalizerAst = $ast.Find({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                          $candidate.Name -eq 'Complete-WmtUpdateScan'
+                      }, $true)
+                  Assert ($null -ne $scanFinalizerAst) 'The production Package Updates scan finalizer is missing.'
+                  $scanFinalizerCommandNames = @($scanFinalizerAst.Body.FindAll({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.CommandAst]
+                      }, $true) | ForEach-Object { $_.GetCommandName() })
+                  Assert ($scanFinalizerCommandNames -contains 'Set-WmtUpdateScanCompletionStatusUi') 'The production Package Updates scan finalizer does not use the retained-result status boundary.'
+
+                  # Keep the reason longer than the legacy 700-character detail
+                  # cap so completion status and summary must retain it exactly.
+                  $dependencyReason = 'the latest version 2.0 conflicts with installed dependency requirements: installed-parent 1.0 requires child<2.0, but the latest available version is 2.0 ' + ('dependency-context-' * 45)
                   $encodedReason = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dependencyReason))
                   & $processorScript @("PIP_SKIP_REASON:1:$encodedReason") $null
 
-                  Assert ($script:lblWingetStatus.Text -match 'Update skipped: Child' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The pip dependency skip reason was not shown in the Package Updates header status.'
+                  Assert ($script:lblWingetStatus.Text -eq "Update skipped: Child - $dependencyReason") 'The pip dependency skip reason was not shown with the expected live Package Updates status.'
                   Assert ($script:WingetActionSkipIssues.Count -eq 1 -and [string]$script:WingetActionSkipIssues[0] -match [regex]::Escape($dependencyReason)) 'The pip dependency skip reason was not retained for the completion summary.'
+                  & $processorScript @("PIP_SKIP_REASON:1:$encodedReason") $null
+                  Assert ($script:WingetActionSkipIssues.Count -eq 1) 'A duplicate pip dependency skip reason was retained more than once.'
+                  $conflictingReason = 'a malformed replay replaced the canonical dependency reason for action index 1'
+                  $encodedConflictingReason = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($conflictingReason))
+                  & $processorScript @("PIP_SKIP_REASON:1:$encodedConflictingReason") $null
+                  Assert ($script:WingetActionSkipIssues.Count -eq 1 -and [string]$script:WingetActionSkipIssues[0] -match [regex]::Escape($dependencyReason)) 'A conflicting replay for the same action index replaced the canonical pip dependency skip reason.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($conflictingReason)) 'A conflicting replay for the same action index replaced the canonical Package Updates status reason.'
+
+                  # Exercise the real output processor with the same PROGRESS
+                  # message emitted by a sibling provider. The progress text may
+                  # change, but the dependency reason must remain visible.
+                  & $processorScript @('PROGRESS:2/2:Sibling App') $null
+                  Assert ($script:lblWingetStatus.Text -match 'Update 2/2: Sibling App' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'A concurrent provider progress message erased the pip dependency skip reason from the Package Updates status.'
+
+                  # Exercise the real action poll callback while another provider
+                  # is still running. Its elapsed-time status must also retain
+                  # the dependency reason.
+                  $registrationAst = $ast.Find({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.CommandAst] -and
+                          $candidate.GetCommandName() -eq 'Register-WmtUiPollOperation' -and
+                          $candidate.Extent.Text -match '-Name\s+"WingetAction"'
+                      }, $true)
+                  Assert ($null -ne $registrationAst) 'The package-update action poll registration is missing.'
+                  $onTickIndex = -1
+                  for ($elementIndex = 0; $elementIndex -lt $registrationAst.CommandElements.Count; $elementIndex++) {
+                      $element = $registrationAst.CommandElements[$elementIndex]
+                      if ($element -is [Management.Automation.Language.CommandParameterAst] -and $element.ParameterName -eq 'OnTick') {
+                          $onTickIndex = $elementIndex + 1
+                          break
+                      }
+                  }
+                  Assert ($onTickIndex -gt 0 -and $onTickIndex -lt $registrationAst.CommandElements.Count) 'The package-update action poll callback is missing.'
+                  $onTickScript = [Management.Automation.Language.ScriptBlockExpressionAst]$registrationAst.CommandElements[$onTickIndex]
+                  $onTickScriptBlock = $onTickScript.ScriptBlock.GetScriptBlock()
+                  $script:WingetActionJobs.Add([pscustomobject]@{
+                          Started = $false
+                          StartedAt = Get-Date
+                          CurrentIndex = 2
+                          CurrentItemName = 'Sibling App'
+                          ProviderKey = 'npm'
+                          Completed = $false
+                          TimedOut = $false
+                          Items = @()
+                      })
+                  & $onTickScriptBlock
+                  Assert ($script:lblWingetStatus.Text -match 'Update \[npm\] 2/2: Sibling App' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The action poll callback erased the pip dependency skip reason from the Package Updates status.'
+
+                  # Let the same production poll callback enter its real
+                  # completion branch with one successful sibling update. Both
+                  # the completed header and the completion summary must retain
+                  # the dependency reason, and the callback must request the
+                  # automatic verification scan that preserves them. Capture the
+                  # production scan-button event so the test observes the real
+                  # preservation token before consuming it through the same
+                  # production scan-initialization helper used by the click path.
+                  $scanClickState = [pscustomobject]@{
+                      ClickCount = 0
+                      TokenBeforeInitialize = $false
+                      Preserved = $false
+                      CompletionStatusBeforeInitialize = ''
+                  }
+                  $scanClickHandler = {
+                      $scanClickState.ClickCount = [int]$scanClickState.ClickCount + 1
+                      $scanClickState.TokenBeforeInitialize = [bool]$script:WmtPreserveUpdateResultOnNextScan
+                      $scanClickState.CompletionStatusBeforeInitialize = [string]$script:lblWingetStatus.Text
+                      $scanClickState.Preserved = [bool](Initialize-WmtUpdateScanUi -StatusText 'Scanning all providers...')
+                  }
+                  $btnWingetScan.Add_Click($scanClickHandler)
+                  $script:WingetActionJobs.Clear()
+                  $script:WingetProgressTotal = 2
+                  $script:WingetProgressDone = 2
+                  $script:WingetProgressSuccess = 1
+                  $script:WingetProgressSkipped = 1
+                  $script:WingetProgressFailed = 0
+                  $script:WingetCompletedIndexes = @{ 1 = $true; 2 = $true }
+                  $script:WingetActionFinalized = $false
+                  & $onTickScriptBlock
+                  Assert ($scanClickState.CompletionStatusBeforeInitialize -match 'Update completed' -and $scanClickState.CompletionStatusBeforeInitialize -match 'Skipped update: Child' -and $scanClickState.CompletionStatusBeforeInitialize -match [regex]::Escape($dependencyReason)) 'The real action completion callback erased the pip dependency skip reason from the completed Package Updates header.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Skipped update: Child' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The real action completion callback erased the pip dependency skip reason from the completion summary.'
+                  Assert ($scanClickState.ClickCount -eq 1) 'The real action completion callback did not raise exactly one automatic verification scan request.'
+                  Assert ([bool]$scanClickState.TokenBeforeInitialize) 'The real action completion callback did not create the automatic verification scan preservation token.'
+                  Assert ([bool]$scanClickState.Preserved) 'The automatic verification scan did not recognize its preservation request.'
+                  Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The automatic verification scan did not consume its preservation request.'
+                  Assert ($script:lblWingetStatus.Text -match 'Scanning all providers' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the pip dependency reason from the Package Updates status.'
 
                   $completionStatus = Get-WmtUpdateCompletionStatusText `
                       -ActionName 'Update' `
-                      -DoneCount 1 `
+                      -DoneCount 2 `
                       -TotalCount 2 `
                       -FailedCount 0 `
                       -SkipIssues @($script:WingetActionSkipIssues.ToArray())
@@ -3078,6 +3313,68 @@ jobs:
                       -AttemptedFailureIssues @() `
                       -SkipIssues @($script:WingetActionSkipIssues.ToArray())
                   Assert ($script:lblWingetLastResult.Text -match 'Access is denied' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The final completion summary hid the pip dependency skip reason.'
+
+                  # The automatic verification scan must preserve both the
+                  # completion summary and the dependency reason in the status.
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the pip dependency completion summary.'
+                  Assert ($script:lblWingetStatus.Text -match 'Scanning all providers' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the pip dependency reason from the Package Updates status.'
+                  # Exercise the production scan-completion status boundary for
+                  # clean, provider-failure, and reboot outcomes.
+                  $cleanScanCompletion = Get-WmtUpdateScanCompletion -UpdateCount 0
+                  Set-WmtUpdateScanCompletionStatusUi -ScanCompletion $cleanScanCompletion -RebootPendingCount 0
+                  Assert ($script:lblWingetStatus.Visibility -eq [Windows.Visibility]::Visible -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The completed verification scan erased the pip dependency reason from the Package Updates status.'
+                  $failedScanCompletion = Get-WmtUpdateScanCompletion -UpdateCount 0 -ProviderFailures @('pip')
+                  Set-WmtUpdateScanCompletionStatusUi -ScanCompletion $failedScanCompletion -RebootPendingCount 0
+                  Assert ($script:lblWingetStatus.Text -match 'provider errors' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'A provider-failed verification scan erased the pip dependency reason from the Package Updates status.'
+                  Set-WmtUpdateScanCompletionStatusUi -ScanCompletion $cleanScanCompletion -RebootPendingCount 1
+                  Assert ($script:lblWingetStatus.Text -match 'Restart required' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'A reboot-pending verification scan erased the pip dependency reason from the Package Updates status.'
+
+                  # A later explicit scan starts a fresh result lifecycle and
+                  # must not inherit the retained dependency summary.
+                  $explicitScanPreserved = Initialize-WmtUpdateScanUi -StatusText 'Scanning all providers...'
+                  Assert (-not [bool]$explicitScanPreserved) 'An explicit scan consumed the automatic-scan preservation request.'
+                  Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Collapsed) 'An explicit scan retained the old pip dependency completion summary.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'An explicit scan retained the old pip dependency reason in the Package Updates status.'
+
+                  # Drive the production preparation failure callbacks. Each
+                  # must clear the one-shot token while retaining the dependency
+                  # diagnostic, so a later explicit scan cannot inherit stale
+                  # automatic-scan state.
+                  $script:WingetActionItems = @(
+                      [pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip' }
+                  )
+                  $script:WingetActiveAction = 'Update'
+                  $script:WingetActionSkipIssues.Clear()
+                  $script:WingetActionSkipIssueKeys = @{}
+                  & $processorScript @("PIP_SKIP_REASON:1:$encodedReason") $null
+                  Set-WmtUpdateCompletionSummaryUi `
+                      -TotalCount 2 `
+                      -SuccessCount 1 `
+                      -SkippedCount 1 `
+                      -FailedCount 0 `
+                      -Issues @() `
+                      -FailureIssues @() `
+                      -AttemptedFailureIssues @() `
+                      -SkipIssues @($script:WingetActionSkipIssues.ToArray())
+
+                  $script:WmtPreserveUpdateResultOnNextScan = $true
+                  & $onCompleteScript @()
+                  Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The production no-result scan-preparation callback leaked its automatic-scan preservation request.'
+                  Assert ($script:lblWingetStatus.Text -match 'Scan preparation failed' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The production no-result scan-preparation callback erased the pip dependency reason from the Package Updates status.'
+
+                  $script:WmtPreserveUpdateResultOnNextScan = $true
+                  & $onErrorScript ([Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('test scan failure'), 'TestScanFailure', [Management.Automation.ErrorCategory]::OperationStopped, $null))
+                  Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The production scan-preparation error callback leaked its automatic-scan preservation request.'
+                  Assert ($script:lblWingetStatus.Text -match 'Scan preparation failed' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The production scan-preparation error callback erased the pip dependency reason from the Package Updates status.'
+
+                  $script:WmtPreserveUpdateResultOnNextScan = $true
+                  & $onTimeoutScript
+                  Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The production scan runspace-wait timeout leaked its automatic-scan preservation request.'
+                  Assert ($script:lblWingetStatus.Text -match 'Background workers did not become ready' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The production scan runspace-wait timeout erased the pip dependency reason from the Package Updates status.'
+
+                  $retryScanPreserved = Initialize-WmtUpdateScanUi -StatusText 'Scanning all providers...'
+                  Assert (-not [bool]$retryScanPreserved) 'A later explicit scan consumed a stale failed-preparation preservation request.'
+                  Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Collapsed) 'A later explicit scan retained the old pip dependency completion summary.'
               }
               finally {
                   $script:lblWingetStatus = $previousStatusLabel
@@ -3090,6 +3387,121 @@ jobs:
                   $script:WingetActionFailureIssues = $previousFailureIssues
                   $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
                   $script:WingetActionIssueKeys = $previousIssueKeys
+                  $script:WmtUpdateSkipReasonDetailText = $previousSkipDetailText
+                  $script:WmtUpdateSkipReasonStatusText = $previousSkipStatusText
+                  $script:WmtUpdateSkipReasonPackageText = $previousSkipPackageText
+                  $script:WmtPreserveUpdateResultOnNextScan = $previousPreserveOnNextScan
+                  $script:RefreshWingetProgressUi = $previousRefreshProgress
+                  $script:DrainWingetOutputQueue = $previousDrainOutput
+                  $script:WingetActionJobs = $previousActionJobs
+                  $script:WingetProgressTotal = $previousProgressTotal
+                  $script:WingetProgressDone = $previousProgressDone
+                  $script:WingetProgressSuccess = $previousProgressSuccess
+                  $script:WingetProgressSkipped = $previousProgressSkipped
+                  $script:WingetProgressFailed = $previousProgressFailed
+                  $script:WingetCurrentIndex = $previousCurrentIndex
+                  $script:WingetCurrentPercent = $previousCurrentPercent
+                  $script:WingetCurrentItemName = $previousCurrentItemName
+                  $script:WingetCompletedIndexes = $previousCompletedIndexes
+                  $script:WingetActionProviderGroups = $previousActionProviderGroups
+                  $script:WingetActionFinalized = $previousActionFinalized
+                  $script:WingetActionProviderKey = $previousActionProviderKey
+                  $script:WingetActionStoreUpdateOnly = $previousActionStoreUpdateOnly
+                  $script:WingetActionForcedTimeout = $previousActionForcedTimeout
+                  $script:WingetPreflightSkippedCount = $previousPreflightSkippedCount
+                  $script:WmtAutoInstallActive = $previousAutoInstallActive
+                  $script:WmtAutoInstallSuppressNextScan = $previousSuppressNextScan
+                  $script:WingetCurrentItemSource = $previousCurrentItemSource
+                  $script:WingetCurrentItemStartedAt = $previousCurrentItemStartedAt
+                  $script:WmtWingetScanPreparedState = $previousScanPreparedState
+                  $script:WmtWingetScanPreparationPending = $previousScanPreparationPending
+                  $script:WmtWingetScanRunspaceWaitPending = $previousScanRunspaceWaitPending
+                  $script:WmtWingetScanSteamCacheAttempted = $previousScanSteamCacheAttempted
+                  $btnWingetScan = $previousScanButton
+                  $btnWingetUpdateSel = $previousUpdateSelectedButton
+                  $btnWingetUpdateAll = $previousUpdateAllButton
+                  $btnWingetInstall = $previousInstallButton
+                  $btnWingetUninstall = $previousUninstallButton
+                  $txtWingetSearch = $previousSearchBox
+              }
+          }
+
+          Test-Case 'Update monitor recovery clears retained pip dependency state' {
+              $previousStatusLabel = $script:lblWingetStatus
+              $previousActiveAction = $script:WingetActiveAction
+              $previousActionItems = $script:WingetActionItems
+              $previousActionProviderGroups = $script:WingetActionProviderGroups
+              $previousActionJobs = $script:WingetActionJobs
+              $previousWingetJob = $script:WingetJob
+              $previousWingetAsyncResult = $script:WingetAsyncResult
+              $previousWingetOutputQueue = $script:WingetOutputQueue
+              $previousActionFinalized = $script:WingetActionFinalized
+              $previousActionProviderKey = $script:WingetActionProviderKey
+              $previousActionStoreUpdateOnly = $script:WingetActionStoreUpdateOnly
+              $previousActionForcedTimeout = $script:WingetActionForcedTimeout
+              $previousAutoInstallActive = $script:WmtAutoInstallActive
+              $previousCurrentIndex = $script:WingetCurrentIndex
+              $previousCurrentPercent = $script:WingetCurrentPercent
+              $previousCurrentItemName = $script:WingetCurrentItemName
+              $previousCurrentItemSource = $script:WingetCurrentItemSource
+              $previousCurrentItemStartedAt = $script:WingetCurrentItemStartedAt
+              $previousRefreshProgress = $script:RefreshWingetProgressUi
+              $previousSkipDetailText = $script:WmtUpdateSkipReasonDetailText
+              $previousSkipStatusText = $script:WmtUpdateSkipReasonStatusText
+              $previousSkipPackageText = $script:WmtUpdateSkipReasonPackageText
+              $previousPreserveOnNextScan = $script:WmtPreserveUpdateResultOnNextScan
+              try {
+                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:WingetActionJobs = [Collections.Generic.List[object]]::new()
+                  $script:RefreshWingetProgressUi = {}
+                  $script:WingetActiveAction = 'Update'
+                  $script:WingetActionItems = @([pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip' })
+                  $script:WingetActionProviderGroups = @()
+                  $script:WingetActionFinalized = $false
+                  $script:WingetActionProviderKey = 'pip'
+                  $script:WingetActionStoreUpdateOnly = $false
+                  $script:WingetActionForcedTimeout = $false
+                  $script:WmtAutoInstallActive = $false
+                  $script:WmtUpdateSkipReasonDetailText = 'Child - dependency conflict'
+                  $script:WmtUpdateSkipReasonStatusText = 'Update skipped: Child - dependency conflict'
+                  $script:WmtUpdateSkipReasonPackageText = 'Child'
+                  $script:WmtPreserveUpdateResultOnNextScan = $true
+
+                  Reset-WmtUpdateUiAfterMonitorError `
+                      -Exception ([InvalidOperationException]::new('test monitor failure')) `
+                      -Context 'Test update monitor recovery' `
+                      -SkipCrashWrite
+
+                  Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'Update monitor recovery leaked the automatic-scan preservation token.'
+                  Assert ([string]::IsNullOrWhiteSpace([string]$script:WmtUpdateSkipReasonDetailText)) 'Update monitor recovery retained the pip dependency skip detail.'
+                  Assert ([string]::IsNullOrWhiteSpace([string]$script:WmtUpdateSkipReasonStatusText)) 'Update monitor recovery retained the pip dependency skip status.'
+                  Assert ([string]::IsNullOrWhiteSpace([string]$script:WmtUpdateSkipReasonPackageText)) 'Update monitor recovery retained the pip dependency skip package.'
+                  Assert ($script:lblWingetStatus.Text -notmatch 'dependency conflict') 'Update monitor recovery retained the pip dependency skip reason in the Package Updates status.'
+              }
+              finally {
+                  $script:lblWingetStatus = $previousStatusLabel
+                  $script:WingetActiveAction = $previousActiveAction
+                  $script:WingetActionItems = $previousActionItems
+                  $script:WingetActionProviderGroups = $previousActionProviderGroups
+                  $script:WingetActionJobs = $previousActionJobs
+                  $script:WingetJob = $previousWingetJob
+                  $script:WingetAsyncResult = $previousWingetAsyncResult
+                  $script:WingetOutputQueue = $previousWingetOutputQueue
+                  $script:WingetActionFinalized = $previousActionFinalized
+                  $script:WingetActionProviderKey = $previousActionProviderKey
+                  $script:WingetActionStoreUpdateOnly = $previousActionStoreUpdateOnly
+                  $script:WingetActionForcedTimeout = $previousActionForcedTimeout
+                  $script:WmtAutoInstallActive = $previousAutoInstallActive
+                  $script:WingetCurrentIndex = $previousCurrentIndex
+                  $script:WingetCurrentPercent = $previousCurrentPercent
+                  $script:WingetCurrentItemName = $previousCurrentItemName
+                  $script:WingetCurrentItemSource = $previousCurrentItemSource
+                  $script:WingetCurrentItemStartedAt = $previousCurrentItemStartedAt
+                  $script:RefreshWingetProgressUi = $previousRefreshProgress
+                  $script:WmtUpdateSkipReasonDetailText = $previousSkipDetailText
+                  $script:WmtUpdateSkipReasonStatusText = $previousSkipStatusText
+                  $script:WmtUpdateSkipReasonPackageText = $previousSkipPackageText
+                  $script:WmtPreserveUpdateResultOnNextScan = $previousPreserveOnNextScan
               }
           }
 

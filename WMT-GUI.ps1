@@ -12543,6 +12543,8 @@ $script:WingetActionProviderKey = ""
 $script:WingetActionFinalized = $true
 $script:WingetActionStoreUpdateOnly = $false
 $script:WmtAutoInstallActive = $false
+Clear-WmtUpdateSkipReasonState
+$script:WmtPreserveUpdateResultOnNextScan = $false
 $script:WingetCurrentIndex = 0
 $script:WingetCurrentPercent = 0
 $script:WingetCurrentItemName = ""
@@ -55772,6 +55774,39 @@ return [PSCustomObject]@{
 }
 }
 
+function Clear-WmtUpdateSkipReasonState {
+$script:WmtUpdateSkipReasonDetailText = ""
+$script:WmtUpdateSkipReasonStatusText = ""
+$script:WmtUpdateSkipReasonPackageText = ""
+}
+
+function Get-WmtUpdateStatusText {
+param([string]$StatusText = "")
+
+$statusText = ([string]$StatusText).Trim()
+$skipDetailText = ([string]$script:WmtUpdateSkipReasonDetailText).Trim()
+$skipStatusText = ([string]$script:WmtUpdateSkipReasonStatusText).Trim()
+$skipPackageText = ([string]$script:WmtUpdateSkipReasonPackageText).Trim()
+if ([string]::IsNullOrWhiteSpace($skipStatusText)) { return $statusText }
+
+# Completion text already includes the skipped package and reason. Do not
+# append the same dependency detail a second time in that case.
+if (-not [string]::IsNullOrWhiteSpace($skipDetailText) -and
+    $statusText.IndexOf($skipDetailText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    return $statusText
+}
+if ($statusText.IndexOf($skipStatusText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    return $statusText
+}
+if (-not [string]::IsNullOrWhiteSpace($skipPackageText) -and
+    $statusText -match '(?i)Skipped update:' -and
+    $statusText.IndexOf($skipPackageText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    return $statusText
+}
+if ([string]::IsNullOrWhiteSpace($statusText)) { return $skipStatusText }
+return "$statusText | $skipStatusText"
+}
+
 function Set-WmtUpdateSkipReasonUi {
 param(
     [int]$ActionIndex = 0,
@@ -55803,14 +55838,18 @@ if (-not ($script:WingetActionSkipIssueKeys -is [System.Collections.IDictionary]
 }
 $issueKey = if ($ActionIndex -gt 0) { "pip-skip|$ActionIndex" } else { "pip-skip|$packageText|$reasonText" }
 if ($script:WingetActionSkipIssueKeys.ContainsKey($issueKey)) { return }
-$script:WingetActionSkipIssueKeys[$issueKey] = $true
 
 $skipText = "$packageText - $reasonText"
+$actionLabel = ([string]$script:WingetActiveAction).Trim()
+if ([string]::IsNullOrWhiteSpace($actionLabel)) { $actionLabel = "Update" }
+$script:WmtUpdateSkipReasonDetailText = $skipText
+$script:WmtUpdateSkipReasonStatusText = "$actionLabel skipped: $skipText"
+$script:WmtUpdateSkipReasonPackageText = $packageText
+$script:WingetActionSkipIssueKeys[$issueKey] = $true
+
 [void]$script:WingetActionSkipIssues.Add($skipText)
 if ($lblWingetStatus) {
-    $actionLabel = ([string]$script:WingetActiveAction).Trim()
-    if ([string]::IsNullOrWhiteSpace($actionLabel)) { $actionLabel = "Update" }
-    $lblWingetStatus.Text = "$actionLabel skipped: $skipText"
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $script:WmtUpdateSkipReasonStatusText
     $lblWingetStatus.Visibility = "Visible"
 }
 }
@@ -55835,7 +55874,6 @@ else {
 $skipIssueList = @($SkipIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
 if ($skipIssueList.Count -gt 0) {
     $lastSkipIssue = ([string]$skipIssueList[$skipIssueList.Count - 1]).Trim()
-    if ($lastSkipIssue.Length -gt 700) { $lastSkipIssue = $lastSkipIssue.Substring(0, 700) + '...' }
     $text = "$text Skipped update: $lastSkipIssue"
 }
 return $text
@@ -55964,7 +56002,6 @@ else {
 }
 if ($skipIssueList.Count -gt 0) {
     $lastSkipIssue = ([string]$skipIssueList[$skipIssueList.Count - 1]).Trim()
-    if ($lastSkipIssue.Length -gt 700) { $lastSkipIssue = $lastSkipIssue.Substring(0, 700) + '...' }
     $text = "$text Skipped update: $lastSkipIssue"
 }
 
@@ -55988,6 +56025,69 @@ if ($Preserve) {
 }
 $lblWingetLastResult.Text = ""
 $lblWingetLastResult.Visibility = "Collapsed"
+}
+
+function Initialize-WmtUpdateScanUi {
+param([string]$StatusText = "Scanning all providers...")
+
+$preserveUpdateResult = [bool]$script:WmtPreserveUpdateResultOnNextScan
+$script:WmtPreserveUpdateResultOnNextScan = $false
+if (-not $preserveUpdateResult) {
+    # An explicit scan starts a fresh result lifecycle. The automatic
+    # verification scan keeps the dependency-skip reason visible instead.
+    Clear-WmtUpdateSkipReasonState
+}
+Clear-WmtUpdateLastResultUi -Preserve:$preserveUpdateResult
+if ($lblWingetStatus) {
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $StatusText
+    $lblWingetStatus.Visibility = "Visible"
+}
+return $preserveUpdateResult
+}
+
+function Set-WmtUpdateScanFailureUi {
+param([string]$Message = "Scan failed. Click Scan to retry.")
+
+# A failed preparation must not leave the automatic-scan preservation token
+# for a later explicit scan to consume.
+$script:WmtPreserveUpdateResultOnNextScan = $false
+if ($lblWingetStatus) {
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $Message
+    $lblWingetStatus.Visibility = "Visible"
+}
+}
+
+function Set-WmtUpdateScanCompletionStatusUi {
+param(
+    $ScanCompletion,
+    [int]$RebootPendingCount = 0
+)
+
+if (-not $ScanCompletion -or -not $lblWingetStatus) { return }
+$hasProviderFailures = @($ScanCompletion.FailedProviders).Count -gt 0
+$hasUnavailableProviders = @($ScanCompletion.UnavailableProviders).Count -gt 0
+if (-not $ScanCompletion.IsComplete) {
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $ScanCompletion.StatusText
+    $lblWingetStatus.Visibility = "Visible"
+}
+elseif ($hasProviderFailures -or $hasUnavailableProviders) {
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $ScanCompletion.StatusText
+    $lblWingetStatus.Visibility = "Visible"
+}
+elseif ($RebootPendingCount -gt 0) {
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "Restart required - $RebootPendingCount Windows update(s) waiting"
+    $lblWingetStatus.Visibility = "Visible"
+}
+else {
+    $retainedUpdateStatusText = Get-WmtUpdateStatusText
+    if ([string]::IsNullOrWhiteSpace($retainedUpdateStatusText)) {
+        $lblWingetStatus.Visibility = "Hidden"
+    }
+    else {
+        $lblWingetStatus.Text = $retainedUpdateStatusText
+        $lblWingetStatus.Visibility = "Visible"
+    }
+}
 }
 
 function Stop-WmtUpdateBlockerProcesses {
@@ -56917,6 +57017,8 @@ $script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Gener
 $script:WingetActionIssueKeys = @{}
 $script:WingetActionSkipIssues = New-Object System.Collections.Generic.List[string]
 $script:WingetActionSkipIssueKeys = @{}
+Clear-WmtUpdateSkipReasonState
+$script:WmtPreserveUpdateResultOnNextScan = $false
 $ignoreRunningAppWarning = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "IgnoreRunningAppWarning")
 $attemptWithRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AttemptWithRunningApps")
 $autoUpdateBypassRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AutoUpdateBypassRunningApps")
@@ -62268,7 +62370,7 @@ $script:ProcessWingetLines = {
             $script:WingetCurrentIndex = $i
             $script:WingetCurrentPercent = 0
             $script:WingetCurrentItemName = $n
-            $lblWingetStatus.Text = "$($script:WingetActiveAction) ${i}/${t}: $n"
+            $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "$($script:WingetActiveAction) ${i}/${t}: $n"
             & $script:RefreshWingetProgressUi
             continue
         }
@@ -62350,7 +62452,7 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                     $elapsed = (Get-Date) - [DateTime]$runningActionJob.StartedAt
                     $elapsedText = $elapsed.ToString("mm\:ss", [System.Globalization.CultureInfo]::InvariantCulture)
                     $curIdx = [Math]::Max(1, [int]$runningActionJob.CurrentIndex)
-                    $lblWingetStatus.Text = "$($script:WingetActiveAction) [$($runningActionJob.ProviderKey)] ${curIdx}/$($script:WingetProgressTotal): $($runningActionJob.CurrentItemName)  (${elapsedText})"
+                    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "$($script:WingetActiveAction) [$($runningActionJob.ProviderKey)] ${curIdx}/$($script:WingetProgressTotal): $($runningActionJob.CurrentItemName)  (${elapsedText})"
                 }
                 catch {}
             }
@@ -62381,12 +62483,13 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                 $completionSkipIssues = @()
                 if ($script:WingetActionSkipIssues) { $completionSkipIssues = @($script:WingetActionSkipIssues.ToArray()) }
                 if ($script:WingetActiveAction) {
-                    $lblWingetStatus.Text = Get-WmtUpdateCompletionStatusText `
+                    $completionStatusText = Get-WmtUpdateCompletionStatusText `
                         -ActionName ([string]$script:WingetActiveAction) `
                         -DoneCount ([int]$script:WingetProgressDone) `
                         -TotalCount ([int]$script:WingetProgressTotal) `
                         -FailedCount ([int]$script:WingetProgressFailed) `
                         -SkipIssues $completionSkipIssues
+                    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $completionStatusText
                     if ($script:WingetProgressFailed -gt 0) {
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed with $($script:WingetProgressFailed) failure(s)."
                     }
@@ -67226,7 +67329,7 @@ $txtWingetSearch.ToolTip = "Wait for the scan to finish before searching."
 
 Write-GuiLog "Preparing winget sources before package scan: $($script:WingetSourcePreflightSources -join ', ')"
 if ($lblWingetStatus) {
-    $lblWingetStatus.Text = "Scanning providers (winget is refreshing its sources first)..."
+    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "Scanning providers (winget is refreshing its sources first)..."
     $lblWingetStatus.Visibility = "Visible"
 }
 
@@ -67641,21 +67744,9 @@ $scanCompletion = Get-WmtUpdateScanCompletion `
     -UnavailableProviders $script:WmtScanUnavailableProviders
 $hasProviderFailures = @($scanCompletion.FailedProviders).Count -gt 0
 $hasUnavailableProviders = @($scanCompletion.UnavailableProviders).Count -gt 0
-if (-not $scanCompletion.IsComplete) {
-    $lblWingetStatus.Text = $scanCompletion.StatusText
-    $lblWingetStatus.Visibility = "Visible"
-}
-elseif ($hasProviderFailures -or $hasUnavailableProviders) {
-    $lblWingetStatus.Text = $scanCompletion.StatusText
-    $lblWingetStatus.Visibility = "Visible"
-}
-elseif ($rebootPendingCount -gt 0) {
-    $lblWingetStatus.Text = "Restart required - $rebootPendingCount Windows update(s) waiting"
-    $lblWingetStatus.Visibility = "Visible"
-}
-else {
-    $lblWingetStatus.Visibility = "Hidden"
-}
+Set-WmtUpdateScanCompletionStatusUi `
+    -ScanCompletion $scanCompletion `
+    -RebootPendingCount $rebootPendingCount
 
 if ($hasProviderFailures -or $hasUnavailableProviders -or -not $scanCompletion.IsComplete) {
     Write-GuiLog $scanCompletion.LogMessage
@@ -67739,7 +67830,7 @@ $btnWingetScan.Add_Click({
 
         $script:WmtWingetScanPreparationPending = $true
         $btnWingetScan.IsEnabled = $false
-        $lblWingetStatus.Text = "Preparing scan inputs..."
+        $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "Preparing scan inputs..."
         $lblWingetStatus.Visibility = "Visible"
         $scanSettings = $script:WmtSettingsCache
         if (-not $scanSettings) { $scanSettings = Get-WmtSettings }
@@ -67942,8 +68033,7 @@ $btnWingetScan.Add_Click({
                 $script:WmtWingetScanPreparedState = $null
                 $script:WmtWingetScanPreparationPending = $false
                 $btnWingetScan.IsEnabled = $true
-                $lblWingetStatus.Text = 'Scan preparation failed. Click Scan to retry.'
-                $lblWingetStatus.Visibility = 'Visible'
+                Set-WmtUpdateScanFailureUi -Message 'Scan preparation failed. Click Scan to retry.'
                 return
             }
             $script:WmtWingetScanSteamCacheAttempted = $false
@@ -67971,8 +68061,7 @@ $btnWingetScan.Add_Click({
             $script:WmtWingetScanPreparedState = $null
             $script:WmtWingetScanPreparationPending = $false
             $btnWingetScan.IsEnabled = $true
-            $lblWingetStatus.Text = 'Scan preparation failed. Click Scan to retry.'
-            $lblWingetStatus.Visibility = 'Visible'
+            Set-WmtUpdateScanFailureUi -Message 'Scan preparation failed. Click Scan to retry.'
         } | Out-Null
         return
     }
@@ -67982,7 +68071,8 @@ $btnWingetScan.Add_Click({
         if ($script:WmtPoolOpenAsync -and $script:WmtPoolOpenAsync.ContainsKey('Background')) {
             $script:WmtWingetScanRunspaceWaitPending = $true
             $btnWingetScan.IsEnabled = $false
-            $lblWingetStatus.Text = 'Waiting for a background worker...'
+            $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText 'Waiting for a background worker...'
+            $lblWingetStatus.Visibility = 'Visible'
             $readyTest = {
                 (Get-WmtReadyRunspacePool -PoolKind Background -TimeoutMs 0) -is [System.Management.Automation.Runspaces.RunspacePool]
             }.GetNewClosure()
@@ -67997,7 +68087,7 @@ $btnWingetScan.Add_Click({
                 $script:WmtWingetScanRunspaceWaitPending = $false
                 $script:WmtWingetScanPreparedState = $null
                 $btnWingetScan.IsEnabled = $true
-                $lblWingetStatus.Text = 'Background workers did not become ready. Click Scan to retry.'
+                Set-WmtUpdateScanFailureUi -Message 'Background workers did not become ready. Click Scan to retry.'
                 Write-GuiLog '[Winget] Background runspace pool did not become ready within 30 seconds.'
             }
             Register-WmtUiPollOperation -Name 'WingetScanRunspaceWait' -TestComplete $readyTest -OnComplete $readyCallback -TimeoutMs 30000 -OnTimeout $readyTimeout | Out-Null
@@ -68005,7 +68095,7 @@ $btnWingetScan.Add_Click({
         }
         $script:WmtWingetScanPreparedState = $null
         $btnWingetScan.IsEnabled = $true
-        $lblWingetStatus.Text = 'Background workers are unavailable. Click Scan to retry.'
+        Set-WmtUpdateScanFailureUi -Message 'Background workers are unavailable. Click Scan to retry.'
         Write-GuiLog '[Winget] Background runspace pool is unavailable.'
         return
     }
@@ -68017,13 +68107,9 @@ $btnWingetScan.Add_Click({
     # longer blocked once the user explicitly starts a new scan.
     $script:WmtPackageSearchActive = $false
     $lblWingetTitle.Text = "Package Updates"
-    $lblWingetStatus.Text = "Scanning all providers..."
-    $lblWingetStatus.Visibility = "Visible"
+    [void](Initialize-WmtUpdateScanUi -StatusText "Scanning all providers...")
     if ($pbWingetProgress) { $pbWingetProgress.Visibility = "Collapsed"; $pbWingetProgress.Value = 0 }
     if ($lblWingetProgress) { $lblWingetProgress.Visibility = "Collapsed"; $lblWingetProgress.Text = "" }
-    $preserveUpdateResult = [bool]$script:WmtPreserveUpdateResultOnNextScan
-    $script:WmtPreserveUpdateResultOnNextScan = $false
-    Clear-WmtUpdateLastResultUi -Preserve:$preserveUpdateResult
     $script:WmtWindowsUpdateRebootPendingCount = 0
 
     $lstWinget.Items.Clear()
