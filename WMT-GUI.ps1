@@ -7195,6 +7195,26 @@ if ($errorLines.Count -gt 0) { return $errorLines[0] }
 return "The command returned no valid JSON (exit code $($Result.ExitCode))."
 }
 
+function Read-WmtSettingsText {
+# Allow the atomic writer to replace settings.json while a background reader is
+# loading it. File.ReadAllText/Get-Content can hold a share mode that briefly
+# blocks File.Replace, which used to surface as a spurious save failure.
+param([Parameter(Mandatory = $true)][string]$Path)
+
+$stream = [System.IO.File]::Open(
+    $Path,
+    [System.IO.FileMode]::Open,
+    [System.IO.FileAccess]::Read,
+    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+)
+try {
+    $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
+    try { return $reader.ReadToEnd() }
+    finally { $reader.Dispose() }
+}
+finally { $stream.Dispose() }
+}
+
 # ============================================================================
 # Shared runspace pools
 # Fast UI-support work is isolated from long-running provider/network jobs so
@@ -7221,7 +7241,7 @@ $script:WmtRunspaceSharedHelperNames = @(
     "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess",
     "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath",
     "Get-WmtProviderActionPath", "Start-WmtProviderCommand",
-    "Get-WmtProviderProcessFailureDetail"
+    "Get-WmtProviderProcessFailureDetail", "Read-WmtSettingsText"
 )
 # Other feature tests create runspaces before the pagefile helpers are loaded.
 # Register only functions present in the calling session.
@@ -13110,26 +13130,6 @@ try {
     return "$($fi.Length):$($fi.LastWriteTimeUtc.Ticks)"
 }
 catch { return "<unknown>" }
-}
-
-function Read-WmtSettingsText {
-# Allow the atomic writer to replace settings.json while a background reader is
-# loading it. File.ReadAllText/Get-Content can hold a share mode that briefly
-# blocks File.Replace, which used to surface as a spurious save failure.
-param([Parameter(Mandatory = $true)][string]$Path)
-
-$stream = [System.IO.File]::Open(
-    $Path,
-    [System.IO.FileMode]::Open,
-    [System.IO.FileAccess]::Read,
-    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
-)
-try {
-    $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
-    try { return $reader.ReadToEnd() }
-    finally { $reader.Dispose() }
-}
-finally { $stream.Dispose() }
 }
 
 function Set-WmtSettingsCacheFromPersistedState {

@@ -6129,7 +6129,8 @@ jobs:
               'Resolve-WmtProviderCommandPath',
               'Get-WmtProviderActionPath',
               'Start-WmtProviderCommand',
-              'Get-WmtProviderProcessFailureDetail'
+              'Get-WmtProviderProcessFailureDetail',
+              'Read-WmtSettingsText'
           )
           foreach ($helperName in $requiredPoolHelpers) {
               $helperAst = $ast.Find({
@@ -6193,6 +6194,15 @@ jobs:
           $tableRows = @(ConvertFrom-WmtScoopStatus -Output $tableOutput)
           $providerStatus = New-WmtProviderScanStatus -Provider "scoop" -Success $false -Message "exit code 7"
           $pnpmParsed = ConvertFrom-WmtPnpmOutdatedJson -Output '{"pooled-tool":{"current":"1.0.0","latest":"2.0.0"}}'
+          $settingsReadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-settings-" + [Guid]::NewGuid().ToString("N") + ".json")
+          $settingsReadOk = $false
+          try {
+              [System.IO.File]::WriteAllText($settingsReadPath, '{"Theme":"dark"}', [System.Text.UTF8Encoding]::new($false))
+              $settingsReadOk = ((Read-WmtSettingsText -Path $settingsReadPath) -match '"Theme":"dark"')
+          }
+          finally {
+              try { Remove-Item -LiteralPath $settingsReadPath -Force -ErrorAction SilentlyContinue } catch {}
+          }
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6209,6 +6219,7 @@ jobs:
               PnpmValid = $pnpmParsed.Valid
               PnpmRows = @($pnpmParsed.Rows).Count
               PnpmName = $pnpmParsed.Rows[0].Name
+              SettingsTextOk = $settingsReadOk
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6230,10 +6241,11 @@ jobs:
                   $helperResult[0].ProviderStatusSuccess -or
                   -not $helperResult[0].PnpmValid -or
                   $helperResult[0].PnpmRows -ne 1 -or
-                  $helperResult[0].PnpmName -ne 'pooled-tool') {
+                  $helperResult[0].PnpmName -ne 'pooled-tool' -or
+                  -not $helperResult[0].SettingsTextOk) {
                   throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
               }
-              Write-Host "OK: shared conversion, servicing-state, Scoop-table, pnpm-JSON, and provider-status helpers execute inside the pooled InitialSessionState."
+              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, and provider-status helpers execute inside the pooled InitialSessionState."
           }
           finally {
               try { if ($helperPs) { $helperPs.Dispose() } } catch {}

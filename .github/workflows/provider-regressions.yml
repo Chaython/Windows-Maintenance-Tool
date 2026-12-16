@@ -1689,7 +1689,8 @@ jobs:
                   'Get-WmtEpicEgsInstalledState',
                   'Compare-WmtEpicVersion',
                   'Get-WmtLegendaryEgsInstalledVersion',
-                  'Get-WmtLegendaryEffectiveInstalledVersion'
+                  'Get-WmtLegendaryEffectiveInstalledVersion',
+                  'Read-WmtSettingsText'
               )) {
               Assert-True ($sharedHelperNames.Extent.Text -match [regex]::Escape($registeredHelper)) "The shared runspaces do not register $registeredHelper."
           }
