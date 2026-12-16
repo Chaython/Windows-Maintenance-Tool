@@ -19328,6 +19328,1993 @@ if (-not $child) { return "" }
 return ([string]$child.InnerText).Trim()
 }
 
+# ---------------------------------------------------------------------------
+# Optional Cleaner accelerator
+# ---------------------------------------------------------------------------
+# Opening Cleaner used to build one WPF CheckBox per rule before the dialog
+# appeared. This helper compiles once in the background, reads rule caches into
+# typed objects, parses CleanerML, and builds a filtered row view model for a
+# virtualized ItemsControl. Every call site still has the original PowerShell
+# path as a fallback when runtime compilation is unavailable.
+$script:WmtCleanerAcceleratorSource = @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Management.Automation;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+using System.Windows.Data;
+using System.Windows.Media;
+using System.Windows.Threading;
+using System.Xml;
+using Microsoft.Win32;
+
+namespace Wmt.Cleaner
+{
+    // One cache path entry. Winapp2/Winapp3 use Pattern/Options; CleanerML uses
+    // Command/Search/Regex/Type. A single type keeps cache deserialization fast
+    // and lets both loaders hand the same objects to the cleanup engine.
+    public sealed class CleanerPath
+    {
+        public string Command { get; set; }
+        public string Path { get; set; }
+        public string Search { get; set; }
+        public string Pattern { get; set; }
+        public string Options { get; set; }
+        public string Regex { get; set; }
+        public string WholeRegex { get; set; }
+        public string NRegex { get; set; }
+        public string NWholeRegex { get; set; }
+        public string Type { get; set; }
+
+        public CleanerPath()
+        {
+            Command = String.Empty;
+            Path = String.Empty;
+            Search = String.Empty;
+            Pattern = String.Empty;
+            Options = String.Empty;
+            Regex = String.Empty;
+            WholeRegex = String.Empty;
+            NRegex = String.Empty;
+            NWholeRegex = String.Empty;
+            Type = String.Empty;
+        }
+    }
+
+    public sealed class CleanerProcessAction
+    {
+        public string Command { get; set; }
+        public string Cmd { get; set; }
+        public bool Wait { get; set; }
+
+        public CleanerProcessAction()
+        {
+            Command = "process";
+            Cmd = String.Empty;
+        }
+    }
+
+    public sealed class CleanerRule
+    {
+        public string Name { get; set; }
+        public string ID { get; set; }
+        public string Section { get; set; }
+        public string AppGroup { get; set; }
+        public List<CleanerPath> Paths { get; set; }
+        public List<CleanerProcessAction> ProcessActions { get; set; }
+        public List<string> ProcessNames { get; set; }
+        public List<string> ExcludeKeys { get; set; }
+        public string Desc { get; set; }
+        public bool IsInternal { get; set; }
+        public bool IsCleanerML { get; set; }
+        public bool IsWinapp3 { get; set; }
+        public string Source { get; set; }
+
+        public CleanerRule()
+        {
+            Name = String.Empty;
+            ID = String.Empty;
+            Section = String.Empty;
+            AppGroup = String.Empty;
+            Paths = new List<CleanerPath>();
+            ProcessActions = new List<CleanerProcessAction>();
+            ProcessNames = new List<string>();
+            ExcludeKeys = new List<string>();
+            Desc = String.Empty;
+            Source = String.Empty;
+        }
+    }
+
+    // A single row type for the virtualized list. Kind chooses the visual
+    // template branch; Checked is the persistent selection state.
+    public sealed class CleanerRow : INotifyPropertyChanged
+    {
+        public const string KindSection = "Section";
+        public const string KindGroup = "Group";
+        public const string KindRule = "Rule";
+
+        private bool _checked;
+        private bool _visible;
+
+        public string Kind { get; set; }
+        public string Label { get; set; }
+        public string DisplayLabel { get; set; }
+        public string Key { get; set; }
+        public string Section { get; set; }
+        public string Group { get; set; }
+        public string SearchText { get; set; }
+        public string Desc { get; set; }
+        public string ToolTipText { get; set; }
+        public string Source { get; set; }
+        public bool IsInternal { get; set; }
+        public bool IsWinapp3 { get; set; }
+        public object Rule { get; set; }
+        public Brush Foreground { get; set; }
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked == value) { return; }
+                _checked = value;
+                PropertyChangedEventHandler handler = PropertyChanged;
+                if (handler != null) { handler(this, new PropertyChangedEventArgs("Checked")); }
+            }
+        }
+
+        public bool IsVisible
+        {
+            get { return _visible; }
+            set { _visible = value; }
+        }
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        public CleanerRow()
+        {
+            Kind = KindRule;
+            Label = String.Empty;
+            DisplayLabel = String.Empty;
+            Key = String.Empty;
+            Section = String.Empty;
+            Group = String.Empty;
+            SearchText = String.Empty;
+            Desc = String.Empty;
+            ToolTipText = null;
+            Source = String.Empty;
+            _visible = true;
+            Checked = false;
+        }
+    }
+
+    public sealed class CleanerViewModel
+    {
+        private static readonly Regex WhitespacePattern = new Regex("\\s+", RegexOptions.Compiled);
+        private static readonly Regex NonIdPattern = new Regex("[^a-zA-Z0-9_]", RegexOptions.Compiled);
+        private static readonly Regex ThumbnailsKeyPattern = new Regex("^(Google Chrome|Chrome)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static bool EqualsIgnoreCase(string left, string right)
+        {
+            return String.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private readonly Dispatcher _dispatcher;
+        private readonly ObservableCollection<CleanerRow> _rows;
+        private readonly List<CleanerRow> _ruleRows;
+        private readonly Dictionary<string, List<CleanerRow>> _sectionRules;
+        private readonly ListCollectionView _view;
+        private readonly Brush _textPrimary;
+        private readonly Brush _textSecondary;
+        private readonly Brush _accent;
+        private readonly Brush _warning;
+        private readonly Dictionary<string, int> _sectionOrder;
+        private readonly Dictionary<string, int> _groupOrder;
+
+        private string _query;
+        private bool _showEnabled;
+        private bool _suspendChecked;
+        private bool _refreshPending;
+        private bool _detached;
+
+        public ICollectionView View { get { return _view; } }
+        public ObservableCollection<CleanerRow> Rows { get { return _rows; } }
+
+        public CleanerViewModel(Dispatcher dispatcher, object[] rules, IDictionary savedStates,
+            Brush textPrimary, Brush textSecondary, Brush accent, Brush warning)
+        {
+            _dispatcher = dispatcher;
+            _textPrimary = textPrimary;
+            _textSecondary = textSecondary;
+            _accent = accent;
+            _warning = warning;
+            _query = String.Empty;
+            _showEnabled = false;
+            _rows = new ObservableCollection<CleanerRow>();
+            _ruleRows = new List<CleanerRow>();
+            _sectionRules = new Dictionary<string, List<CleanerRow>>(StringComparer.OrdinalIgnoreCase);
+            _sectionOrder = BuildSectionOrder();
+            _groupOrder = BuildGroupOrder();
+
+            List<PreparedRule> prepared = new List<PreparedRule>();
+            if (rules != null)
+            {
+                for (int i = 0; i < rules.Length; i++)
+                {
+                    PreparedRule item = PrepareRule(rules[i], savedStates, i);
+                    if (item != null) { prepared.Add(item); }
+                }
+            }
+            prepared.Sort(ComparePrepared);
+
+            BuildRows(prepared);
+
+            _view = CollectionViewSource.GetDefaultView(_rows) as ListCollectionView;
+            if (_view == null) { _view = new ListCollectionView(_rows); }
+            _view.Filter = FilterRow;
+            foreach (CleanerRow row in _rows)
+            {
+                if (row.Kind == CleanerRow.KindRule)
+                {
+                    row.PropertyChanged += OnRowPropertyChanged;
+                }
+            }
+        }
+
+        public void SetFilter(string query, bool showEnabled)
+        {
+            _query = (query == null ? String.Empty : query).ToLowerInvariant();
+            _showEnabled = showEnabled;
+            ApplyVisibility();
+            try { _view.Refresh(); } catch { }
+        }
+
+        public void SetSectionChecked(string section, bool value, bool visibleOnly)
+        {
+            if (String.IsNullOrEmpty(section)) { return; }
+            List<CleanerRow> rows;
+            if (!_sectionRules.TryGetValue(section, out rows)) { return; }
+
+            _suspendChecked = true;
+            try
+            {
+                foreach (CleanerRow row in rows)
+                {
+                    if (!visibleOnly || row.IsVisible) { row.Checked = value; }
+                }
+            }
+            finally { _suspendChecked = false; }
+
+            if (_showEnabled) { SetFilter(_query, true); }
+        }
+
+        public Dictionary<string, bool> GetCheckedMap()
+        {
+            Dictionary<string, bool> map = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (CleanerRow row in _ruleRows)
+            {
+                map[row.Key] = row.Checked;
+            }
+            return map;
+        }
+
+        public List<object> GetSelectedRules(bool visibleOnly)
+        {
+            List<object> selected = new List<object>();
+            foreach (CleanerRow row in _ruleRows)
+            {
+                if (row.Checked && (!visibleOnly || row.IsVisible)) { selected.Add(row.Rule); }
+            }
+            return selected;
+        }
+
+        public void Detach()
+        {
+            _detached = true;
+            foreach (CleanerRow row in _rows) { row.PropertyChanged -= OnRowPropertyChanged; }
+        }
+
+        private void OnRowPropertyChanged(object sender, PropertyChangedEventArgs e)
+        {
+            if (_detached || _suspendChecked || !_showEnabled) { return; }
+            if (e.PropertyName != "Checked") { return; }
+            CleanerRow row = sender as CleanerRow;
+            if (row == null || row.Kind != CleanerRow.KindRule) { return; }
+            if (_refreshPending) { return; }
+            _refreshPending = true;
+            try
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                {
+                    _refreshPending = false;
+                    if (!_detached) { SetFilter(_query, _showEnabled); }
+                }));
+            }
+            catch { _refreshPending = false; }
+        }
+
+        private bool FilterRow(object item)
+        {
+            CleanerRow row = item as CleanerRow;
+            return row != null && row.IsVisible;
+        }
+
+        private void ApplyVisibility()
+        {
+            bool queryActive = _query.Length > 0;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                CleanerRow row = _rows[i];
+                if (row.Kind == CleanerRow.KindRule)
+                {
+                    bool searchMatch = !queryActive || row.SearchText.IndexOf(_query, StringComparison.Ordinal) >= 0;
+                    row.IsVisible = searchMatch && (!_showEnabled || row.Checked);
+                }
+                else
+                {
+                    row.IsVisible = false;
+                }
+            }
+
+            int index = 0;
+            while (index < _rows.Count)
+            {
+                CleanerRow sectionRow = _rows[index];
+                if (sectionRow.Kind != CleanerRow.KindSection)
+                {
+                    index++;
+                    continue;
+                }
+
+                int sectionEnd = index + 1;
+                while (sectionEnd < _rows.Count && _rows[sectionEnd].Kind != CleanerRow.KindSection) { sectionEnd++; }
+
+                bool sectionVisible = false;
+                int cursor = index + 1;
+                while (cursor < sectionEnd)
+                {
+                    CleanerRow groupRow = _rows[cursor];
+                    if (groupRow.Kind != CleanerRow.KindGroup) { cursor++; continue; }
+
+                    int groupEnd = cursor + 1;
+                    while (groupEnd < sectionEnd && _rows[groupEnd].Kind == CleanerRow.KindRule) { groupEnd++; }
+
+                    bool groupVisible = false;
+                    for (int j = cursor + 1; j < groupEnd; j++)
+                    {
+                        if (_rows[j].IsVisible) { groupVisible = true; break; }
+                    }
+                    groupRow.IsVisible = groupVisible;
+                    if (groupVisible) { sectionVisible = true; }
+                    cursor = groupEnd;
+                }
+
+                sectionRow.IsVisible = sectionVisible;
+                index = sectionEnd;
+            }
+        }
+
+        private void BuildRows(List<PreparedRule> prepared)
+        {
+            CleanerRow sectionRow = null;
+            CleanerRow groupRow = null;
+            List<CleanerRow> sectionRuleRows = null;
+            string currentSection = null;
+            string currentGroup = null;
+
+            foreach (PreparedRule item in prepared)
+            {
+                if (sectionRow == null || !String.Equals(currentSection, item.Section, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (sectionRow != null)
+                    {
+                        sectionRow.Checked = AllChecked(sectionRuleRows);
+                    }
+                    currentSection = item.Section;
+                    currentGroup = null;
+                    sectionRow = new CleanerRow();
+                    sectionRow.Kind = CleanerRow.KindSection;
+                    sectionRow.Label = item.Section;
+                    sectionRow.Section = item.Section;
+                    sectionRow.Source = String.Empty;
+                    sectionRow.Foreground = _accent;
+                    sectionRuleRows = new List<CleanerRow>();
+                    _rows.Add(sectionRow);
+                    _sectionRules[item.Section] = sectionRuleRows;
+                }
+
+                if (groupRow == null || !String.Equals(currentGroup, item.Group, StringComparison.OrdinalIgnoreCase))
+                {
+                    currentGroup = item.Group;
+                    groupRow = new CleanerRow();
+                    groupRow.Kind = CleanerRow.KindGroup;
+                    groupRow.Label = item.Group;
+                    groupRow.Section = item.Section;
+                    groupRow.Group = item.Group;
+                    groupRow.Foreground = _textSecondary;
+                    _rows.Add(groupRow);
+                }
+
+                CleanerRow ruleRow = new CleanerRow();
+                ruleRow.Kind = CleanerRow.KindRule;
+                ruleRow.Label = item.DisplayName;
+                ruleRow.DisplayLabel = item.DisplayLabel;
+                ruleRow.Key = item.Key;
+                ruleRow.Section = item.Section;
+                ruleRow.Group = item.Group;
+                ruleRow.SearchText = item.SearchText;
+                ruleRow.Desc = item.Desc;
+                ruleRow.ToolTipText = String.IsNullOrEmpty(item.Desc) ? null : item.Desc;
+                ruleRow.Source = item.Source;
+                ruleRow.IsInternal = item.IsInternal;
+                ruleRow.IsWinapp3 = item.IsWinapp3;
+                ruleRow.Rule = item.Rule;
+                ruleRow.Foreground = item.IsInternal ? _textPrimary : (item.IsWinapp3 ? _warning : _accent);
+                ruleRow.Checked = item.Checked;
+                _rows.Add(ruleRow);
+                _ruleRows.Add(ruleRow);
+                sectionRuleRows.Add(ruleRow);
+            }
+
+            if (sectionRow != null) { sectionRow.Checked = AllChecked(sectionRuleRows); }
+        }
+
+        private static bool AllChecked(List<CleanerRow> rows)
+        {
+            if (rows == null || rows.Count == 0) { return false; }
+            foreach (CleanerRow row in rows) { if (!row.Checked) { return false; } }
+            return true;
+        }
+
+        private PreparedRule PrepareRule(object rule, IDictionary savedStates, int index)
+        {
+            if (rule == null) { return null; }
+
+            string name = GetString(rule, "Name");
+            string id = GetString(rule, "ID");
+            string key = GetString(rule, "Key");
+            if (String.IsNullOrEmpty(key)) { key = id; }
+
+            bool isInternal = GetBool(rule, "IsInternal", false);
+            bool isWinapp3 = GetBool(rule, "IsWinapp3", false);
+            bool isCleanerMl = GetBool(rule, "IsCleanerML", false);
+            string appGroup = GetString(rule, "AppGroup");
+            string section = GetString(rule, "Section");
+            string desc = GetString(rule, "Desc");
+
+            string normalizedName = NormalizeCleanerName(name);
+            string group = GetDisplayGroup(rule, normalizedName, appGroup, isInternal);
+            string displaySection = GetDisplaySection(rule, group, normalizedName, section, isInternal);
+            string displayName = GetDisplayName(rule, group, normalizedName, key, isInternal);
+            string displayLabel;
+            string source;
+            if (isInternal)
+            {
+                displayLabel = displayName;
+                source = "Internal";
+            }
+            else if (isWinapp3)
+            {
+                displayLabel = displayName + " (winapp3.ini)";
+                source = "Winapp3";
+            }
+            else if (isCleanerMl)
+            {
+                displayLabel = displayName + " (CleanerML)";
+                source = "CleanerML";
+            }
+            else
+            {
+                displayLabel = displayName + " (winapp2.ini)";
+                source = "Winapp2";
+            }
+
+            bool checkedValue;
+            if (TryGetState(savedStates, key, out checkedValue)) { }
+            else if (HasProperty(rule, "DefaultChecked")) { checkedValue = GetBool(rule, "DefaultChecked", false); }
+            else { checkedValue = isInternal; }
+
+            PreparedRule item = new PreparedRule();
+            item.Rule = isInternal ? (object)key : rule;
+            item.Key = key;
+            item.Section = displaySection;
+            item.SectionOrder = GetSectionOrder(displaySection);
+            item.Group = group;
+            item.GroupOrder = GetGroupOrder(displaySection, group);
+            item.InternalOrder = isInternal ? 0 : 1;
+            item.DisplayName = displayName;
+            item.DisplayLabel = displayLabel;
+            item.SearchText = BuildSearchText(rule, key, displayLabel, displayName, group, desc, appGroup, section, isInternal);
+            item.Desc = desc;
+            item.Source = source;
+            item.IsInternal = isInternal;
+            item.IsWinapp3 = isWinapp3;
+            item.Checked = checkedValue;
+            item.Index = index;
+            return item;
+        }
+
+        private static int ComparePrepared(PreparedRule left, PreparedRule right)
+        {
+            int result = left.SectionOrder.CompareTo(right.SectionOrder);
+            if (result != 0) { return result; }
+            result = StringComparer.CurrentCultureIgnoreCase.Compare(left.Section, right.Section);
+            if (result != 0) { return result; }
+            result = left.GroupOrder.CompareTo(right.GroupOrder);
+            if (result != 0) { return result; }
+            result = StringComparer.CurrentCultureIgnoreCase.Compare(left.Group, right.Group);
+            if (result != 0) { return result; }
+            result = left.InternalOrder.CompareTo(right.InternalOrder);
+            if (result != 0) { return result; }
+            result = StringComparer.CurrentCultureIgnoreCase.Compare(left.DisplayName, right.DisplayName);
+            if (result != 0) { return result; }
+            return left.Index.CompareTo(right.Index);
+        }
+
+        private static string BuildSearchText(object rule, string key, string displayLabel, string displayName,
+            string group, string desc, string appGroup, string section, bool isInternal)
+        {
+            List<string> parts = new List<string>();
+            AddSearchPart(parts, displayLabel);
+            AddSearchPart(parts, displayName);
+            AddSearchPart(parts, group);
+            AddSearchPart(parts, key);
+            AddSearchPart(parts, GetString(rule, "Name"));
+            AddSearchPart(parts, desc);
+            AddSearchPart(parts, appGroup);
+            AddSearchPart(parts, section);
+
+            if (EqualsIgnoreCase(key, "Thumbnails"))
+            {
+                AddSearchPart(parts, "thumbs");
+                AddSearchPart(parts, "thumbcache");
+                AddSearchPart(parts, "thumbcache_*.db");
+                AddSearchPart(parts, "thumbs.db");
+            }
+            else if (EqualsIgnoreCase(key, "ThumbsDb"))
+            {
+                AddSearchPart(parts, "thumbs");
+                AddSearchPart(parts, "thumbnail");
+                AddSearchPart(parts, "thumbs.db");
+                AddSearchPart(parts, "deep scan");
+            }
+            else if (EqualsIgnoreCase(key, "WmtLogs"))
+            {
+                AddSearchPart(parts, "installer logs");
+                AddSearchPart(parts, "package logs");
+                AddSearchPart(parts, "crash log");
+                AddSearchPart(parts, "theme log");
+                AddSearchPart(parts, "ssd log");
+                AddSearchPart(parts, "wmt");
+            }
+            else if (EqualsIgnoreCase(key, "WmtRegistryBackups"))
+            {
+                AddSearchPart(parts, "registry files");
+                AddSearchPart(parts, "reg files");
+                AddSearchPart(parts, "registry backups");
+                AddSearchPart(parts, "wmt");
+            }
+            else if (!isInternal)
+            {
+                IEnumerable paths = GetValue(rule, "Paths") as IEnumerable;
+                if (paths != null)
+                {
+                    foreach (object pathRule in paths)
+                    {
+                        if (pathRule == null) { continue; }
+                        AddSearchPart(parts, GetString(pathRule, "Path"));
+                        AddSearchPart(parts, GetString(pathRule, "Pattern"));
+                    }
+                }
+            }
+
+            string text = String.Join(" ", parts.ToArray());
+            return text.ToLowerInvariant();
+        }
+
+        private static void AddSearchPart(List<string> parts, string value)
+        {
+            if (!String.IsNullOrWhiteSpace(value)) { parts.Add(value); }
+        }
+
+        private static string NormalizeCleanerName(string name)
+        {
+            string value = (name == null ? String.Empty : name).Trim().Trim(' ', '*');
+            value = WhitespacePattern.Replace(value, " ");
+            if (EqualsIgnoreCase(value, ".Thumbnails")) { return "Thumbnail / Thumbs Cache"; }
+            return value;
+        }
+
+        private static string GetDisplayGroup(object item, string normalizedName, string rawGroup, bool isInternal)
+        {
+            string group = (rawGroup == null ? String.Empty : rawGroup.Trim());
+            string name = String.IsNullOrEmpty(normalizedName) ? NormalizeCleanerName(GetString(item, "Name")) : normalizedName;
+            if (isInternal)
+            {
+                if (!String.IsNullOrWhiteSpace(group)) { return group; }
+                return "Windows";
+            }
+
+            if (Regex.IsMatch(name, "^(Google Chrome|Chrome)\\b", RegexOptions.IgnoreCase)) { return "Google Chrome"; }
+            if (Regex.IsMatch(name, "^(Microsoft Edge|Edge)\\b", RegexOptions.IgnoreCase)) { return "Microsoft Edge"; }
+            if (Regex.IsMatch(name, "^(Mozilla Firefox|Firefox)\\b", RegexOptions.IgnoreCase)) { return "Mozilla Firefox"; }
+            if (Regex.IsMatch(name, "^Brave\\b", RegexOptions.IgnoreCase)) { return "Brave"; }
+            if (Regex.IsMatch(name, "^Opera\\b", RegexOptions.IgnoreCase)) { return "Opera"; }
+            if (Regex.IsMatch(name, "^SeaMonkey\\b", RegexOptions.IgnoreCase)) { return "SeaMonkey"; }
+            if (Regex.IsMatch(name, "^Vivaldi\\b", RegexOptions.IgnoreCase)) { return "Vivaldi"; }
+            if (Regex.IsMatch(name, "^Waterfox\\b", RegexOptions.IgnoreCase)) { return "Waterfox"; }
+            if (Regex.IsMatch(name, "^Pale Moon\\b", RegexOptions.IgnoreCase)) { return "Pale Moon"; }
+            if (Regex.IsMatch(name, "^Iridium\\b", RegexOptions.IgnoreCase)) { return "Iridium"; }
+            if (Regex.IsMatch(name, "^Comodo IceDragon\\b", RegexOptions.IgnoreCase)) { return "Comodo IceDragon"; }
+            if (Regex.IsMatch(name, "^Microsoft\\s+Office\\b|^Office\\b", RegexOptions.IgnoreCase)) { return "Microsoft Office"; }
+            if (Regex.IsMatch(name, "^Microsoft\\s+Outlook\\b|^Outlook\\b|Thunderbird", RegexOptions.IgnoreCase)) { return "Microsoft Outlook"; }
+            if (Regex.IsMatch(name, "^Microsoft\\s+PowerToys\\b|^PowerToys\\b", RegexOptions.IgnoreCase)) { return "Microsoft PowerToys"; }
+            if (Regex.IsMatch(name, "^Adobe\\b|Flash Player", RegexOptions.IgnoreCase)) { return "Adobe"; }
+            if (Regex.IsMatch(name, "^Steam\\b", RegexOptions.IgnoreCase)) { return "Steam"; }
+            if (Regex.IsMatch(name, "^Epic Games\\b|^Epic\\b|Fortnite", RegexOptions.IgnoreCase)) { return "Epic Games"; }
+            if (Regex.IsMatch(name, "^Xbox\\b|Minecraft|Roblox", RegexOptions.IgnoreCase)) { return "Xbox"; }
+            if (Regex.IsMatch(name, "^Discord\\b", RegexOptions.IgnoreCase)) { return "Discord"; }
+            if (Regex.IsMatch(name, "^Spotify\\b", RegexOptions.IgnoreCase)) { return "Spotify"; }
+            if (Regex.IsMatch(name, "^Telegram\\b", RegexOptions.IgnoreCase)) { return "Telegram"; }
+            if (Regex.IsMatch(name, "^Skype\\b", RegexOptions.IgnoreCase)) { return "Skype"; }
+            if (Regex.IsMatch(name, "^Trillian\\b", RegexOptions.IgnoreCase)) { return "Trillian"; }
+            if (Regex.IsMatch(name, "^iTunes\\b", RegexOptions.IgnoreCase)) { return "iTunes"; }
+            if (Regex.IsMatch(name, "^VLC\\b|^VLC media player\\b", RegexOptions.IgnoreCase)) { return "VLC"; }
+            if (Regex.IsMatch(name, "^HandBrake\\b", RegexOptions.IgnoreCase)) { return "HandBrake"; }
+            if (Regex.IsMatch(name, "^Notepad\\+\\+\\b", RegexOptions.IgnoreCase)) { return "Notepad++"; }
+            if (Regex.IsMatch(name, "^Visual Studio\\b", RegexOptions.IgnoreCase)) { return "Visual Studio"; }
+            if (Regex.IsMatch(name, "^SourceTree\\b", RegexOptions.IgnoreCase)) { return "SourceTree"; }
+            if (Regex.IsMatch(name, "^Calibre\\b", RegexOptions.IgnoreCase)) { return "Calibre"; }
+            if (Regex.IsMatch(name, "^PotPlayer\\b", RegexOptions.IgnoreCase)) { return "PotPlayer"; }
+            if (Regex.IsMatch(name, "^foobar2000\\b|^foobar\\b", RegexOptions.IgnoreCase)) { return "foobar2000"; }
+            if (Regex.IsMatch(name, "^NVIDIA\\b", RegexOptions.IgnoreCase)) { return "NVIDIA"; }
+            if (Regex.IsMatch(name, "^AMD\\b", RegexOptions.IgnoreCase)) { return "AMD"; }
+            if (Regex.IsMatch(name, "^Windows Update\\b", RegexOptions.IgnoreCase)) { return "Windows Update"; }
+            if (Regex.IsMatch(name, "^Windows Logs\\b|Event Logs|Event Viewer|Error Reporting", RegexOptions.IgnoreCase)) { return "Windows Logs"; }
+            if (Regex.IsMatch(name, "^Windows\\b|^Microsoft Store\\b|^Microsoft\\s+Windows\\b", RegexOptions.IgnoreCase)) { return "Windows"; }
+            if (Regex.IsMatch(name, "^Tor\\b", RegexOptions.IgnoreCase)) { return "Tor"; }
+            if (Regex.IsMatch(name, "^Heroes of the Storm\\b|HotS\\b", RegexOptions.IgnoreCase)) { return "Heroes of the Storm"; }
+
+            if (!String.IsNullOrWhiteSpace(group) && !EqualsIgnoreCase(group, "General"))
+            {
+                if (EqualsIgnoreCase(group, "Epic")) { return "Epic Games"; }
+                return group;
+            }
+            return "Other Apps";
+        }
+
+        private static string GetDisplaySection(object item, string group, string normalizedName, string rawSection, bool isInternal)
+        {
+            string section = (rawSection == null ? String.Empty : rawSection.Trim());
+            string name = String.IsNullOrEmpty(normalizedName) ? NormalizeCleanerName(GetString(item, "Name")) : normalizedName;
+            if (isInternal)
+            {
+                if (!String.IsNullOrWhiteSpace(section)) { return section; }
+                return "System";
+            }
+
+            if (IsBrowserGroup(group)) { return "Browsers / Internet"; }
+            if (EqualsIgnoreCase(group, "Discord") || EqualsIgnoreCase(group, "Spotify") || EqualsIgnoreCase(group, "Trillian") || EqualsIgnoreCase(group, "Telegram") || EqualsIgnoreCase(group, "Skype")) { return "Internet & Chat"; }
+            if (EqualsIgnoreCase(group, "Steam") || EqualsIgnoreCase(group, "Epic Games") || EqualsIgnoreCase(group, "Xbox") || EqualsIgnoreCase(section, "Games")) { return "Games"; }
+            if (EqualsIgnoreCase(group, "Microsoft Office") || EqualsIgnoreCase(group, "Microsoft Outlook") || EqualsIgnoreCase(group, "Microsoft PowerToys") || EqualsIgnoreCase(group, "Adobe") ||
+                EqualsIgnoreCase(group, "Visual Studio") || EqualsIgnoreCase(group, "SourceTree") || EqualsIgnoreCase(group, "Notepad++") || EqualsIgnoreCase(group, "NetBeans IDE") ||
+                EqualsIgnoreCase(group, "Calibre") || EqualsIgnoreCase(group, "VLC") || EqualsIgnoreCase(group, "HandBrake")) { return "Productivity"; }
+            if (EqualsIgnoreCase(section, "System") || EqualsIgnoreCase(section, "Browsers / Internet") || EqualsIgnoreCase(section, "Productivity") ||
+                EqualsIgnoreCase(section, "Internet & Chat") || EqualsIgnoreCase(section, "Games") || EqualsIgnoreCase(section, "Applications")) { return section; }
+            if (Regex.IsMatch(name, "\\b(Outlook|Office|PowerToys|Adobe|Notepad\\+\\+|Visual Studio|SourceTree|NetBeans|Calibre|VLC|HandBrake|Audacity)\\b", RegexOptions.IgnoreCase)) { return "Productivity"; }
+            if (Regex.IsMatch(name, "\\b(Chrome|Edge|Firefox|Brave|Opera|SeaMonkey|Browser|Vivaldi|Waterfox|Pale Moon|Iridium)\\b", RegexOptions.IgnoreCase)) { return "Browsers / Internet"; }
+            if (Regex.IsMatch(name, "\\b(Discord|Spotify|Slack|Telegram|WhatsApp|Signal|Zoom|Trillian|Skype|ooVoo|FileZilla|Thunderbird)\\b", RegexOptions.IgnoreCase)) { return "Internet & Chat"; }
+            if (Regex.IsMatch(name, "\\b(Steam|Epic Games|Fortnite|Xbox|Minecraft|Roblox|Heroes of the Storm)\\b", RegexOptions.IgnoreCase)) { return "Games"; }
+            if (Regex.IsMatch(name, "\\b(Deep scan|Windows Update|Windows Defender|Recycle Bin|Windows Media Player|Tor|VPN|VirtualBox|Chocolatey|dotnet)\\b", RegexOptions.IgnoreCase)) { return "System"; }
+            return "Applications";
+        }
+
+        private static bool IsBrowserGroup(string group)
+        {
+            return EqualsIgnoreCase(group, "Google Chrome") || EqualsIgnoreCase(group, "Microsoft Edge") || EqualsIgnoreCase(group, "Mozilla Firefox") ||
+                EqualsIgnoreCase(group, "Brave") || EqualsIgnoreCase(group, "Opera") || EqualsIgnoreCase(group, "SeaMonkey") || EqualsIgnoreCase(group, "Vivaldi") ||
+                EqualsIgnoreCase(group, "Waterfox") || EqualsIgnoreCase(group, "Pale Moon") || EqualsIgnoreCase(group, "Iridium") || EqualsIgnoreCase(group, "Comodo IceDragon");
+        }
+
+        private static string GetDisplayName(object item, string group, string normalizedName, string key, bool isInternal)
+        {
+            if (EqualsIgnoreCase(key, "Thumbnails")) { return "Thumbnail / Thumbs Cache"; }
+            string name = String.IsNullOrEmpty(normalizedName) ? NormalizeCleanerName(GetString(item, "Name")) : normalizedName;
+            if (!isInternal && !String.IsNullOrEmpty(group) && !EqualsIgnoreCase(group, "Other Apps"))
+            {
+                name = Regex.Replace(name, "^" + Regex.Escape(group) + "\\s*[-:]?\\s*", String.Empty, RegexOptions.IgnoreCase).Trim();
+            }
+            if (String.IsNullOrWhiteSpace(name)) { return "General Cleanup"; }
+            return name;
+        }
+
+        private static Dictionary<string, int> BuildSectionOrder()
+        {
+            Dictionary<string, int> map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            map["System"] = 0;
+            map["Browsers / Internet"] = 1;
+            map["Productivity"] = 2;
+            map["Internet & Chat"] = 3;
+            map["Games"] = 4;
+            map["Applications"] = 5;
+            return map;
+        }
+
+        private static Dictionary<string, int> BuildGroupOrder()
+        {
+            Dictionary<string, int> map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            map["System|Windows"] = 0;
+            map["System|Explorer"] = 1;
+            map["System|Windows Update"] = 2;
+            map["System|Windows Logs"] = 3;
+            map["System|WMT"] = 4;
+            map["Browsers / Internet|Google Chrome"] = 0;
+            map["Browsers / Internet|Microsoft Edge"] = 1;
+            map["Browsers / Internet|Mozilla Firefox"] = 2;
+            map["Browsers / Internet|Brave"] = 3;
+            map["Browsers / Internet|Opera"] = 4;
+            map["Productivity|Microsoft Office"] = 0;
+            map["Productivity|Microsoft Outlook"] = 1;
+            map["Productivity|Microsoft PowerToys"] = 2;
+            map["Productivity|Adobe"] = 3;
+            map["Internet & Chat|Discord"] = 0;
+            map["Internet & Chat|Spotify"] = 1;
+            map["Games|Steam"] = 0;
+            map["Games|Epic Games"] = 1;
+            map["Games|Xbox"] = 2;
+            return map;
+        }
+
+        private int GetSectionOrder(string section)
+        {
+            int order;
+            return _sectionOrder.TryGetValue(section, out order) ? order : 99;
+        }
+
+        private int GetGroupOrder(string section, string group)
+        {
+            int order;
+            return _groupOrder.TryGetValue(section + "|" + group, out order) ? order : 50;
+        }
+
+        private static bool TryGetState(IDictionary states, string key, out bool value)
+        {
+            value = false;
+            if (states == null) { return false; }
+            try
+            {
+                if (!states.Contains(key)) { return false; }
+                object raw = states[key];
+                if (raw == null) { return false; }
+                value = Convert.ToBoolean(raw, CultureInfo.InvariantCulture);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static bool HasProperty(object target, string name)
+        {
+            if (target == null) { return false; }
+            try
+            {
+                PSObject ps = PSObject.AsPSObject(target);
+                return ps.Properties[name] != null;
+            }
+            catch { return false; }
+        }
+
+        internal static object GetValue(object target, string name)
+        {
+            if (target == null) { return null; }
+
+            // Hashtables are used by the PowerShell winapp2.ini parser for path
+            // entries. Read dictionary keys before falling back to CLR/PSObject
+            // properties so search text and evidence checks see those fields.
+            object dictionaryTarget = target;
+            PSObject targetWrapper = target as PSObject;
+            if (targetWrapper != null && targetWrapper.BaseObject != null) { dictionaryTarget = targetWrapper.BaseObject; }
+            try
+            {
+                IDictionary dictionary = dictionaryTarget as IDictionary;
+                if (dictionary != null && dictionary.Contains(name)) { return dictionary[name]; }
+            }
+            catch { }
+
+            try
+            {
+                PSObject ps = PSObject.AsPSObject(target);
+                PSPropertyInfo property = ps.Properties[name];
+                if (property == null) { return null; }
+                object value = property.Value;
+                // PowerShell wraps values stored on PSCustomObjects in PSObject.
+                // Unwrap once so collection casts and dictionary lookups work.
+                PSObject wrappedValue = value as PSObject;
+                if (wrappedValue != null && wrappedValue.BaseObject != null) { value = wrappedValue.BaseObject; }
+                return value;
+            }
+            catch { return null; }
+        }
+
+        internal static string GetString(object target, string name)
+        {
+            object value = GetValue(target, name);
+            if (value == null) { return String.Empty; }
+            try { return Convert.ToString(value, CultureInfo.CurrentCulture); }
+            catch { return String.Empty; }
+        }
+
+        internal static bool GetBool(object target, string name, bool fallback)
+        {
+            object value = GetValue(target, name);
+            if (value == null) { return fallback; }
+            try { return Convert.ToBoolean(value, CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+
+        private sealed class PreparedRule
+        {
+            public object Rule;
+            public string Key;
+            public string Section;
+            public int SectionOrder;
+            public string Group;
+            public int GroupOrder;
+            public int InternalOrder;
+            public string DisplayName;
+            public string DisplayLabel;
+            public string SearchText;
+            public string Desc;
+            public string Source;
+            public bool IsInternal;
+            public bool IsWinapp3;
+            public bool Checked;
+            public int Index;
+        }
+    }
+
+    public static class Api
+    {
+        private static readonly Regex UnixRootPattern = new Regex("^[\\\\/](bin|boot|dev|etc|home|lib|media|mnt|opt|proc|root|run|sbin|srv|sys|tmp|usr|var)([\\\\/]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex WindowsSectionPattern = new Regex("\\bwindows\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionBrowserPattern = new Regex("\\b(Chrome|Chromium|Edge|Firefox|Brave|Opera|Internet Explorer|SeaMonkey|Waterfox|LibreWolf|Vivaldi|Zen|Iridium|Pale Moon|Comodo IceDragon|Midori|Abrowser|IceCat)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionChatPattern = new Regex("\\b(Discord|Pidgin|Skype|Telegram|Signal|HexChat|Thunderbird|FileZilla|Trillian|ooVoo|Yahoo Messenger|Jitsi|Empathy)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionProductivityPattern = new Regex("\\b(Office|LibreOffice|Adobe|GIMP|Paint|Audacity|HandBrake|VLC|Java|Claude|Notepad\\+\\+|SourceTree|Visual Studio|NetBeans|Infranview|XnView|IrfanView|Calibre|Inkscape|Blender|Krita|OBS|Shotcut|Openshot)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionSystemPattern = new Regex("\\b(Deep scan|System|Windows|Explorer|Thumbnails|Localizations|Recycle Bin|Windows Defender|Windows Update|Windows Media Player|Logs|Cache|Temporary|Memory Dump|Error Reporting)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionGamesPattern = new Regex("\\b(Game|Steam|Epic Games|Minecraft|Roblox|Nexuiz|Warzone|Poker|Heroes of the Storm|Simutrans|World of Goo|Xonotic|Hedgewars|Voxelands|Wesnoth|Minetest|XMoto|Hots)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionMusicPattern = new Regex("\\b(Spotify|iTunes|foobar|Music|Amarok|Clementine|Rhythmbox|QuickTime)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionPrivacyPattern = new Regex("\\b(Tor|I2P|Vpn|VPN|Virt-manager)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionVirtualizationPattern = new Regex("\\b(VirtualBox|Virtual Machine|QEMU|Wine|PlayOnLinux|VirtualDub)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionDevPattern = new Regex("\\b(Chocolatey|npm|pip|Ruby|Composer|dotnet|Python|MySQL)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SectionArchivePattern = new Regex("\\b(7-Zip|7zip|WinRAR|PeaZip|StuffIt)\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex VariableTokenPattern = new Regex("\\$\\$([A-Za-z0-9_\\-]+)\\$\\$", RegexOptions.Compiled);
+        private static readonly Regex WildcardCharsPattern = new Regex("[\\*\\?\\[]", RegexOptions.Compiled);
+
+        private static bool EqualsIgnoreCase(string left, string right)
+        {
+            return String.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ---- cache reads -------------------------------------------------
+
+        public static string ReadAllTextShared(string path)
+        {
+            if (String.IsNullOrEmpty(path)) { return null; }
+            FileStream stream = null;
+            StreamReader reader = null;
+            try
+            {
+                stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                reader = new StreamReader(stream, Encoding.UTF8, true);
+                return reader.ReadToEnd();
+            }
+            finally
+            {
+                if (reader != null) { reader.Dispose(); }
+                if (stream != null) { stream.Dispose(); }
+            }
+        }
+
+        public static CleanerRule[] ReadRules(string path)
+        {
+            string json;
+            try { json = ReadAllTextShared(path); }
+            catch { return null; }
+            if (String.IsNullOrWhiteSpace(json)) { return null; }
+
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = Int32.MaxValue;
+                CleanerRule[] rules = serializer.Deserialize<CleanerRule[]>(json);
+                if (rules != null) { return rules; }
+            }
+            catch { }
+
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = Int32.MaxValue;
+                CleanerRule single = serializer.Deserialize<CleanerRule>(json);
+                if (single != null) { return new CleanerRule[] { single }; }
+            }
+            catch { }
+
+            return null;
+        }
+
+        // ---- evidence ----------------------------------------------------
+
+        public static object[] FilterUsableRules(object rules)
+        {
+            List<object> kept = new List<object>();
+            if (rules == null) { return kept.ToArray(); }
+            IEnumerable items;
+            if (rules is IEnumerable && !(rules is string)) { items = (IEnumerable)rules; }
+            else { items = new object[] { rules }; }
+            foreach (object rule in items)
+            {
+                if (rule != null && RuleHasEvidence(rule)) { kept.Add(rule); }
+            }
+            return kept.ToArray();
+        }
+
+        public static bool RuleHasEvidence(object rule)
+        {
+            if (rule == null) { return false; }
+
+            CleanerRule typedRule = rule as CleanerRule;
+            if (typedRule != null)
+            {
+                bool typedActions = typedRule.ProcessActions != null && typedRule.ProcessActions.Count > 0;
+                if (typedRule.Paths != null)
+                {
+                    foreach (CleanerPath typedPath in typedRule.Paths)
+                    {
+                        if (typedPath == null) { continue; }
+                        if (PathRuleHasEvidence(typedPath.Command, typedPath.Path, typedPath.Search)) { return true; }
+                    }
+                }
+                return typedActions;
+            }
+
+            bool hasProcessActions = false;
+            object rawActions = CleanerViewModel.GetValue(rule, "ProcessActions");
+            if (rawActions is IEnumerable && !(rawActions is string))
+            {
+                foreach (object action in (IEnumerable)rawActions)
+                {
+                    if (action != null) { hasProcessActions = true; break; }
+                }
+            }
+
+            IEnumerable rawPaths = CleanerViewModel.GetValue(rule, "Paths") as IEnumerable;
+            if (rawPaths == null) { return hasProcessActions; }
+            foreach (object rawPath in rawPaths)
+            {
+                if (rawPath == null) { continue; }
+                string command = CleanerViewModel.GetString(rawPath, "Command");
+                string path = CleanerViewModel.GetString(rawPath, "Path");
+                string search = CleanerViewModel.GetString(rawPath, "Search");
+                if (PathRuleHasEvidence(command, path, search)) { return true; }
+            }
+            return hasProcessActions;
+        }
+
+        private static bool PathRuleHasEvidence(string command, string path, string search)
+        {
+            if (EqualsIgnoreCase(command, "winreg")) { return RegistryEvidence(path); }
+            if (EqualsIgnoreCase(command, "sqlite.vacuum")) { return PathEvidence(path, "file"); }
+            return PathEvidence(path, search);
+        }
+
+        public static bool PathEvidence(string path, string search)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            string expanded;
+            try { expanded = Environment.ExpandEnvironmentVariables(path).Replace('/', '\\'); }
+            catch { expanded = path.Replace('/', '\\'); }
+            if (expanded.StartsWith("Registry::HKEY_", StringComparison.OrdinalIgnoreCase)) { return RegistryEvidence(expanded); }
+            if (!TestWindowsPath(expanded)) { return false; }
+
+            try
+            {
+                if (WildcardCharsPattern.IsMatch(expanded))
+                {
+                    return GlobExists(expanded, true, true);
+                }
+
+                if (File.Exists(expanded) || Directory.Exists(expanded)) { return true; }
+
+                if (EqualsIgnoreCase(search, "walk.files") || EqualsIgnoreCase(search, "walk.all") ||
+                    EqualsIgnoreCase(search, "walk.top") || EqualsIgnoreCase(search, "deep"))
+                {
+                    string parent = Path.GetDirectoryName(expanded);
+                    if (!String.IsNullOrWhiteSpace(parent) &&
+                        !IsGenericEvidenceRoot(parent) &&
+                        !IsGenericEvidenceRoot(Path.GetDirectoryName(parent)) &&
+                        (Directory.Exists(parent) || File.Exists(parent)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool RegistryEvidence(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            string expanded;
+            try { expanded = Environment.ExpandEnvironmentVariables(path).Replace('/', '\\'); }
+            catch { expanded = path.Replace('/', '\\'); }
+            string provider = ConvertToRegistryProviderPath(expanded);
+            if (String.IsNullOrEmpty(provider) || !provider.StartsWith("Registry::HKEY_", StringComparison.OrdinalIgnoreCase)) { return false; }
+
+            try
+            {
+                if (WildcardCharsPattern.IsMatch(provider))
+                {
+                    return RegistryGlobExists(provider);
+                }
+
+                using (RegistryKey key = OpenRegistryKey(provider))
+                {
+                    return key != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static bool TestWindowsPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            return !UnixRootPattern.IsMatch(path);
+        }
+
+        private static bool GlobExists(string pattern, bool includeFiles, bool includeDirectories)
+        {
+            List<string> matches = EnumerateGlob(pattern, includeFiles, includeDirectories);
+            return matches.Count > 0;
+        }
+
+        private static List<string> EnumerateGlob(string pattern, bool includeFiles, bool includeDirectories)
+        {
+            List<string> results = new List<string>();
+            if (String.IsNullOrWhiteSpace(pattern)) { return results; }
+
+            string root;
+            string rest;
+            try
+            {
+                root = Path.GetPathRoot(pattern);
+                if (String.IsNullOrEmpty(root)) { return results; }
+                rest = pattern.Substring(root.Length);
+            }
+            catch { return results; }
+
+            string[] segments = rest.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+            {
+                if (Directory.Exists(root)) { results.Add(root); }
+                return results;
+            }
+
+            List<string> current = new List<string>();
+            current.Add(root);
+            for (int i = 0; i < segments.Length; i++)
+            {
+                string segment = segments[i];
+                bool last = i == segments.Length - 1;
+                bool needsDirectory = !last;
+                List<string> next = new List<string>();
+
+                if (WildcardCharsPattern.IsMatch(segment))
+                {
+                    foreach (string directory in current)
+                    {
+                        string[] entries;
+                        try { entries = Directory.GetFileSystemEntries(directory); }
+                        catch { continue; }
+                        foreach (string entry in entries)
+                        {
+                            string name = Path.GetFileName(entry);
+                            if (!WildcardMatch(name, segment)) { continue; }
+                            if (needsDirectory)
+                            {
+                                if (Directory.Exists(entry)) { next.Add(entry); }
+                            }
+                            else
+                            {
+                                bool isDirectory = Directory.Exists(entry);
+                                if (isDirectory ? includeDirectories : includeFiles) { next.Add(entry); }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (string directory in current)
+                    {
+                        string combined;
+                        try { combined = Path.Combine(directory, segment); }
+                        catch { continue; }
+                        if (needsDirectory)
+                        {
+                            if (Directory.Exists(combined)) { next.Add(combined); }
+                        }
+                        else
+                        {
+                            bool isDirectory = Directory.Exists(combined);
+                            if (isDirectory)
+                            {
+                                if (includeDirectories) { next.Add(combined); }
+                            }
+                            else if (includeFiles && File.Exists(combined))
+                            {
+                                next.Add(combined);
+                            }
+                        }
+                    }
+                }
+
+                current = next;
+                if (current.Count == 0) { break; }
+            }
+
+            foreach (string item in current)
+            {
+                if (!ContainsIgnoreCase(results, item)) { results.Add(item); }
+            }
+            return results;
+        }
+
+        private static bool WildcardMatch(string text, string pattern)
+        {
+            StringBuilder expression = new StringBuilder();
+            expression.Append('^');
+            foreach (char c in pattern)
+            {
+                if (c == '*') { expression.Append(".*"); }
+                else if (c == '?') { expression.Append('.'); }
+                else { expression.Append(Regex.Escape(c.ToString())); }
+            }
+            expression.Append('$');
+            try { return Regex.IsMatch(text, expression.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
+            catch { return false; }
+        }
+
+        private static bool ContainsIgnoreCase(List<string> values, string value)
+        {
+            foreach (string item in values)
+            {
+                if (String.Equals(item, value, StringComparison.OrdinalIgnoreCase)) { return true; }
+            }
+            return false;
+        }
+
+        private static bool ContainsOrdinal(List<string> values, string value)
+        {
+            foreach (string item in values)
+            {
+                if (String.Equals(item, value, StringComparison.Ordinal)) { return true; }
+            }
+            return false;
+        }
+
+        public static bool IsGenericEvidenceRoot(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return true; }
+            string normalized = NormalizeFullPath(path);
+            foreach (string root in GenericEvidenceRoots())
+            {
+                if (String.Equals(normalized, root, StringComparison.OrdinalIgnoreCase)) { return true; }
+            }
+            return false;
+        }
+
+        private static string NormalizeFullPath(string path)
+        {
+            try { return Path.GetFullPath(path).TrimEnd('\\'); }
+            catch { return path.TrimEnd('\\'); }
+        }
+
+        private static string[] GenericEvidenceRoots()
+        {
+            List<string> roots = new List<string>();
+            AddRoot(roots, Environment.GetEnvironmentVariable("SystemDrive"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("USERPROFILE"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("APPDATA"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("LOCALAPPDATA"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("ProgramData"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("ProgramFiles"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("ProgramFiles(x86)"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("TEMP"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("WINDIR"));
+            AddRoot(roots, Environment.GetEnvironmentVariable("SystemRoot"));
+            return roots.ToArray();
+        }
+
+        private static void AddRoot(List<string> roots, string raw)
+        {
+            if (String.IsNullOrWhiteSpace(raw)) { return; }
+            string normalized = NormalizeFullPath(raw);
+            if (!ContainsIgnoreCase(roots, normalized)) { roots.Add(normalized); }
+        }
+
+        private static string ConvertToRegistryProviderPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return String.Empty; }
+            if (path.StartsWith("Registry::HKEY_", StringComparison.OrdinalIgnoreCase)) { return path; }
+            string[] names = new string[] {
+                "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", "HKEY_CLASSES_ROOT",
+                "HKEY_USERS", "HKEY_CURRENT_CONFIG", "HKCU", "HKLM", "HKCR", "HKU"
+            };
+            foreach (string name in names)
+            {
+                if (!path.StartsWith(name, StringComparison.OrdinalIgnoreCase)) { continue; }
+                string rest = path.Substring(name.Length);
+                if (rest.StartsWith("\\")) { rest = rest.Substring(1); }
+                string canonical = name;
+                if (name == "HKCU") { canonical = "HKEY_CURRENT_USER"; }
+                else if (name == "HKLM") { canonical = "HKEY_LOCAL_MACHINE"; }
+                else if (name == "HKCR") { canonical = "HKEY_CLASSES_ROOT"; }
+                else if (name == "HKU") { canonical = "HKEY_USERS"; }
+                return "Registry::" + canonical + "\\" + rest;
+            }
+            return String.Empty;
+        }
+
+        private static RegistryKey OpenRegistryKey(string providerPath)
+        {
+            RegistryHive hive;
+            string subKey;
+            if (!TryParseRegistryPath(providerPath, out hive, out subKey)) { return null; }
+            RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default);
+            if (baseKey == null) { return null; }
+            if (String.IsNullOrEmpty(subKey)) { return baseKey; }
+            RegistryKey key = baseKey.OpenSubKey(subKey, false);
+            if (key == null) { baseKey.Dispose(); return null; }
+            baseKey.Dispose();
+            return key;
+        }
+
+        private static bool TryParseRegistryPath(string providerPath, out RegistryHive hive, out string subKey)
+        {
+            hive = RegistryHive.CurrentUser;
+            subKey = String.Empty;
+            if (String.IsNullOrEmpty(providerPath) || !providerPath.StartsWith("Registry::", StringComparison.OrdinalIgnoreCase)) { return false; }
+            string body = providerPath.Substring("Registry::".Length);
+            int separator = body.IndexOf('\\');
+            string hiveName = separator < 0 ? body : body.Substring(0, separator);
+            subKey = separator < 0 ? String.Empty : body.Substring(separator + 1);
+
+            if (String.Equals(hiveName, "HKEY_CURRENT_USER", StringComparison.OrdinalIgnoreCase)) { hive = RegistryHive.CurrentUser; }
+            else if (String.Equals(hiveName, "HKEY_LOCAL_MACHINE", StringComparison.OrdinalIgnoreCase)) { hive = RegistryHive.LocalMachine; }
+            else if (String.Equals(hiveName, "HKEY_CLASSES_ROOT", StringComparison.OrdinalIgnoreCase)) { hive = RegistryHive.ClassesRoot; }
+            else if (String.Equals(hiveName, "HKEY_USERS", StringComparison.OrdinalIgnoreCase)) { hive = RegistryHive.Users; }
+            else if (String.Equals(hiveName, "HKEY_CURRENT_CONFIG", StringComparison.OrdinalIgnoreCase)) { hive = RegistryHive.CurrentConfig; }
+            else { return false; }
+            return true;
+        }
+
+        private static bool RegistryGlobExists(string providerPath)
+        {
+            RegistryHive hive;
+            string subKey;
+            if (!TryParseRegistryPath(providerPath, out hive, out subKey)) { return false; }
+            List<RegistryKey> current = new List<RegistryKey>();
+            RegistryKey baseKey = null;
+            try
+            {
+                baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default);
+                if (baseKey == null) { return false; }
+                if (String.IsNullOrEmpty(subKey)) { return true; }
+                current.Add(baseKey);
+
+                string[] segments = subKey.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < segments.Length; i++)
+                {
+                    string segment = segments[i];
+                    bool last = i == segments.Length - 1;
+                    List<RegistryKey> next = new List<RegistryKey>();
+                    foreach (RegistryKey key in current)
+                    {
+                        if (WildcardCharsPattern.IsMatch(segment))
+                        {
+                            string[] names;
+                            try { names = key.GetSubKeyNames(); }
+                            catch { continue; }
+                            foreach (string name in names)
+                            {
+                                if (!WildcardMatch(name, segment)) { continue; }
+                                RegistryKey child = null;
+                                try { child = key.OpenSubKey(name, false); } catch { }
+                                if (child != null) { next.Add(child); }
+                            }
+                        }
+                        else
+                        {
+                            RegistryKey child = null;
+                            try { child = key.OpenSubKey(segment, false); } catch { }
+                            if (child != null) { next.Add(child); }
+                        }
+                    }
+                    if (!last)
+                    {
+                        foreach (RegistryKey key in current) { try { key.Dispose(); } catch { } }
+                        current = next;
+                        if (current.Count == 0) { return false; }
+                    }
+                    else
+                    {
+                        foreach (RegistryKey key in next) { try { key.Dispose(); } catch { } }
+                        return next.Count > 0;
+                    }
+                }
+                return false;
+            }
+            finally
+            {
+                foreach (RegistryKey key in current) { try { key.Dispose(); } catch { } }
+                if (baseKey != null) { try { baseKey.Dispose(); } catch { } }
+            }
+        }
+
+        // ---- CleanerML parser -------------------------------------------
+
+        public static CleanerRule[] ParseCleanerMlFile(string path)
+        {
+            if (String.IsNullOrEmpty(path)) { return new CleanerRule[0]; }
+            XmlDocument document = new XmlDocument();
+            try
+            {
+                document.Load(path);
+            }
+            catch { return null; }
+
+            XmlElement cleaner = document.DocumentElement;
+            if (cleaner == null || !String.Equals(cleaner.Name, "cleaner", StringComparison.OrdinalIgnoreCase)) { return new CleanerRule[0]; }
+            if (!OsAllowed(cleaner)) { return new CleanerRule[0]; }
+
+            string cleanerId = AttributeValue(cleaner, "id");
+            if (String.IsNullOrEmpty(cleanerId)) { cleanerId = Path.GetFileNameWithoutExtension(path); }
+            string cleanerName = ChildText(cleaner, "label");
+            if (String.IsNullOrWhiteSpace(cleanerName)) { cleanerName = Regex.Replace(cleanerId, "[_\\-]+", " "); }
+            string cleanerDesc = ChildText(cleaner, "description");
+
+            Dictionary<string, string> envMap = BuildEnvMap();
+            Dictionary<string, List<string>> variables = BuildVariableMap(envMap);
+            List<string> processNames = new List<string>();
+            foreach (XmlElement processNode in ChildElements(cleaner, "processname"))
+            {
+                string processName = processNode.InnerText == null ? String.Empty : processNode.InnerText;
+                if (!String.IsNullOrWhiteSpace(processName)) { processNames.Add(processName); }
+            }
+
+            foreach (XmlElement variable in ChildElements(cleaner, "var"))
+            {
+                string variableName = AttributeValue(variable, "name");
+                if (String.IsNullOrEmpty(variableName)) { continue; }
+
+                List<string> values = new List<string>();
+                foreach (XmlElement valueNode in ChildElements(variable, "value"))
+                {
+                    if (!OsAllowed(valueNode)) { continue; }
+                    string searchType = AttributeValue(valueNode, "search");
+                    List<string> expandedValues = new List<string>();
+
+                    if (EqualsIgnoreCase(searchType, "winreg"))
+                    {
+                        foreach (string registryValue in ReadRegistryValues(AttributeValue(valueNode, "path"), AttributeValue(valueNode, "name")))
+                        {
+                            if (!String.IsNullOrEmpty(registryValue)) { expandedValues.Add(registryValue); }
+                        }
+                    }
+                    else
+                    {
+                        expandedValues = ExpandPathVariants(valueNode.InnerText, variables, envMap);
+                        if (EqualsIgnoreCase(searchType, "glob"))
+                        {
+                            List<string> globbed = new List<string>();
+                            foreach (string expandedValue in expandedValues)
+                            {
+                                foreach (string match in EnumerateGlobForChildItems(expandedValue))
+                                {
+                                    if (!ContainsOrdinal(globbed, match)) { globbed.Add(match); }
+                                }
+                            }
+                            expandedValues = globbed;
+                        }
+                    }
+
+                    foreach (string expandedValue in expandedValues)
+                    {
+                        if (TestWindowsPath(expandedValue) && PathEvidence(expandedValue, "file"))
+                        {
+                            if (!ContainsOrdinal(values, expandedValue)) { values.Add(expandedValue); }
+                        }
+                    }
+                }
+
+                if (values.Count > 0)
+                {
+                    variables[variableName] = values;
+                }
+            }
+
+            List<CleanerRule> rules = new List<CleanerRule>();
+            foreach (XmlElement option in ChildElements(cleaner, "option"))
+            {
+                if (!OsAllowed(option)) { continue; }
+
+                string optionId = AttributeValue(option, "id");
+                if (String.IsNullOrEmpty(optionId)) { optionId = "option"; }
+                string optionName = ChildText(option, "label");
+                if (String.IsNullOrWhiteSpace(optionName)) { optionName = Regex.Replace(optionId, "[_\\-]+", " "); }
+                string optionDesc = ChildText(option, "description");
+                string optionWarning = ChildText(option, "warning");
+
+                List<CleanerPath> paths = new List<CleanerPath>();
+                List<CleanerProcessAction> processActions = new List<CleanerProcessAction>();
+
+                foreach (XmlElement action in ChildElements(option, "action"))
+                {
+                    if (!OsAllowed(action)) { continue; }
+                    string command = AttributeValue(action, "command");
+                    if (String.IsNullOrEmpty(command)) { command = "delete"; }
+
+                    if (EqualsIgnoreCase(command, "process"))
+                    {
+                        string actionCmd = AttributeValue(action, "cmd");
+                        bool wait = false;
+                        string waitText = AttributeValue(action, "wait");
+                        if (!String.IsNullOrEmpty(waitText)) { wait = !String.Equals(waitText, "false", StringComparison.OrdinalIgnoreCase); }
+                        if (!String.IsNullOrWhiteSpace(actionCmd))
+                        {
+                            CleanerProcessAction processAction = new CleanerProcessAction();
+                            processAction.Command = "process";
+                            processAction.Cmd = actionCmd;
+                            processAction.Wait = wait;
+                            processActions.Add(processAction);
+                        }
+                        continue;
+                    }
+
+                    if (EqualsIgnoreCase(command, "winreg"))
+                    {
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (String.IsNullOrWhiteSpace(expandedPath)) { continue; }
+                            CleanerPath pathRule = new CleanerPath();
+                            pathRule.Command = "winreg";
+                            pathRule.Path = expandedPath;
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    if (EqualsIgnoreCase(command, "truncate"))
+                    {
+                        string search = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(search)) { search = "file"; }
+                        if (!EqualsIgnoreCase(search, "file") && !EqualsIgnoreCase(search, "glob") &&
+                            !EqualsIgnoreCase(search, "walk.files") && !EqualsIgnoreCase(search, "walk.all")) { continue; }
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = BuildPathRule("truncate", expandedPath, search, action);
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    if (EqualsIgnoreCase(command, "sqlite.vacuum"))
+                    {
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = new CleanerPath();
+                            pathRule.Command = "sqlite.vacuum";
+                            pathRule.Path = expandedPath;
+                            pathRule.Search = "file";
+                            pathRule.Type = "f";
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    if (!EqualsIgnoreCase(command, "delete")) { continue; }
+                    string deleteSearch = AttributeValue(action, "search");
+                    if (String.IsNullOrEmpty(deleteSearch)) { deleteSearch = "file"; }
+                    if (!EqualsIgnoreCase(deleteSearch, "file") && !EqualsIgnoreCase(deleteSearch, "glob") &&
+                        !EqualsIgnoreCase(deleteSearch, "walk.files") && !EqualsIgnoreCase(deleteSearch, "walk.all") &&
+                        !EqualsIgnoreCase(deleteSearch, "walk.top") && !EqualsIgnoreCase(deleteSearch, "deep")) { continue; }
+
+                    string rawPath = AttributeValue(action, "path");
+                    if (String.IsNullOrEmpty(rawPath) && EqualsIgnoreCase(deleteSearch, "deep")) { rawPath = "%UserProfile%"; }
+                    foreach (string expandedPath in ExpandPathVariants(rawPath, variables, envMap))
+                    {
+                        if (!TestWindowsPath(expandedPath)) { continue; }
+                        CleanerPath pathRule = BuildPathRule("delete", expandedPath, deleteSearch, action);
+                        paths.Add(pathRule);
+                    }
+                }
+
+                bool hasEvidence = false;
+                foreach (CleanerPath pathRule in paths)
+                {
+                    if (EqualsIgnoreCase(pathRule.Command, "winreg"))
+                    {
+                        if (RegistryEvidence(pathRule.Path)) { hasEvidence = true; break; }
+                        continue;
+                    }
+                    if (EqualsIgnoreCase(pathRule.Command, "sqlite.vacuum"))
+                    {
+                        if (PathEvidence(pathRule.Path, "file")) { hasEvidence = true; break; }
+                        continue;
+                    }
+                    if (PathEvidence(pathRule.Path, pathRule.Search)) { hasEvidence = true; break; }
+                }
+
+                if ((paths.Count > 0 && hasEvidence) || processActions.Count > 0)
+                {
+                    CleanerRule rule = new CleanerRule();
+                    rule.Name = cleanerName + " - " + optionName;
+                    rule.ID = Regex.Replace(String.Format("CleanerML_{0}_{1}", cleanerId, optionId), "[^a-zA-Z0-9_]", String.Empty);
+                    rule.Section = CleanerMlSection(cleanerName);
+                    rule.AppGroup = cleanerName;
+                    rule.Paths = paths;
+                    rule.ProcessActions = processActions;
+                    rule.ProcessNames = processNames;
+                    rule.Desc = JoinNonEmpty(" ", cleanerDesc, optionDesc, optionWarning);
+                    rule.IsInternal = false;
+                    rule.IsCleanerML = true;
+                    rule.Source = "CleanerML";
+                    rules.Add(rule);
+                }
+            }
+
+            return rules.ToArray();
+        }
+
+        private static CleanerPath BuildPathRule(string command, string path, string search, XmlElement action)
+        {
+            CleanerPath pathRule = new CleanerPath();
+            pathRule.Command = command;
+            pathRule.Path = path;
+            pathRule.Search = search;
+            pathRule.Regex = AttributeValue(action, "regex");
+            pathRule.WholeRegex = AttributeValue(action, "wholeregex");
+            pathRule.NRegex = AttributeValue(action, "nregex");
+            pathRule.NWholeRegex = AttributeValue(action, "nwholeregex");
+            string type = AttributeValue(action, "type");
+            if (String.IsNullOrEmpty(type) && EqualsIgnoreCase(search, "file")) { type = "f"; }
+            pathRule.Type = type;
+            return pathRule;
+        }
+
+        private static Dictionary<string, string> BuildEnvMap()
+        {
+            Dictionary<string, string> envMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            string music = Environment.GetFolderPath(Environment.SpecialFolder.MyMusic);
+            string pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+            string videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+            string programW6432 = Environment.GetEnvironmentVariable("ProgramW6432");
+            if (String.IsNullOrEmpty(programW6432)) { programW6432 = Environment.GetEnvironmentVariable("ProgramFiles"); }
+            string commonProgramW6432 = Environment.GetEnvironmentVariable("CommonProgramW6432");
+            if (String.IsNullOrEmpty(commonProgramW6432)) { commonProgramW6432 = Environment.GetEnvironmentVariable("CommonProgramFiles"); }
+
+            envMap["AppData"] = Environment.GetEnvironmentVariable("APPDATA");
+            envMap["LocalAppData"] = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            envMap["LocalAppDataLow"] = CombinePath(Environment.GetEnvironmentVariable("USERPROFILE"), "AppData\\LocalLow");
+            envMap["CommonAppData"] = Environment.GetEnvironmentVariable("ProgramData");
+            envMap["ProgramFiles"] = Environment.GetEnvironmentVariable("ProgramFiles");
+            envMap["ProgramW6432"] = programW6432;
+            envMap["ProgramFiles(x86)"] = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+            envMap["CommonProgramFiles"] = Environment.GetEnvironmentVariable("CommonProgramFiles");
+            envMap["CommonProgramW6432"] = commonProgramW6432;
+            envMap["UserProfile"] = Environment.GetEnvironmentVariable("USERPROFILE");
+            envMap["HOME"] = Environment.GetEnvironmentVariable("USERPROFILE");
+            envMap["Documents"] = documents;
+            envMap["Music"] = music;
+            envMap["Pictures"] = pictures;
+            envMap["Video"] = videos;
+            envMap["TEMP"] = Environment.GetEnvironmentVariable("TEMP");
+            envMap["TMP"] = Environment.GetEnvironmentVariable("TEMP");
+            envMap["WinDir"] = Environment.GetEnvironmentVariable("WINDIR");
+            envMap["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot");
+            envMap["XDG_CACHE_HOME"] = CombinePath(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "cache");
+            envMap["XDG_CONFIG_HOME"] = Environment.GetEnvironmentVariable("APPDATA");
+            envMap["XDG_DATA_HOME"] = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            envMap["LOGNAME"] = Environment.GetEnvironmentVariable("USERNAME");
+            envMap["USERNAME"] = Environment.GetEnvironmentVariable("USERNAME");
+            envMap["cd"] = Environment.CurrentDirectory;
+            return envMap;
+        }
+
+        private static Dictionary<string, List<string>> BuildVariableMap(Dictionary<string, string> envMap)
+        {
+            Dictionary<string, List<string>> variables = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            string rawProgramFiles;
+            envMap.TryGetValue("ProgramFiles", out rawProgramFiles);
+            string rawProgramW6432;
+            envMap.TryGetValue("ProgramW6432", out rawProgramW6432);
+            List<string> programFiles = new List<string>();
+            AddUnique(programFiles, rawProgramFiles);
+            AddUnique(programFiles, rawProgramW6432);
+            variables["ProgramFiles"] = programFiles;
+
+            string rawCommonProgramFiles;
+            envMap.TryGetValue("CommonProgramFiles", out rawCommonProgramFiles);
+            string rawCommonProgramW6432;
+            envMap.TryGetValue("CommonProgramW6432", out rawCommonProgramW6432);
+            List<string> commonProgramFiles = new List<string>();
+            AddUnique(commonProgramFiles, rawCommonProgramFiles);
+            AddUnique(commonProgramFiles, rawCommonProgramW6432);
+            variables["CommonProgramFiles"] = commonProgramFiles;
+            return variables;
+        }
+
+        private static string CombinePath(string directory, string child)
+        {
+            if (String.IsNullOrEmpty(directory)) { return String.Empty; }
+            try { return Path.Combine(directory, child); }
+            catch { return directory + "\\" + child; }
+        }
+
+        private static void AddUnique(List<string> list, string value)
+        {
+            if (!String.IsNullOrWhiteSpace(value) && !ContainsOrdinal(list, value)) { list.Add(value); }
+        }
+
+        private static List<string> ExpandPathVariants(string path, Dictionary<string, List<string>> variables, Dictionary<string, string> envMap)
+        {
+            List<string> results = new List<string>();
+            if (String.IsNullOrWhiteSpace(path)) { return results; }
+
+            List<string> paths = new List<string>();
+            paths.Add(path);
+            foreach (Match match in VariableTokenPattern.Matches(path))
+            {
+                string name = match.Groups[1].Value;
+                string token = match.Value;
+                List<string> values;
+                if (!variables.TryGetValue(name, out values) || values == null || values.Count == 0) { return results; }
+
+                List<string> expanded = new List<string>();
+                foreach (string candidate in paths)
+                {
+                    foreach (string tokenValue in values)
+                    {
+                        if (!String.IsNullOrWhiteSpace(tokenValue)) { expanded.Add(candidate.Replace(token, tokenValue)); }
+                    }
+                }
+                paths = expanded;
+                if (paths.Count == 0) { return results; }
+            }
+
+            string userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+            foreach (string candidate in paths)
+            {
+                string value = candidate;
+                if (value.StartsWith("~/") || value.StartsWith("~\\"))
+                {
+                    if (!String.IsNullOrEmpty(userProfile)) { value = Path.Combine(userProfile, value.Substring(2)); }
+                }
+                else if (value == "~")
+                {
+                    if (!String.IsNullOrEmpty(userProfile)) { value = userProfile; }
+                }
+
+                foreach (KeyValuePair<string, string> pair in envMap)
+                {
+                    if (String.IsNullOrWhiteSpace(pair.Value)) { continue; }
+                    string escapedKey = Regex.Escape(pair.Key);
+                    string escapedValue = pair.Value.Replace("$", "$$");
+                    value = Regex.Replace(value, "%" + escapedKey + "%", escapedValue, RegexOptions.IgnoreCase);
+                    value = Regex.Replace(value, "\\$\\{" + escapedKey + "\\}", escapedValue, RegexOptions.IgnoreCase);
+                    value = Regex.Replace(value, "\\$" + escapedKey + "\\$", escapedValue, RegexOptions.IgnoreCase);
+                    value = Regex.Replace(value, "\\$" + escapedKey + "(?=[^A-Za-z0-9_]|$)", escapedValue, RegexOptions.IgnoreCase);
+                }
+
+                try { value = Environment.ExpandEnvironmentVariables(value); }
+                catch { }
+                value = value.Replace('/', '\\');
+                if (!String.IsNullOrWhiteSpace(value) && !ContainsOrdinal(results, value)) { results.Add(value); }
+            }
+            return results;
+        }
+
+        private static List<string> EnumerateGlobForChildItems(string pattern)
+        {
+            List<string> results = new List<string>();
+            if (String.IsNullOrWhiteSpace(pattern)) { return results; }
+            try
+            {
+                if (!WildcardCharsPattern.IsMatch(pattern))
+                {
+                    if (File.Exists(pattern))
+                    {
+                        results.Add(pattern);
+                        return results;
+                    }
+                    if (Directory.Exists(pattern))
+                    {
+                        foreach (string entry in Directory.GetFileSystemEntries(pattern)) { results.Add(entry); }
+                        return results;
+                    }
+                    return results;
+                }
+                return EnumerateGlob(pattern, true, true);
+            }
+            catch { return results; }
+        }
+
+        private static List<string> ReadRegistryValues(string path, string name)
+        {
+            List<string> values = new List<string>();
+            if (String.IsNullOrWhiteSpace(path)) { return values; }
+            string provider = ConvertToRegistryProviderPath(path);
+            if (String.IsNullOrEmpty(provider)) { return values; }
+
+            RegistryKey key = null;
+            try
+            {
+                key = OpenRegistryKey(provider);
+                if (key == null) { return values; }
+                if (String.IsNullOrWhiteSpace(name))
+                {
+                    values.Add(provider);
+                    return values;
+                }
+
+                object value = key.GetValue(name, null);
+                if (value == null) { return values; }
+                string[] multi = value as string[];
+                if (multi != null)
+                {
+                    foreach (string item in multi) { if (item != null) { values.Add(item); } }
+                    return values;
+                }
+                values.Add(Convert.ToString(value, CultureInfo.CurrentCulture));
+                return values;
+            }
+            catch { return values; }
+            finally { if (key != null) { try { key.Dispose(); } catch { } } }
+        }
+
+        private static string CleanerMlSection(string cleanerName)
+        {
+            if (SectionBrowserPattern.IsMatch(cleanerName)) { return "Browsers / Internet"; }
+            if (SectionChatPattern.IsMatch(cleanerName)) { return "Internet & Chat"; }
+            if (SectionProductivityPattern.IsMatch(cleanerName)) { return "Productivity"; }
+            if (SectionSystemPattern.IsMatch(cleanerName)) { return "System"; }
+            if (SectionGamesPattern.IsMatch(cleanerName)) { return "Games"; }
+            if (SectionMusicPattern.IsMatch(cleanerName)) { return "Internet & Chat"; }
+            if (SectionPrivacyPattern.IsMatch(cleanerName)) { return "System"; }
+            if (SectionVirtualizationPattern.IsMatch(cleanerName)) { return "System"; }
+            if (SectionDevPattern.IsMatch(cleanerName)) { return "System"; }
+            if (SectionArchivePattern.IsMatch(cleanerName)) { return "System"; }
+            return "Applications";
+        }
+
+        private static bool OsAllowed(XmlElement element)
+        {
+            if (element == null) { return true; }
+            string os = AttributeValue(element, "os");
+            if (String.IsNullOrWhiteSpace(os)) { return true; }
+            return WindowsSectionPattern.IsMatch(os);
+        }
+
+        private static string AttributeValue(XmlElement element, string name)
+        {
+            if (element == null) { return String.Empty; }
+            XmlAttribute attribute = element.GetAttributeNode(name);
+            return attribute == null || attribute.Value == null ? String.Empty : attribute.Value;
+        }
+
+        private static string ChildText(XmlElement element, string name)
+        {
+            if (element == null) { return String.Empty; }
+            XmlNode node = element.SelectSingleNode(name);
+            if (node == null || node.InnerText == null) { return String.Empty; }
+            return node.InnerText.Trim();
+        }
+
+        private static List<XmlElement> ChildElements(XmlElement element, string name)
+        {
+            List<XmlElement> children = new List<XmlElement>();
+            if (element == null) { return children; }
+            foreach (XmlNode node in element.ChildNodes)
+            {
+                XmlElement child = node as XmlElement;
+                if (child != null && String.Equals(child.Name, name, StringComparison.OrdinalIgnoreCase)) { children.Add(child); }
+            }
+            return children;
+        }
+
+        private static string JoinNonEmpty(string separator, params string[] values)
+        {
+            List<string> parts = new List<string>();
+            foreach (string value in values)
+            {
+                if (!String.IsNullOrWhiteSpace(value)) { parts.Add(value); }
+            }
+            return String.Join(separator, parts.ToArray());
+        }
+    }
+}
+
+'@
+
+$script:WmtCleanerAcceleratorState = @{
+    Started       = $false
+    SyncAttempted = $false
+    Ready         = $false
+    Failed        = $false
+    PowerShell    = $null
+    Invocation    = $null
+    CompileMs     = 0
+    LastError     = ""
+}
+
+function Test-WmtCleanerAcceleratorReady {
+    if ($script:WmtCleanerAcceleratorState.Ready) { return $true }
+    # [PSTypeName] does not reliably see assemblies compiled by Add-Type in
+    # Windows PowerShell 5.1, so resolve the type directly and catch misses.
+    try {
+        if ([Wmt.Cleaner.Api]) {
+            $script:WmtCleanerAcceleratorState.Ready = $true
+            return $true
+        }
+    }
+    catch {}
+    return $false
+}
+
+function Get-WmtCleanerAcceleratorReferences {
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+    Add-Type -AssemblyName System.Xml.Linq -ErrorAction Stop
+    Add-Type -AssemblyName System.Xaml -ErrorAction Stop
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+
+    $references = [System.Collections.Generic.List[string]]::new()
+    foreach ($assembly in @(
+            [System.Web.Script.Serialization.JavaScriptSerializer].Assembly,
+            [System.Xml.Linq.XDocument].Assembly,
+            [System.Xml.XmlDocument].Assembly,
+            [System.Windows.Controls.Button].Assembly,
+            [System.Windows.Media.Brush].Assembly,
+            [System.Windows.Threading.Dispatcher].Assembly,
+            [System.Xaml.XamlReader].Assembly,
+            [System.Management.Automation.PSObject].Assembly
+        )) {
+        if (-not $assembly -or [string]::IsNullOrWhiteSpace($assembly.Location)) { continue }
+        if (-not $references.Contains($assembly.Location)) { [void]$references.Add($assembly.Location) }
+    }
+    return $references.ToArray()
+}
+
+function Close-WmtCleanerAcceleratorTask {
+    $state = $script:WmtCleanerAcceleratorState
+    if ($state.Invocation -and -not $state.Invocation.IsCompleted) { return }
+    try {
+        if ($state.PowerShell) {
+            foreach ($errorRecord in @($state.PowerShell.Streams.Error)) {
+                if ($errorRecord) {
+                    $state.LastError = [string]$errorRecord
+                    break
+                }
+            }
+        }
+        if ($state.PowerShell -and $state.Invocation) {
+            $output = @($state.PowerShell.EndInvoke($state.Invocation))
+            if ($output.Count -gt 0) {
+                $compileMs = 0
+                if ([int]::TryParse([string]$output[-1], [ref]$compileMs)) { $state.CompileMs = $compileMs }
+            }
+        }
+    }
+    catch {}
+    finally {
+        try { if ($state.PowerShell) { $state.PowerShell.Dispose() } } catch {}
+        $state.PowerShell = $null
+        $state.Invocation = $null
+    }
+}
+
+function Start-WmtCleanerAcceleratorCompile {
+    $state = $script:WmtCleanerAcceleratorState
+    if ($state.Ready -or $state.Started) { return }
+    if (Test-WmtCleanerAcceleratorReady) { return }
+    $state.Started = $true
+    try {
+        $references = Get-WmtCleanerAcceleratorReferences
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        [void]$ps.AddScript(@'
+param($Source, [string[]]$References)
+$compileTimer = [System.Diagnostics.Stopwatch]::StartNew()
+Add-Type -TypeDefinition $Source -ReferencedAssemblies $References -ErrorAction Stop
+$compileTimer.Stop()
+[int]$compileTimer.Elapsed.TotalMilliseconds
+'@).AddArgument($script:WmtCleanerAcceleratorSource).AddArgument($references)
+        $state.PowerShell = $ps
+        $state.Invocation = $ps.BeginInvoke()
+    }
+    catch {
+        $state.Failed = $true
+        $state.LastError = $_.Exception.Message
+        try { Write-GuiLog "Cleaner accelerator compile could not start: $($_.Exception.Message)" } catch {}
+    }
+}
+
+function Initialize-WmtCleanerAccelerator {
+    param([System.Windows.Threading.Dispatcher]$Dispatcher)
+
+    $state = $script:WmtCleanerAcceleratorState
+    if (Test-WmtCleanerAcceleratorReady) {
+        # The startup compile can finish before the dialog opens; release its
+        # runspace now that the type is available.
+        Close-WmtCleanerAcceleratorTask
+        return $true
+    }
+    if ($state.Failed) { return $false }
+
+    if (-not $state.Started) { Start-WmtCleanerAcceleratorCompile }
+    if ($state.Invocation) {
+        $waitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $state.Invocation.IsCompleted -and $waitTimer.ElapsedMilliseconds -lt 2500) {
+            try {
+                if ($Dispatcher) { $Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background) }
+            }
+            catch {}
+            Start-Sleep -Milliseconds 10
+        }
+        if (-not $state.Invocation.IsCompleted) {
+            try { Write-GuiLog "Cleaner accelerator is still compiling; using the PowerShell renderer for this view." } catch {}
+            return $false
+        }
+
+        Close-WmtCleanerAcceleratorTask
+        if (Test-WmtCleanerAcceleratorReady) { return $true }
+        if (-not [string]::IsNullOrWhiteSpace([string]$state.LastError)) {
+            try { Write-GuiLog "Cleaner accelerator compile failed: $($state.LastError)" } catch {}
+        }
+    }
+
+    if ($state.SyncAttempted) {
+        $state.Failed = $true
+        return $false
+    }
+    $state.SyncAttempted = $true
+    try {
+        $references = Get-WmtCleanerAcceleratorReferences
+        $syncTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        Add-Type -TypeDefinition $script:WmtCleanerAcceleratorSource -ReferencedAssemblies $references -ErrorAction Stop
+        $syncTimer.Stop()
+        $state.CompileMs = [int]$syncTimer.Elapsed.TotalMilliseconds
+        if (Test-WmtCleanerAcceleratorReady) { return $true }
+        $state.Failed = $true
+        return $false
+    }
+    catch {
+        if (Test-WmtCleanerAcceleratorReady) { return $true }
+        $state.Failed = $true
+        $state.LastError = $_.Exception.Message
+        try { Write-GuiLog "Cleaner accelerator unavailable: $($_.Exception.Message)" } catch {}
+        return $false
+    }
+}
+
 function Get-WmtCleanerMlEnvMap {
 $documents = [Environment]::GetFolderPath("MyDocuments")
 $music = [Environment]::GetFolderPath("MyMusic")
@@ -19574,6 +21561,11 @@ param($Rule)
 
 if ($null -eq $Rule) { return $false }
 
+if (Test-WmtCleanerAcceleratorReady) {
+    try { return [bool][Wmt.Cleaner.Api]::RuleHasEvidence($Rule) }
+    catch { if ($script:WmtDebug) { Write-GuiLog "Typed cleaner evidence check failed: $($_.Exception.Message)" } }
+}
+
 $paths = @()
 try { if ($Rule.Paths) { $paths = @($Rule.Paths) } } catch {}
 $processActions = @()
@@ -19606,8 +21598,14 @@ function Select-WmtCleanerMlUsableRules {
 # here fixes those caches immediately instead of waiting for a rebuild.
 param($Rules)
 
+$flatRules = @(Expand-WmtRuleArray -Rules $Rules)
+if (Test-WmtCleanerAcceleratorReady) {
+    try { return @([Wmt.Cleaner.Api]::FilterUsableRules($flatRules)) }
+    catch { if ($script:WmtDebug) { Write-GuiLog "Typed cleaner evidence filter failed: $($_.Exception.Message)" } }
+}
+
 $kept = [System.Collections.Generic.List[object]]::new()
-foreach ($rule in @(Expand-WmtRuleArray -Rules $Rules)) {
+foreach ($rule in $flatRules) {
     if (Test-WmtCleanerMlRuleEvidence -Rule $rule) { [void]$kept.Add($rule) }
 }
 return $kept.ToArray()
@@ -19895,6 +21893,16 @@ finally { $stream.Dispose() }
 function Read-WmtJsonRuleCache {
 param([Parameter(Mandatory = $true)][string]$Path)
 
+if (Test-WmtCleanerAcceleratorReady) {
+    try {
+        $typedRules = [Wmt.Cleaner.Api]::ReadRules($Path)
+        if ($null -ne $typedRules) { return $typedRules }
+    }
+    catch {
+        if ($script:WmtDebug) { Write-GuiLog "Typed cleaner cache read failed ($Path): $($_.Exception.Message)" }
+    }
+}
+
 $parsed = Read-WmtSharedTextFile -Path $Path | ConvertFrom-Json -ErrorAction Stop
 return (Expand-WmtRuleArray -Rules $parsed)
 }
@@ -20157,6 +22165,16 @@ return "Applications"
 function ConvertFrom-WmtCleanerMlFile {
 param([string]$Path)
 
+if (Test-WmtCleanerAcceleratorReady) {
+    try {
+        $typedRules = [Wmt.Cleaner.Api]::ParseCleanerMlFile($Path)
+        if ($null -ne $typedRules) { return $typedRules }
+    }
+    catch {
+        if ($script:WmtDebug) { Write-GuiLog "Typed CleanerML parse failed ($Path): $($_.Exception.Message)" }
+    }
+}
+
 try { [xml]$xml = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop }
 catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML parse error ($Path): $($_.Exception.Message)" }; return @() }
 
@@ -20190,7 +22208,8 @@ foreach ($var in @($cleaner.var)) {
             }
         }
         else {
-            $expandedValues = @(Expand-WmtCleanerMlPathVariants -Path ([string]$valueNode.InnerText) -Variables $variables)
+            $valueText = if ($valueNode -is [string]) { [string]$valueNode } else { [string]$valueNode.InnerText }
+            $expandedValues = @(Expand-WmtCleanerMlPathVariants -Path $valueText -Variables $variables)
             if ($searchType -eq "glob") {
                 $globbedValues = New-Object System.Collections.Generic.List[string]
                 foreach ($expandedValue in $expandedValues) {
@@ -21373,9 +23392,62 @@ $isCacheOnly = [bool]$currentSettings.CacheOnly
         </StackPanel>
     </Border>
 
-    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="16,12">
-        <StackPanel Name="pnlRules"/>
-    </ScrollViewer>
+    <Grid Grid.Row="1">
+        <ItemsControl Name="lstRules" Visibility="Collapsed"
+                      VirtualizingStackPanel.IsVirtualizing="True"
+                      VirtualizingStackPanel.VirtualizationMode="Recycling"
+                      ScrollViewer.CanContentScroll="True"
+                      Background="Transparent">
+            <ItemsControl.Template>
+                <ControlTemplate TargetType="ItemsControl">
+                    <Border Background="Transparent" Padding="16,12">
+                        <ScrollViewer Focusable="False" CanContentScroll="True"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      VerticalScrollBarVisibility="Auto">
+                            <ItemsPresenter/>
+                        </ScrollViewer>
+                    </Border>
+                </ControlTemplate>
+            </ItemsControl.Template>
+            <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <VirtualizingStackPanel/>
+                </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                    <Grid>
+                        <Border x:Name="SectionHost" Background="{DynamicResource BgPanel}"
+                                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                CornerRadius="4" Padding="10,7" Margin="0,10,0,6" Visibility="Collapsed">
+                            <CheckBox Content="{Binding Label}" IsChecked="{Binding Checked, Mode=TwoWay}"
+                                      FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Accent}"/>
+                        </Border>
+                        <TextBlock x:Name="GroupHost" Text="{Binding Label}" Margin="16,10,0,4"
+                                   FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Visibility="Collapsed"/>
+                        <CheckBox x:Name="RuleHost" Content="{Binding DisplayLabel}" ToolTip="{Binding ToolTipText}"
+                                  IsChecked="{Binding Checked, Mode=TwoWay}" Foreground="{Binding Foreground}"
+                                  Margin="26,0,0,5" Visibility="Collapsed"/>
+                    </Grid>
+                    <DataTemplate.Triggers>
+                        <DataTrigger Binding="{Binding Kind}" Value="Section">
+                            <Setter TargetName="SectionHost" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Kind}" Value="Group">
+                            <Setter TargetName="GroupHost" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Kind}" Value="Rule">
+                            <Setter TargetName="RuleHost" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                    </DataTemplate.Triggers>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <ScrollViewer Name="ruleFallbackScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled" Padding="16,12">
+            <StackPanel Name="pnlRules"/>
+        </ScrollViewer>
+    </Grid>
 
     <Border Grid.Row="2" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="16,12">
         <StackPanel>
@@ -21431,6 +23503,8 @@ $txtSearch = $dialog.FindName("txtSearch")
 $btnClearSearch = $dialog.FindName("btnClearSearch")
 $lblStatus = $dialog.FindName("lblStatus")
 $pnlRules = $dialog.FindName("pnlRules")
+$lstRules = $dialog.FindName("lstRules")
+$ruleFallbackScroll = $dialog.FindName("ruleFallbackScroll")
 $btnClean = $dialog.FindName("btnClean")
 $btnAnalyze = $dialog.FindName("btnAnalyze")
 $btnCancel = $dialog.FindName("btnCancel")
@@ -21677,6 +23751,8 @@ $setVisibility = {
 }.GetNewClosure()
 
 $showEnabledState = @{ Enabled = $false }
+$ruleVirtualState = @{ ViewModel = $null }
+$acceleratorUiState = @{ Checked = $false; Available = $false }
 
 $setShowEnabledButtonState = {
     if (-not $btnShowEnabled) { return }
@@ -21704,6 +23780,14 @@ $applyCleanerSearch = {
     if ($rawText -eq "Search rules...") { $rawText = "" }
     $q = $rawText.ToLowerInvariant()
     $showEnabledOnly = [bool]$showEnabledState.Enabled
+
+    # The virtual list filters its collection view; the legacy renderer walks
+    # every checkbox and group header below.
+    if ($ruleVirtualState.ViewModel) {
+        $ruleVirtualState.ViewModel.SetFilter($q, $showEnabledOnly)
+        return
+    }
+
     $filterActive = ($q.Length -gt 0 -or $showEnabledOnly)
 
     foreach ($entry in @($sectionEntries.ToArray())) {
@@ -21744,7 +23828,7 @@ $applyCleanerSearch = {
 }.GetNewClosure()
 
 $RenderAllRules = {
-    param($allRules)
+    param($allRules, $PreviousStates)
 
     # Child handlers are another GetNewClosure() layer; capture through locals.
     $applyCleanerSearchRef = $applyCleanerSearch
@@ -21754,6 +23838,11 @@ $RenderAllRules = {
     $prevStates = @{}
     foreach ($k in $cleanupCheckboxes.Keys) {
         $prevStates[$k] = [bool]$cleanupCheckboxes[$k].IsChecked
+    }
+    if ($PreviousStates) {
+        foreach ($k in $PreviousStates.Keys) {
+            $prevStates[$k] = [bool]$PreviousStates[$k]
+        }
     }
 
     # Resolve themed brushes once. The dialog is modal, so the palette cannot
@@ -21942,6 +24031,32 @@ $RenderAllRules = {
     & $applyCleanerSearchRef
 }.GetNewClosure()
 
+# Section headers are checkboxes in the row template. A click on one must apply
+# to that section's rules, so handle the bubbled button click at the list once
+# instead of attaching a handler to every realized row.
+if ($lstRules) {
+    $lstRules.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, [System.Windows.RoutedEventHandler]{
+            param($s, $e)
+            $viewModel = $ruleVirtualState.ViewModel
+            if (-not $viewModel) { return }
+
+            $source = $e.OriginalSource
+            while ($source -and -not ($source -is [System.Windows.Controls.CheckBox])) {
+                try { $source = [System.Windows.Media.VisualTreeHelper]::GetParent($source) }
+                catch { $source = $null }
+            }
+            if (-not $source) { return }
+
+            $row = $source.DataContext
+            if (-not $row -or [string]$row.Kind -ne "Section") { return }
+
+            $searchText = [string]$txtSearch.Text
+            if ($searchText -eq "Search rules...") { $searchText = "" }
+            $filterActive = (-not [string]::IsNullOrWhiteSpace($searchText)) -or [bool]$showEnabledState.Enabled
+            $viewModel.SetSectionChecked([string]$row.Section, [bool]$source.IsChecked, $filterActive)
+        }.GetNewClosure())
+}
+
 $externalRuleState = @{
     Winapp2   = @()
     Winapp3   = @()
@@ -21955,7 +24070,87 @@ $renderCurrentCleanerRules = {
     if ($externalRuleState.CleanerML) { $combined += @($externalRuleState.CleanerML) }
     # Flatten the array explicitly before passing it to the renderer
     $flatCombined = @($combined | ForEach-Object { $_ })
-    & $RenderAllRules -allRules $flatCombined
+
+    if (-not $acceleratorUiState.Checked) {
+        $acceleratorUiState.Available = Initialize-WmtCleanerAccelerator -Dispatcher $dialog.Dispatcher
+        $acceleratorUiState.Checked = $true
+    }
+
+    $previousStates = @{}
+    if ($acceleratorUiState.Available -and $lstRules) {
+        if ($ruleVirtualState.ViewModel) {
+            try { $previousStates = $ruleVirtualState.ViewModel.GetCheckedMap() } catch {}
+            try { $ruleVirtualState.ViewModel.Detach() } catch {}
+            $ruleVirtualState.ViewModel = $null
+            $lstRules.ItemsSource = $null
+        }
+        elseif ($cleanupCheckboxes.Count -gt 0) {
+            # Recover state from a previous legacy render if a virtual view
+            # failed once and a later re-render succeeds.
+            foreach ($key in $cleanupCheckboxes.Keys) {
+                try { $previousStates[[string]$key] = [bool]$cleanupCheckboxes[$key].IsChecked } catch {}
+            }
+        }
+
+        # Previous checkbox state wins over saved state, just as the legacy
+        # renderer did when it rebuilt the panel after loading external rules.
+        $stateMap = @{}
+        if ($savedStates) {
+            foreach ($key in $savedStates.Keys) { $stateMap[[string]$key] = [bool]$savedStates[$key] }
+        }
+        foreach ($key in $previousStates.Keys) { $stateMap[[string]$key] = [bool]$previousStates[$key] }
+
+        try {
+            $viewModel = [Wmt.Cleaner.CleanerViewModel]::new(
+                $dialog.Dispatcher,
+                [object[]]$flatCombined,
+                $stateMap,
+                (New-WmtBrush "TextPrimary"),
+                (New-WmtBrush "TextSecondary"),
+                (New-WmtBrush "Accent"),
+                (New-WmtBrush "Warning"))
+            $ruleVirtualState.ViewModel = $viewModel
+            $lstRules.ItemsSource = $viewModel.View
+            $lstRules.Visibility = [System.Windows.Visibility]::Visible
+            if ($ruleFallbackScroll) { $ruleFallbackScroll.Visibility = [System.Windows.Visibility]::Collapsed }
+            & $applyCleanerSearch
+            return
+        }
+        catch {
+            Write-GuiLog "Virtual cleaner list unavailable: $($_.Exception.Message)"
+            if ($ruleVirtualState.ViewModel) {
+                try { $ruleVirtualState.ViewModel.Detach() } catch {}
+                $ruleVirtualState.ViewModel = $null
+            }
+            $lstRules.ItemsSource = $null
+            $lstRules.Visibility = [System.Windows.Visibility]::Collapsed
+        }
+    }
+
+    # Legacy renderer: used when runtime compilation is unavailable or the
+    # virtual list could not be initialized.
+    if ($ruleVirtualState.ViewModel) {
+        try { $ruleVirtualState.ViewModel.Detach() } catch {}
+        $ruleVirtualState.ViewModel = $null
+    }
+    if ($lstRules) { $lstRules.ItemsSource = $null; $lstRules.Visibility = [System.Windows.Visibility]::Collapsed }
+    if ($ruleFallbackScroll) { $ruleFallbackScroll.Visibility = [System.Windows.Visibility]::Visible }
+    & $RenderAllRules -allRules $flatCombined -PreviousStates $previousStates
+}.GetNewClosure()
+
+$persistCleanerSelectionState = {
+    $viewModel = $ruleVirtualState.ViewModel
+    if ($viewModel) {
+        try {
+            $checked = $viewModel.GetCheckedMap()
+            foreach ($key in $checked.Keys) { $currentSettings.TempCleanup[$key] = [bool]$checked[$key] }
+            return
+        }
+        catch {}
+    }
+    foreach ($key in $cleanupCheckboxes.Keys) {
+        $currentSettings.TempCleanup[$key] = [bool]$cleanupCheckboxes[$key].IsChecked
+    }
 }.GetNewClosure()
 
 & $renderCurrentCleanerRules
@@ -22181,9 +24376,7 @@ if ($btnApplyCleanerIntervals) { $btnApplyCleanerIntervals.Add_Click({
         # Persist the currently visible cleaner selection together with the
         # schedule. Auto-clean therefore uses exactly the checked rules shown in
         # this dialog even if the user has not pressed Analyze/Clean yet.
-        foreach ($key in $cleanupCheckboxes.Keys) {
-            $currentSettings.TempCleanup[$key] = [bool]$cleanupCheckboxes[$key].IsChecked
-        }
+        & $persistCleanerSelectionState
         $currentSettings.CleanerLocalRefreshMinutes = $localMinutes
         $currentSettings.CleanerRemoteCheckMinutes = $remoteMinutes
         $currentSettings.CleanerAutoCleanMinutes = $autoMinutes
@@ -22283,6 +24476,7 @@ if ($btnShowEnabled) {
 
 $dialog.Add_Closed({
         try { $searchDelayTimer.Stop() } catch {}
+        try { if ($ruleVirtualState.ViewModel) { $ruleVirtualState.ViewModel.Detach() } } catch {}
     }.GetNewClosure())
 
 $selectionState = @{ Result = $null }
@@ -22292,6 +24486,12 @@ $getSelectedCleanerItems = {
     $searchText = [string]$txtSearch.Text
     if ($searchText -eq "Search rules...") { $searchText = "" }
     $filterActive = -not [string]::IsNullOrWhiteSpace($searchText)
+    if ($ruleVirtualState.ViewModel) {
+        foreach ($item in @($ruleVirtualState.ViewModel.GetSelectedRules($filterActive))) {
+            [void]$selectedItems.Add($item)
+        }
+        return , $selectedItems
+    }
     foreach ($key in $cleanupCheckboxes.Keys) {
         $cb = $cleanupCheckboxes[$key]
         $isVisibleForAction = (-not $filterActive) -or ($cb.Visibility -eq [System.Windows.Visibility]::Visible -and $cb.Parent.Visibility -eq [System.Windows.Visibility]::Visible)
@@ -22318,9 +24518,7 @@ $submitCleanupSelection = {
         return
     }
 
-    foreach ($key in $cleanupCheckboxes.Keys) {
-        $currentSettings.TempCleanup[$key] = [bool]$cleanupCheckboxes[$key].IsChecked
-    }
+    & $persistCleanerSelectionState
     $currentSettings.LoadWinapp2 = $toggleState.Winapp2
     $currentSettings.LoadCleanerML = $toggleState.CleanerML
     $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
@@ -24898,6 +27096,11 @@ if ($Automatic) {
 
 # Background worker entry points are evaluated here, before the main WMT window
 # is created. This keeps scheduled cleaner work independent of the UI process.
+# Start the optional Cleaner accelerator compile while the rest of the window
+# is built; Cleaner falls back to the PowerShell renderer if this fails.
+if (-not $AutoCleanWorker) {
+    try { Start-WmtCleanerAcceleratorCompile } catch {}
+}
 if ($AutoCleanWorker) {
     $resultPath = if ([string]::IsNullOrWhiteSpace($AutoCleanResultPath)) { Join-Path (Get-DataPath) "cleaner-auto-last.json" } else { $AutoCleanResultPath }
     try {

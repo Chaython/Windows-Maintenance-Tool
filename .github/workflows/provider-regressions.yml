@@ -3940,6 +3940,7 @@ jobs:
               "Read-WmtJsonRuleCache",
               "Read-WmtSharedTextFile",
               "ConvertTo-WmtRegistryProviderPath",
+              "Test-WmtCleanerAcceleratorReady",
               "Test-WmtCleanerMlWindowsPath",
               "Test-WmtCleanerMlGenericEvidenceRoot",
               "Test-WmtCleanerMlPathEvidence",
