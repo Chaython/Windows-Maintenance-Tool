@@ -352,16 +352,37 @@ jobs:
 
           foreach ($name in @(
                   'Invoke-WmtProcess',
+                  'Get-WmtCanonicalProviderKey',
+                  'Get-WmtUpdateActionTimeoutSeconds',
+                  'Initialize-WmtUpdateActionItems',
                   'Get-WmtPythonExecutablePath',
                   'ConvertTo-WmtPipPackageKey',
                   'ConvertFrom-WmtPipCheckText',
                   'Compare-WmtPipDependencyState',
-                  'Get-WmtPipCandidateConstraintConflicts'
+                  'Get-WmtPipCandidateConstraintConflicts',
+                  'Sort-WmtPipUpdateItemsByDependency',
+                  'ConvertTo-WmtTranscriptCommand'
               )) {
               Invoke-Expression (Get-ProductionFunctionText $name)
           }
 
           Assert-True ((ConvertTo-WmtPipPackageKey -Name 'Backports.ZSTD') -eq 'backports-zstd') 'Pip package names are not normalized according to PEP 503.'
+          $singlePipTimeout = Get-WmtUpdateActionTimeoutSeconds -ProviderKey 'pip' -ItemCount 1
+          $batchPipTimeout = Get-WmtUpdateActionTimeoutSeconds -ProviderKey 'pip' -ItemCount 12
+          Assert-True ($singlePipTimeout -ge 7200) 'The pip provider timeout can preempt the visible command timeout.'
+          Assert-True ($batchPipTimeout -gt $singlePipTimeout) 'The pip provider timeout does not scale with the selected batch size.'
+          Assert-True ($batchPipTimeout -ge (12 * 720)) 'The pip provider timeout does not reserve enough budget for every selected item and verification.'
+          $initializedPipItems = @(Initialize-WmtUpdateActionItems -Items @(
+                  [pscustomobject]@{
+                      Source = 'pip'
+                      Name = 'probe'
+                      Id = 'probe'
+                      Version = '1.0'
+                      Available = '2.0'
+                      PythonPath = 'C:\Python\python.exe'
+                  }
+              ))
+          Assert-True ($initializedPipItems.Count -eq 1 -and [string]$initializedPipItems[0].PythonPath -eq 'C:\Python\python.exe') 'The scan interpreter path was not retained by the update action item.'
           $checkText = @(
               'mitmproxy 12.3.2 has requirement urwid<=4.2.5,>=2.6.14, but you have urwid 5.3.1.',
               'parent 1.0 requires missing-child>=2, but it is not installed.'
@@ -415,6 +436,36 @@ jobs:
           $failedComparison = Compare-WmtPipDependencyState -Before $beforeState -After $failedState -PackageId 'child'
           Assert-True ($failedComparison.HasIssues) 'A failed pip dependency verification was treated as success.'
 
+          # Provider logs are enabled by default, so visible pip actions pass
+          # through the transcript wrapper. Execute that path with a harmless
+          # quoted executable to prove it reaches the child process instead of
+          # failing as an invalid standalone PowerShell expression.
+          $visibleTranscriptPath = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-visible-pip-' + [Guid]::NewGuid().ToString('N') + '.log')
+          $visibleExitCode = -1
+          $visibleFailureExitCode = -1
+          $visibleTranscriptText = ''
+          try {
+              $cmdExePath = [string](Get-Command 'cmd.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+              $quotedVisibleCommand = '"' + $cmdExePath + '" /d /c "echo WMT_PIP_VISIBLE_OK"'
+              $wrappedVisibleCommand = ConvertTo-WmtTranscriptCommand -Command $quotedVisibleCommand -TranscriptPath $visibleTranscriptPath
+              & cmd.exe /d /s /c $wrappedVisibleCommand *> $null
+              $visibleExitCode = $LASTEXITCODE
+              if (Test-Path -LiteralPath $visibleTranscriptPath -PathType Leaf) {
+                  $visibleTranscriptText = [System.IO.File]::ReadAllText($visibleTranscriptPath)
+              }
+
+              $quotedFailureCommand = '"' + $cmdExePath + '" /d /c "exit /b 7"'
+              $wrappedFailureCommand = ConvertTo-WmtTranscriptCommand -Command $quotedFailureCommand -TranscriptPath $visibleTranscriptPath
+              & cmd.exe /d /s /c $wrappedFailureCommand *> $null
+              $visibleFailureExitCode = $LASTEXITCODE
+          }
+          finally {
+              try { Remove-Item -LiteralPath $visibleTranscriptPath -Force -ErrorAction SilentlyContinue } catch {}
+          }
+          Assert-True ($visibleExitCode -eq 0) 'The visible pip transcript wrapper failed before invoking its quoted executable.'
+          Assert-True ($visibleTranscriptText -match 'WMT_PIP_VISIBLE_OK') 'The visible pip transcript wrapper did not capture the child command output.'
+          Assert-True ($visibleFailureExitCode -eq 7) 'The visible pip transcript wrapper did not preserve the child failure exit code.'
+
           # Use temporary distribution metadata to exercise the real Python
           # analyzer without installing anything or depending on CI packages.
           $fakeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-pip-conflict-' + [Guid]::NewGuid().ToString('N'))
@@ -457,6 +508,24 @@ jobs:
               Assert-True (-not [bool]$candidateRecord.candidate_satisfied) 'Pip candidate analysis did not detect that the installed version remained behind.'
               Assert-True (@($candidateRecord.conflicts).Count -eq 1) 'Pip candidate analysis did not detect the dependent requirement.'
               Assert-True ([string]$candidateRecord.conflicts[0].dependent -eq 'wmt-pip-regression-parent') 'Pip candidate analysis attributed the conflict to the wrong package.'
+              Assert-True (-not [bool]$candidateRecord.conflicts[0].coordinated) 'Pip candidate analysis treated an unselected installed dependent as a coordinated update.'
+              $coordinatedState = Get-WmtPipCandidateConstraintConflicts `
+                  -PythonPath ([string]$pythonPath) `
+                  -Packages @(
+                      [PSCustomObject]@{ Name = 'wmt-pip-regression-parent'; Available = '2.0' },
+                      [PSCustomObject]@{ Name = 'wmt-pip-regression-child'; Available = '2.0' }
+                  )
+              Assert-True ($coordinatedState.Success) ("Coordinated pip candidate analysis failed: " + [string]$coordinatedState.Error)
+              $coordinatedChild = @($coordinatedState.Packages | Where-Object { [string]$_.package_key -eq 'wmt-pip-regression-child' } | Select-Object -First 1)
+              Assert-True ($coordinatedChild.Count -eq 1 -and @($coordinatedChild[0].conflicts).Count -eq 1) 'Coordinated pip candidate analysis did not retain the dependent conflict.'
+              Assert-True ([bool]$coordinatedChild[0].conflicts[0].coordinated) 'Pip candidate analysis did not identify a selected dependent as coordinated.'
+              $orderedPipItems = @(Sort-WmtPipUpdateItemsByDependency `
+                      -Items @(
+                          [PSCustomObject]@{ Source = 'pip'; Id = 'wmt-pip-regression-child'; Name = 'child'; Available = '2.0' },
+                          [PSCustomObject]@{ Source = 'pip'; Id = 'wmt-pip-regression-parent'; Name = 'parent'; Available = '2.0' }
+                      ) `
+                      -Conflicts @($coordinatedState.Conflicts))
+              Assert-True ($orderedPipItems.Count -eq 2 -and [string]$orderedPipItems[0].Id -eq 'wmt-pip-regression-parent') 'Pip updates were not ordered so a selected dependent is updated before its constrained target.'
           }
           finally {
               $env:PYTHONPATH = $oldPythonPath
@@ -480,9 +549,13 @@ jobs:
           Assert-True ($afterIndex -gt $commandIndex) 'Pip dependency state is not verified after the update command.'
           Assert-True ($resultIndex -gt $afterIndex) 'A failed pip dependency verification can still be reported as success.'
           Assert-True ($source -match '\$pInfo\.FileName\s*=\s*\[string\]\$PythonPath') 'The pip scan does not use the resolved Python interpreter.'
-          Assert-True ($source.Contains('$pipPythonCommand = ''"'' + $pythonExePath.Replace')) 'The pip action does not use the resolved Python interpreter.'
+          Assert-True ($source -match 'PythonPath\s*=\s*\[string\]\$PythonPath') 'The pip scan row does not carry its resolved interpreter into the update action.'
+          Assert-True ($source.Contains('$pipPythonCommand = ''"'' + $itemPythonPath.Replace')) 'The pip action does not use the interpreter recorded by the scan.'
+          Assert-True ($workerText.Contains('$pipCandidatePackages') -and $workerText.Contains('Sort-WmtPipUpdateItemsByDependency')) 'The pip action worker does not coordinate selected dependent and target updates.'
+          Assert-True ($workerText.Contains('$visibleCommandTimeoutSeconds')) 'The visible pip command does not use its own process-tree timeout.'
+          Assert-True ($source -match 'Get-WmtUpdateActionTimeoutSeconds\s+`?\s*-ProviderKey[\s\S]{0,160}-ItemCount\s+\$providerGroupItems\.Count') 'The pip provider group deadline does not account for the selected item count.'
 
-          Write-Host 'PASS: pip conflict parsing, metadata analysis, state comparison, and action verification.'
+          Write-Host 'PASS: pip conflict parsing, metadata analysis, state comparison, coordinated ordering, interpreter carry-over, visible execution, and action verification.'
 
       - name: Test Steam ownership duplicate-filter seeding
         shell: powershell

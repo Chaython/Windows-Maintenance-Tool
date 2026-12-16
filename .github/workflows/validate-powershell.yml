@@ -6116,6 +6116,7 @@ jobs:
           # Assert that production declarations are top-level and precede the
           # first session-state builder before loading them for this test.
           $requiredPoolHelpers = @(
+              'Invoke-WmtProcess',
               'ConvertTo-Int',
               'Get-WmtCapabilityStateInfo',
               'Get-WmtOptionalFeatureStateInfo',
@@ -6138,7 +6139,8 @@ jobs:
               'ConvertFrom-WmtPipCheckText',
               'Get-WmtPipDependencyState',
               'Compare-WmtPipDependencyState',
-              'Get-WmtPipCandidateConstraintConflicts'
+              'Get-WmtPipCandidateConstraintConflicts',
+              'Sort-WmtPipUpdateItemsByDependency'
           )
           foreach ($helperName in $requiredPoolHelpers) {
               $helperAst = $ast.Find({
@@ -6216,6 +6218,16 @@ jobs:
           $pipBefore = [pscustomobject]@{ VerificationFailed = $false; Conflicts = @(); Error = '' }
           $pipAfter = [pscustomobject]@{ VerificationFailed = $false; Conflicts = @($pipConflicts[0]); Error = '' }
           $pipComparison = Compare-WmtPipDependencyState -Before $pipBefore -After $pipAfter -PackageId 'child'
+          $pipDependencyState = Get-WmtPipDependencyState
+          $pipCandidateRuntimeState = Get-WmtPipCandidateConstraintConflicts -Packages @(
+              [pscustomobject]@{ Name = 'wmt-pooled-pip-probe'; Available = '1.0' }
+          )
+          $pipSortItems = @(
+              [pscustomobject]@{ Source = 'pip'; Id = 'child'; Name = 'child'; Available = '2.0' },
+              [pscustomobject]@{ Source = 'pip'; Id = 'parent'; Name = 'parent'; Available = '2.0' }
+          )
+          $pipSortConflict = [pscustomobject]@{ dependent_key = 'parent'; package_key = 'child' }
+          $pipSortedItems = @(Sort-WmtPipUpdateItemsByDependency -Items $pipSortItems -Conflicts @($pipSortConflict))
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6236,6 +6248,9 @@ jobs:
               PipPackageKey = $pipPackageKey
               PipConflictCount = $pipConflicts.Count
               PipConflictDetected = $pipComparison.HasIssues
+              PipDependencyVerified = ([bool]$pipDependencyState.Success -and -not [bool]$pipDependencyState.VerificationFailed)
+              PipCandidateRuntimeSuccess = [bool]$pipCandidateRuntimeState.Success
+              PipSortedFirst = [string]$pipSortedItems[0].Id
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6261,10 +6276,13 @@ jobs:
                   -not $helperResult[0].SettingsTextOk -or
                   $helperResult[0].PipPackageKey -ne 'backports-zstd' -or
                   $helperResult[0].PipConflictCount -ne 1 -or
-                  -not $helperResult[0].PipConflictDetected) {
+                  -not $helperResult[0].PipConflictDetected -or
+                  -not $helperResult[0].PipDependencyVerified -or
+                  -not $helperResult[0].PipCandidateRuntimeSuccess -or
+                  $helperResult[0].PipSortedFirst -ne 'parent') {
                   throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
               }
-              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, and pip-conflict helpers execute inside the pooled InitialSessionState."
+              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
           }
           finally {
               try { if ($helperPs) { $helperPs.Dispose() } } catch {}
