@@ -55748,6 +55748,99 @@ if ($AttemptedFailure) {
 }
 }
 
+function Get-WmtPipSkipReasonFromWorkerLine {
+param([string]$Line)
+
+$match = [regex]::Match([string]$Line, '^PIP_SKIP_REASON:(\d+):(.+)$')
+if (-not $match.Success) { return $null }
+$actionIndex = 0
+try { $actionIndex = [int]$match.Groups[1].Value } catch { return $null }
+if ($actionIndex -le 0) { return $null }
+
+$reasonText = ""
+try {
+    $decodedBytes = [Convert]::FromBase64String($match.Groups[2].Value.Trim())
+    $reasonText = [Text.Encoding]::UTF8.GetString($decodedBytes)
+}
+catch { return $null }
+$reasonText = $reasonText.Trim()
+if ([string]::IsNullOrWhiteSpace($reasonText)) { return $null }
+
+return [PSCustomObject]@{
+    ActionIndex = $actionIndex
+    Reason      = $reasonText
+}
+}
+
+function Set-WmtUpdateSkipReasonUi {
+param(
+    [int]$ActionIndex = 0,
+    [string]$PackageName = "",
+    [string]$Reason = ""
+)
+
+$reasonText = ([string]$Reason).Trim()
+if ([string]::IsNullOrWhiteSpace($reasonText)) { return }
+$packageText = ([string]$PackageName).Trim()
+if ([string]::IsNullOrWhiteSpace($packageText)) {
+    $actionItems = @($script:WingetActionItems)
+    if ($ActionIndex -ge 1 -and $ActionIndex -le $actionItems.Count) {
+        try {
+            if ($actionItems[$ActionIndex - 1].PSObject.Properties["Name"]) {
+                $packageText = ([string]$actionItems[$ActionIndex - 1].Name).Trim()
+            }
+        }
+        catch {}
+    }
+}
+if ([string]::IsNullOrWhiteSpace($packageText)) { $packageText = "item $ActionIndex" }
+
+if (-not ($script:WingetActionSkipIssues -is [System.Collections.Generic.List[string]])) {
+    $script:WingetActionSkipIssues = New-Object System.Collections.Generic.List[string]
+}
+if (-not ($script:WingetActionSkipIssueKeys -is [System.Collections.IDictionary])) {
+    $script:WingetActionSkipIssueKeys = @{}
+}
+$issueKey = if ($ActionIndex -gt 0) { "pip-skip|$ActionIndex" } else { "pip-skip|$packageText|$reasonText" }
+if ($script:WingetActionSkipIssueKeys.ContainsKey($issueKey)) { return }
+$script:WingetActionSkipIssueKeys[$issueKey] = $true
+
+$skipText = "$packageText - $reasonText"
+[void]$script:WingetActionSkipIssues.Add($skipText)
+if ($lblWingetStatus) {
+    $actionLabel = ([string]$script:WingetActiveAction).Trim()
+    if ([string]::IsNullOrWhiteSpace($actionLabel)) { $actionLabel = "Update" }
+    $lblWingetStatus.Text = "$actionLabel skipped: $skipText"
+    $lblWingetStatus.Visibility = "Visible"
+}
+}
+
+function Get-WmtUpdateCompletionStatusText {
+param(
+    [string]$ActionName = "Update",
+    [int]$DoneCount = 0,
+    [int]$TotalCount = 0,
+    [int]$FailedCount = 0,
+    [object[]]$SkipIssues = @()
+)
+
+$actionLabel = ([string]$ActionName).Trim()
+if ([string]::IsNullOrWhiteSpace($actionLabel)) { $actionLabel = "Action" }
+$text = if ($FailedCount -gt 0) {
+    "$actionLabel completed with failures. $DoneCount/$TotalCount done."
+}
+else {
+    "$actionLabel completed. $DoneCount/$TotalCount done."
+}
+$skipIssueList = @($SkipIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+if ($skipIssueList.Count -gt 0) {
+    $lastSkipIssue = ([string]$skipIssueList[$skipIssueList.Count - 1]).Trim()
+    if ($lastSkipIssue.Length -gt 700) { $lastSkipIssue = $lastSkipIssue.Substring(0, 700) + '...' }
+    $text = "$text Skipped update: $lastSkipIssue"
+}
+return $text
+}
+
 function Set-WmtUpdateLastResultUi {
 param(
     [string]$ResultCode,
@@ -55815,11 +55908,13 @@ param(
     [int]$PreflightSkippedCount = 0,
     [object[]]$Issues = @(),
     [object[]]$FailureIssues = @(),
-    [object[]]$AttemptedFailureIssues = @()
+    [object[]]$AttemptedFailureIssues = @(),
+    [object[]]$SkipIssues = @()
 )
 
 if (-not $lblWingetLastResult) { return }
 $issueList = @($Issues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+$skipIssueList = @($SkipIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
 $failureList = @($FailureIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
 if ($failureList.Count -eq 0 -and $script:WingetActionFailureIssues -and $script:WingetActionFailureIssues.Count -gt 0) {
     $failureList = @($script:WingetActionFailureIssues.ToArray())
@@ -55866,6 +55961,11 @@ elseif ($SkippedCount -gt 0 -or $PreflightSkippedCount -gt 0) {
 else {
     $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText, $FailedCount failed."
     $brush = [System.Windows.Media.Brushes]::LightGreen
+}
+if ($skipIssueList.Count -gt 0) {
+    $lastSkipIssue = ([string]$skipIssueList[$skipIssueList.Count - 1]).Trim()
+    if ($lastSkipIssue.Length -gt 700) { $lastSkipIssue = $lastSkipIssue.Substring(0, 700) + '...' }
+    $text = "$text Skipped update: $lastSkipIssue"
 }
 
 $lblWingetLastResult.Text = $text
@@ -56815,6 +56915,8 @@ $script:WingetActionCompletionIssues = New-Object System.Collections.Generic.Lis
 $script:WingetActionFailureIssues = New-Object System.Collections.Generic.List[string]
 $script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Generic.List[string]
 $script:WingetActionIssueKeys = @{}
+$script:WingetActionSkipIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionSkipIssueKeys = @{}
 $ignoreRunningAppWarning = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "IgnoreRunningAppWarning")
 $attemptWithRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AttemptWithRunningApps")
 $autoUpdateBypassRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AutoUpdateBypassRunningApps")
@@ -61168,6 +61270,17 @@ exit /b %WMT_EXIT%
         }
 
         if ($skipReason) {
+            if ($isStandardPipAction -and $act -eq "Update") {
+                # Carry the exact dependency-skip reason to the UI through a
+                # structured worker message. The LOG line remains the
+                # human-readable transcript, while this message lets the
+                # Package Updates header retain the reason without parsing
+                # provider-specific log text.
+                $encodedSkipReason = [Convert]::ToBase64String(
+                    [Text.Encoding]::UTF8.GetBytes([string]$skipReason)
+                )
+                Write-Output "PIP_SKIP_REASON:${index}:$encodedSkipReason"
+            }
             Write-Output "LOG:[$act][$index/$total] SKIPPED: $name - $skipReason"
             Write-Output "RESULT:${index}:SKIPPED:$name"
             continue
@@ -62007,6 +62120,25 @@ $script:ProcessWingetLines = {
             }
             continue
         }
+        $pipSkipReason = Get-WmtPipSkipReasonFromWorkerLine -Line $line
+        if ($pipSkipReason) {
+            $skipPackageName = ""
+            $actionItems = @($script:WingetActionItems)
+            $skipActionIndex = [int]$pipSkipReason.ActionIndex
+            if ($skipActionIndex -ge 1 -and $skipActionIndex -le $actionItems.Count) {
+                try {
+                    if ($actionItems[$skipActionIndex - 1].PSObject.Properties["Name"]) {
+                        $skipPackageName = [string]$actionItems[$skipActionIndex - 1].Name
+                    }
+                }
+                catch {}
+            }
+            Set-WmtUpdateSkipReasonUi `
+                -ActionIndex $skipActionIndex `
+                -PackageName $skipPackageName `
+                -Reason ([string]$pipSkipReason.Reason)
+            continue
+        }
         if ($line -match "^RESULT:(\d+):(SUCCESS|SKIPPED|FAILED|CANCELLED):(.*)$") {
             $doneIndex = [int]$matches[1]
             $result = $matches[2]
@@ -62246,13 +62378,19 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                     return
                 }
                 Unregister-WmtUiPollOperation -Name "WingetAction"
+                $completionSkipIssues = @()
+                if ($script:WingetActionSkipIssues) { $completionSkipIssues = @($script:WingetActionSkipIssues.ToArray()) }
                 if ($script:WingetActiveAction) {
+                    $lblWingetStatus.Text = Get-WmtUpdateCompletionStatusText `
+                        -ActionName ([string]$script:WingetActiveAction) `
+                        -DoneCount ([int]$script:WingetProgressDone) `
+                        -TotalCount ([int]$script:WingetProgressTotal) `
+                        -FailedCount ([int]$script:WingetProgressFailed) `
+                        -SkipIssues $completionSkipIssues
                     if ($script:WingetProgressFailed -gt 0) {
-                        $lblWingetStatus.Text = "$($script:WingetActiveAction) completed with failures. $($script:WingetProgressDone)/$($script:WingetProgressTotal) done."
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed with $($script:WingetProgressFailed) failure(s)."
                     }
                     else {
-                        $lblWingetStatus.Text = "$($script:WingetActiveAction) completed. $($script:WingetProgressDone)/$($script:WingetProgressTotal) done."
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed."
                     }
                 }
@@ -62270,7 +62408,8 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                     -PreflightSkippedCount ([int]$script:WingetPreflightSkippedCount) `
                     -Issues $completionIssues `
                     -FailureIssues $completionFailureIssues `
-                    -AttemptedFailureIssues $completionAttemptedFailureIssues
+                    -AttemptedFailureIssues $completionAttemptedFailureIssues `
+                    -SkipIssues $completionSkipIssues
 
                 $script:WingetCurrentIndex = 0
                 $script:WingetCurrentPercent = 0
@@ -62345,10 +62484,15 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                         $script:WmtAutoInstallSuppressNextScan = $true
                     }
                     # The verification scan normally clears the top result line.
-                    # Preserve a completed failure summary so an attempted
-                    # update's real error remains visible after later successes.
+                    # Preserve completed failure and dependency-skip summaries so
+                    # the real error or incompatibility remains visible after a
+                    # later successful update triggers the verification scan.
+                    $hasDependencySkipIssue = (
+                        $script:WingetActionSkipIssues -and
+                        $script:WingetActionSkipIssues.Count -gt 0
+                    )
                     $script:WmtPreserveUpdateResultOnNextScan = (
-                        [int]$script:WingetProgressFailed -gt 0 -and
+                        ([int]$script:WingetProgressFailed -gt 0 -or $hasDependencySkipIssue) -and
                         $lblWingetLastResult -and
                         -not [string]::IsNullOrWhiteSpace([string]$lblWingetLastResult.Text)
                     )

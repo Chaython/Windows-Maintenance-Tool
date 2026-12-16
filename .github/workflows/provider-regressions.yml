@@ -558,6 +558,9 @@ jobs:
           Assert-True ($workerText.Contains('$pipCandidatePackages') -and $workerText.Contains('Sort-WmtPipUpdateItemsByDependency')) 'The pip action worker does not coordinate selected dependent and target updates.'
           Assert-True ($workerText.Contains('$visibleCommandTimeoutSeconds')) 'The visible pip command does not use its own process-tree timeout.'
           Assert-True ($source -match 'Get-WmtUpdateActionTimeoutSeconds\s+`?\s*-ProviderKey[\s\S]{0,160}-ItemCount\s+\$providerGroupItems\.Count') 'The pip provider group deadline does not account for the selected item count.'
+          Assert-True ($source -match 'PIP_SKIP_REASON' -and $source -match 'Set-WmtUpdateSkipReasonUi') 'The pip dependency skip reason is not connected to the Package Updates header.'
+          Assert-True ($source -match '\$script:WmtPreserveUpdateResultOnNextScan[\s\S]{0,500}\$hasDependencySkipIssue') 'The verification scan can erase a retained pip dependency skip reason.'
+          Assert-True ($source -match '-SkipIssues\s+\$completionSkipIssues') 'The final completion summary does not receive the pip dependency skip reason.'
 
           Write-Host 'PASS: pip conflict parsing, metadata analysis, state comparison, coordinated ordering, interpreter carry-over, visible execution, and action verification.'
 
@@ -595,7 +598,11 @@ jobs:
               if (-not $node) { throw "Missing production function: $Name" }
               return $node.Extent.Text
           }
-          foreach ($name in @('ConvertTo-WmtPipPackageKey', 'Sort-WmtPipUpdateItemsByDependency')) {
+          foreach ($name in @(
+                  'ConvertTo-WmtPipPackageKey',
+                  'Sort-WmtPipUpdateItemsByDependency',
+                  'Get-WmtPipSkipReasonFromWorkerLine'
+              )) {
               Invoke-Expression (Get-ProductionFunctionText $name)
           }
 
@@ -878,8 +885,14 @@ jobs:
           Assert-True ($script:WorkerDirectCalls.Count -eq 0) 'An update blocked by an unselected installed dependent was executed.'
           Assert-True (($blockingOutput -join "`n") -match 'SKIPPED: Child - the latest version 2.0 conflicts with installed dependency requirements') 'The unselected dependency blocker was not reported as skipped with a reason.'
           Assert-True (($blockingOutput -join "`n") -match 'RESULT:1:SKIPPED:Child') 'The unselected dependency blocker did not produce a skipped result.'
+          $blockingSkipLine = @($blockingOutput | Where-Object { [string]$_ -like 'PIP_SKIP_REASON:1:*' } | Select-Object -First 1)
+          Assert-True ($blockingSkipLine.Count -eq 1) 'The pip dependency skip reason was not carried to the UI through the structured worker message.'
+          $parsedBlockingSkip = Get-WmtPipSkipReasonFromWorkerLine -Line ([string]$blockingSkipLine[0])
+          $expectedBlockingReason = 'the latest version 2.0 conflicts with installed dependency requirements: installed-parent 1.0 requires child<2.0, but the latest available version is 2.0'
+          Assert-True ($null -ne $parsedBlockingSkip -and [int]$parsedBlockingSkip.ActionIndex -eq 1) 'The structured pip dependency skip message did not retain its action index.'
+          Assert-True ([string]$parsedBlockingSkip.Reason -eq $expectedBlockingReason) 'The structured pip dependency skip message did not retain the exact skip reason.'
 
-          Write-Host 'PASS: pip worker candidate version propagation, ordering, skip classification, headless/visible interpreter and timeout dispatch, and result reporting.'
+          Write-Host 'PASS: pip worker candidate version propagation, ordering, skip classification, structured skip-reason delivery, headless/visible interpreter and timeout dispatch, and result reporting.'
 
       - name: Test Steam ownership duplicate-filter seeding
         shell: powershell
@@ -3000,6 +3013,80 @@ jobs:
               finally {
                   $script:lblWingetLastResult = $previousLabel
                   $script:WingetActionCompletionIssues = $previousIssues
+                  $script:WingetActionFailureIssues = $previousFailureIssues
+                  $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
+                  $script:WingetActionIssueKeys = $previousIssueKeys
+              }
+          }
+
+          Test-Case 'Pip dependency skip reason stays in the update header and completion summary' {
+              $previousStatusLabel = $script:lblWingetStatus
+              $previousLastResultLabel = $script:lblWingetLastResult
+              $previousActionItems = $script:WingetActionItems
+              $previousActiveAction = $script:WingetActiveAction
+              $previousSkipIssues = $script:WingetActionSkipIssues
+              $previousSkipIssueKeys = $script:WingetActionSkipIssueKeys
+              $previousCompletionIssues = $script:WingetActionCompletionIssues
+              $previousFailureIssues = $script:WingetActionFailureIssues
+              $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
+              $previousIssueKeys = $script:WingetActionIssueKeys
+              try {
+                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:WingetActionItems = @(
+                      [pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip' }
+                  )
+                  $script:WingetActiveAction = 'Update'
+                  $script:WingetActionSkipIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionSkipIssueKeys = @{}
+                  $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionIssueKeys = @{}
+
+                  $processorAssignment = $ast.Find({
+                          param($candidate)
+                          $candidate -is [Management.Automation.Language.AssignmentStatementAst] -and
+                          $candidate.Left.Extent.Text -eq '$script:ProcessWingetLines'
+                      }, $true)
+                  Assert ($null -ne $processorAssignment) 'The package-update output processor is missing.'
+                  $processorText = [string]$processorAssignment.Right.Expression.Extent.Text
+                  $processorText = $processorText.Substring(1, $processorText.Length - 2)
+                  $processorScript = [scriptblock]::Create($processorText)
+                  $dependencyReason = 'the latest version 2.0 conflicts with installed dependency requirements: installed-parent 1.0 requires child<2.0, but the latest available version is 2.0'
+                  $encodedReason = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dependencyReason))
+                  & $processorScript @("PIP_SKIP_REASON:1:$encodedReason") $null
+
+                  Assert ($script:lblWingetStatus.Text -match 'Update skipped: Child' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The pip dependency skip reason was not shown in the Package Updates header status.'
+                  Assert ($script:WingetActionSkipIssues.Count -eq 1 -and [string]$script:WingetActionSkipIssues[0] -match [regex]::Escape($dependencyReason)) 'The pip dependency skip reason was not retained for the completion summary.'
+
+                  $completionStatus = Get-WmtUpdateCompletionStatusText `
+                      -ActionName 'Update' `
+                      -DoneCount 1 `
+                      -TotalCount 2 `
+                      -FailedCount 0 `
+                      -SkipIssues @($script:WingetActionSkipIssues.ToArray())
+                  Assert ($completionStatus -match 'Skipped update: Child' -and $completionStatus -match [regex]::Escape($dependencyReason)) 'The completed Package Updates header did not retain the pip dependency skip reason.'
+
+                  Set-WmtUpdateCompletionSummaryUi `
+                      -TotalCount 2 `
+                      -SuccessCount 1 `
+                      -SkippedCount 1 `
+                      -FailedCount 1 `
+                      -Issues @() `
+                      -FailureIssues @('Access is denied') `
+                      -AttemptedFailureIssues @() `
+                      -SkipIssues @($script:WingetActionSkipIssues.ToArray())
+                  Assert ($script:lblWingetLastResult.Text -match 'Access is denied' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The final completion summary hid the pip dependency skip reason.'
+              }
+              finally {
+                  $script:lblWingetStatus = $previousStatusLabel
+                  $script:lblWingetLastResult = $previousLastResultLabel
+                  $script:WingetActionItems = $previousActionItems
+                  $script:WingetActiveAction = $previousActiveAction
+                  $script:WingetActionSkipIssues = $previousSkipIssues
+                  $script:WingetActionSkipIssueKeys = $previousSkipIssueKeys
+                  $script:WingetActionCompletionIssues = $previousCompletionIssues
                   $script:WingetActionFailureIssues = $previousFailureIssues
                   $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
                   $script:WingetActionIssueKeys = $previousIssueKeys
