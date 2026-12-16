@@ -608,24 +608,37 @@ jobs:
           $workerLiteralText = [string]$workerAssignment.Right.Expression.Extent.Text
           $workerBodyText = $workerLiteralText.Substring(1, $workerLiteralText.Length - 2)
           Assert-True ($workerBodyText.Contains('function Invoke-WmtPipDirect {')) 'The production pip dispatcher is missing from the provider action worker.'
-          # Keep the production dispatcher available for source-level checks,
-          # but observe the worker's actual dispatch arguments in this test.
+          Assert-True ($workerBodyText.Contains('function Invoke-VisibleCmd {')) 'The production visible command runner is missing from the provider action worker.'
+          # Keep the production runners available for source-level checks, but
+          # observe the worker's actual dispatch arguments in this test.
           $workerText = $workerBodyText.Replace(
               'function Invoke-WmtPipDirect {',
               'function Invoke-WmtPipDirectProduction {'
+          )
+          $workerText = $workerText.Replace(
+              'function Invoke-VisibleCmd {',
+              'function Invoke-VisibleCmdProduction {'
           )
           $workerScript = [ScriptBlock]::Create($workerText)
 
           $script:WorkerMode = 'coordinated'
           $script:WorkerCandidateCalls = New-Object System.Collections.Generic.List[object]
           $script:WorkerDirectCalls = New-Object System.Collections.Generic.List[object]
+          $script:WorkerVisibleCalls = New-Object System.Collections.Generic.List[object]
 
           function Get-WmtPipCandidateConstraintConflicts {
               param([string]$PythonPath = '', [object[]]$Packages = @())
               $names = @($Packages | ForEach-Object { [string]$_.Name })
+              $candidates = @($Packages | ForEach-Object {
+                      [PSCustomObject]@{
+                          Name = [string]$_.Name
+                          Available = [string]$_.Available
+                      }
+                  })
               $script:WorkerCandidateCalls.Add([PSCustomObject]@{
                       PythonPath = [string]$PythonPath
                       Names = @($names)
+                      Candidates = @($candidates)
                       Count = @($names).Count
                   })
               $records = New-Object System.Collections.Generic.List[object]
@@ -633,18 +646,19 @@ jobs:
               foreach ($package in @($Packages)) {
                   $name = [string]$package.Name
                   $key = ConvertTo-WmtPipPackageKey -Name $name
+                  $available = [string]$package.Available
                   $packageConflicts = @()
                   if ($script:WorkerMode -eq 'coordinated' -and $name -eq 'child' -and @($names).Count -gt 1) {
                       $conflict = [PSCustomObject]@{
                           package = 'child'
                           package_key = $key
-                          candidate = '2.0'
+                          candidate = $available
                           dependent = 'parent'
                           dependent_key = 'parent'
-                          dependent_version = '2.0'
+                          dependent_version = '2.1'
                           coordinated = $true
                           requirement = '<2.0'
-                          message = 'parent 2.0 requires child<2.0, but the latest available version is 2.0'
+                          message = "parent 2.1 requires child<2.0, but the latest available version is $available"
                       }
                       $packageConflicts = @($conflict)
                       $conflicts.Add($conflict)
@@ -653,13 +667,13 @@ jobs:
                       $conflict = [PSCustomObject]@{
                           package = 'child'
                           package_key = $key
-                          candidate = '2.0'
+                          candidate = $available
                           dependent = 'installed-parent'
                           dependent_key = 'installed-parent'
                           dependent_version = '1.0'
                           coordinated = $false
                           requirement = '<2.0'
-                          message = 'installed-parent 1.0 requires child<2.0, but the latest available version is 2.0'
+                          message = "installed-parent 1.0 requires child<2.0, but the latest available version is $available"
                       }
                       $packageConflicts = @($conflict)
                       $conflicts.Add($conflict)
@@ -667,7 +681,7 @@ jobs:
                   $records.Add([PSCustomObject]@{
                           package = $name
                           package_key = $key
-                          candidate = [string]$package.Available
+                          candidate = $available
                           installed_version = '1.0'
                           candidate_satisfied = $true
                           conflicts = @($packageConflicts)
@@ -719,21 +733,47 @@ jobs:
                   TerminationFailed = $false
               }
           }
+          function Invoke-VisibleCmd {
+              param(
+                  [string]$command,
+                  [string]$title,
+                  [int]$HoldSeconds = 0,
+                  [int]$TimeoutSeconds = 7200,
+                  [string]$TranscriptPath = ''
+              )
+              $script:WorkerVisibleCalls.Add([PSCustomObject]@{
+                      Command = [string]$command
+                      Title = [string]$title
+                      HoldSeconds = [int]$HoldSeconds
+                      TimeoutSeconds = [int]$TimeoutSeconds
+                      TranscriptPath = [string]$TranscriptPath
+                  })
+              return [PSCustomObject]@{
+                  ExitCode = 0
+                  TimedOut = $false
+              }
+          }
 
-          function New-WorkerItem([string]$Name, [string]$PythonPath, [int]$ActionIndex) {
+          function New-WorkerItem(
+              [string]$Name,
+              [string]$PythonPath,
+              [int]$ActionIndex,
+              [string]$Available = '2.0',
+              [bool]$Headless = $true
+          ) {
               return [PSCustomObject]@{
                   Source = 'pip'
                   Name = $Name
                   Id = $Name.ToLowerInvariant()
                   Version = '1.0'
-                  Available = '2.0'
+                  Available = $Available
                   PythonPath = $PythonPath
                   ProviderLogFilesEnabled = $false
-                  ProviderHeadlessEnabled = $true
+                  ProviderHeadlessEnabled = $Headless
                   WmtActionIndex = $ActionIndex
               }
           }
-          function Invoke-Worker([object[]]$Items) {
+          function Invoke-Worker([object[]]$Items, [bool]$Headless = $true) {
               $queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
               $workerArgs = @{
                   Items = @($Items)
@@ -744,7 +784,7 @@ jobs:
                   TempPath = [System.IO.Path]::GetTempPath()
                   PackageInstallLogRoot = [System.IO.Path]::GetTempPath()
                   WingetIncludeUnknown = $false
-                  SilentUpdateInstallEnabled = $true
+                  SilentUpdateInstallEnabled = $Headless
                   PythonExePath = 'C:\global-sentinel\python.exe'
                   LegendaryExePath = ''
                   GogdlExePath = ''
@@ -769,9 +809,11 @@ jobs:
           $script:WorkerDirectCalls.Clear()
           $childPython = 'C:\isolated\child-python.exe'
           $parentPython = 'C:\isolated\parent-python.exe'
+          $childAvailable = '2.0'
+          $parentAvailable = '2.1'
           $coordinatedItems = @(
-              (New-WorkerItem -Name 'Child' -PythonPath $childPython -ActionIndex 1),
-              (New-WorkerItem -Name 'Parent' -PythonPath $parentPython -ActionIndex 2)
+              (New-WorkerItem -Name 'Child' -PythonPath $childPython -ActionIndex 1 -Available $childAvailable),
+              (New-WorkerItem -Name 'Parent' -PythonPath $parentPython -ActionIndex 2 -Available $parentAvailable)
           )
           $coordinatedOutput = @(Invoke-Worker -Items $coordinatedItems)
           Assert-True ($script:WorkerDirectCalls.Count -eq 2) 'The coordinated worker did not execute both selected pip updates.'
@@ -787,12 +829,45 @@ jobs:
           foreach ($call in $coordinatedPreflights) {
               $nameSet = @($call.Names | Sort-Object)
               Assert-True ($nameSet.Count -eq 2 -and $nameSet[0] -eq 'child' -and $nameSet[1] -eq 'parent') 'The worker did not propagate every selected candidate to preflight.'
+              $childCandidate = @($call.Candidates | Where-Object { [string]$_.Name -eq 'child' })
+              $parentCandidate = @($call.Candidates | Where-Object { [string]$_.Name -eq 'parent' })
+              Assert-True ($childCandidate.Count -eq 1 -and [string]$childCandidate[0].Available -eq $childAvailable) 'The worker did not propagate the child candidate version to preflight.'
+              Assert-True ($parentCandidate.Count -eq 1 -and [string]$parentCandidate[0].Available -eq $parentAvailable) 'The worker did not propagate the parent candidate version to preflight.'
           }
+          Assert-True ([string]$coordinatedPreflights[0].PythonPath -eq $childPython) 'The coordinated preflight did not use the first selected row interpreter.'
           Assert-True ([string]$coordinatedPreflights[1].PythonPath -eq $parentPython) 'The dependent preflight did not use its row interpreter.'
           Assert-True ([string]$coordinatedPreflights[2].PythonPath -eq $childPython) 'The target preflight did not use its row interpreter.'
+          $parentVerification = @($script:WorkerCandidateCalls | Where-Object {
+                  $_.Count -eq 1 -and @($_.Candidates | Where-Object { [string]$_.Name -eq 'parent' }).Count -eq 1
+              })
+          $childVerification = @($script:WorkerCandidateCalls | Where-Object {
+                  $_.Count -eq 1 -and @($_.Candidates | Where-Object { [string]$_.Name -eq 'child' }).Count -eq 1
+              })
+          Assert-True ($parentVerification.Count -eq 1 -and [string]$parentVerification[0].Candidates[0].Available -eq $parentAvailable -and [string]$parentVerification[0].PythonPath -eq $parentPython) 'The parent installed-version verification lost its candidate version or interpreter.'
+          Assert-True ($childVerification.Count -eq 1 -and [string]$childVerification[0].Candidates[0].Available -eq $childAvailable -and [string]$childVerification[0].PythonPath -eq $childPython) 'The child installed-version verification lost its candidate version or interpreter.'
           Assert-True (($coordinatedOutput -join "`n") -match 'deferred to pip''s resolver') 'The coordinated conflict was not deferred to pip.'
           Assert-True (($coordinatedOutput -join "`n") -notmatch 'RESULT:\d+:SKIPPED') 'The coordinated selected updates were incorrectly skipped.'
           Assert-True (($coordinatedOutput -join "`n") -match 'RESULT:2:SUCCESS:Parent' -and ($coordinatedOutput -join "`n") -match 'RESULT:1:SUCCESS:Child') 'The worker did not report both coordinated updates as successful.'
+
+          $script:WorkerCandidateCalls.Clear()
+          $script:WorkerDirectCalls.Clear()
+          $script:WorkerVisibleCalls.Clear()
+          $visibleItems = @(
+              (New-WorkerItem -Name 'Child' -PythonPath $childPython -ActionIndex 1 -Available $childAvailable -Headless $false),
+              (New-WorkerItem -Name 'Parent' -PythonPath $parentPython -ActionIndex 2 -Available $parentAvailable -Headless $false)
+          )
+          $visibleOutput = @(Invoke-Worker -Items $visibleItems -Headless $false)
+          Assert-True ($script:WorkerDirectCalls.Count -eq 0) 'The visible pip path dispatched through the headless-only runner.'
+          Assert-True ($script:WorkerVisibleCalls.Count -eq 2) 'The visible pip path did not dispatch both selected updates.'
+          $firstVisible = $script:WorkerVisibleCalls[0]
+          $secondVisible = $script:WorkerVisibleCalls[1]
+          $parentCommandPath = '"' + $parentPython + '"'
+          $childCommandPath = '"' + $childPython + '"'
+          Assert-True ($firstVisible.Command.Contains($parentCommandPath) -and $firstVisible.Command.Contains('install --upgrade "parent"')) 'The visible dependent command did not use its row interpreter and package.'
+          Assert-True ($secondVisible.Command.Contains($childCommandPath) -and $secondVisible.Command.Contains('install --upgrade "child"')) 'The visible target command did not use its row interpreter and package.'
+          Assert-True (-not $firstVisible.Command.Contains('C:\global-sentinel\python.exe') -and -not $secondVisible.Command.Contains('C:\global-sentinel\python.exe')) 'The visible pip command used the global interpreter instead of the scan row interpreter.'
+          Assert-True ([int]$firstVisible.TimeoutSeconds -eq 600 -and [int]$secondVisible.TimeoutSeconds -eq 600) 'The visible pip path did not dispatch its own timeout budget.'
+          Assert-True (($visibleOutput -join "`n") -match 'RESULT:2:SUCCESS:Parent' -and ($visibleOutput -join "`n") -match 'RESULT:1:SUCCESS:Child') 'The visible pip path did not report both coordinated updates as successful.'
 
           $script:WorkerMode = 'blocking'
           $script:WorkerCandidateCalls.Clear()
@@ -804,7 +879,7 @@ jobs:
           Assert-True (($blockingOutput -join "`n") -match 'SKIPPED: Child - the latest version 2.0 conflicts with installed dependency requirements') 'The unselected dependency blocker was not reported as skipped with a reason.'
           Assert-True (($blockingOutput -join "`n") -match 'RESULT:1:SKIPPED:Child') 'The unselected dependency blocker did not produce a skipped result.'
 
-          Write-Host 'PASS: pip worker candidate propagation, ordering, skip classification, interpreter/timeout dispatch, and result reporting.'
+          Write-Host 'PASS: pip worker candidate version propagation, ordering, skip classification, headless/visible interpreter and timeout dispatch, and result reporting.'
 
       - name: Test Steam ownership duplicate-filter seeding
         shell: powershell
