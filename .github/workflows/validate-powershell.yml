@@ -4879,6 +4879,7 @@ jobs:
           $needed = @(
               "Get-WmtCanonicalProviderKey",
               "Get-WmtSettingsFileStamp",
+              "Read-WmtSettingsText",
               "Test-WmtSettingsMember",
               "Get-WmtSettingsMember",
               "ConvertTo-WmtSettingsBoolean",
@@ -5218,6 +5219,7 @@ jobs:
               'Get-WmtSettingsMember',
               'Test-WmtSettingsMember',
               'Get-WmtSettingsMapMember',
+              'Read-WmtSettingsText',
               'Test-WmtIgnoredNamesAccelerator',
               'Get-WmtIgnoredPackageNamePairs',
               'ConvertTo-WmtIgnoredPackageNameMap',
