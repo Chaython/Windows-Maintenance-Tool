@@ -8179,7 +8179,7 @@ if ($null -ne $nativeResult -and [bool]$nativeResult.Success) {
     return [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ($out -join "`n") }
 }
 foreach ($line in $stageLines) { [void]$out.Add($line) }
-if ($stageExit -ne 0) { [void]$out.Add("pnputil /add-driver exited with code $stageExit.") }
+[void]$out.Add("pnputil /add-driver exited with code $stageExit.")
 if ($null -ne $nativeResult) {
     [void]$out.Add([string]$nativeResult.Message)
     $nativeExit = [int]$nativeResult.ErrorCode

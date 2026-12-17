@@ -6325,7 +6325,8 @@ jobs:
                   $helperResult[0].DriverProbeExitCode -eq 0 -or
                   $helperResult[0].DriverProbeOutput -notmatch 'Could not open device' -or
                   $helperResult[0].DriverProbeOutput -notmatch 'pnputil /add-driver exited with code') {
-                  throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
+                  $helperResultJson = ConvertTo-Json -InputObject @($helperResult) -Depth 6 -Compress
+                  throw "Shared scan helper runspace smoke test returned unexpected output: $helperResultJson"
               }
               Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, npm-prefix, Store-GUI result, driver-install, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
           }
