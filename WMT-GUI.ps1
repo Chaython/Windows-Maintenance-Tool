@@ -69023,7 +69023,11 @@ $btnWingetScan.Add_Click({
                         catch {}
 
                         if (-not $p.WaitForExit($TimeoutMs)) {
-                            try { $p.Kill() } catch {}
+                            try {
+                                $killPid = $p.Id
+                                & $env:SystemRoot\System32\taskkill.exe /PID $killPid /T /F 2>$null
+                            }
+                            catch {}
                             try { [void]$p.WaitForExit(2000) } catch {}
                             return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = ""; Error = "" }
                         }
@@ -69063,7 +69067,7 @@ $btnWingetScan.Add_Click({
                         return
                     }
 
-                    $firstCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 60000
+                    $firstCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 45000
                     if ($firstCapture.TimedOut) {
                         Write-Output "LOG:Store CLI scan timed out after 60 seconds."
                         Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan timed out.")
@@ -69091,8 +69095,8 @@ $btnWingetScan.Add_Click({
                     # already found updates, read it once more and merge any rows
                     # that appeared while the library was still loading.
                     if ($storeItems.Count -gt 0) {
-                        Start-Sleep -Seconds 10
-                        $secondCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 60000
+                        Start-Sleep -Seconds 5
+                        $secondCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 45000
                         $secondReadFailed = $false
                         if ($secondCapture.TimedOut) {
                             Write-Output "LOG:Store CLI second read timed out; the Store update scan is incomplete."
