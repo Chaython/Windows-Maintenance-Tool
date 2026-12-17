@@ -5634,8 +5634,7 @@ jobs:
               'Optimize-Volume', 'Register-DnsClient', 'Remove-AppxPackage', 'Remove-BitsTransfer',
               'Remove-NetFirewallRule', 'Remove-WindowsCapability', 'Restart-NetAdapter', 'Restart-Service',
               'Restore-Computer', 'Set-Acl', 'Set-CimInstance', 'Set-DnsClientServerAddress',
-              'Set-NetFirewallRule', 'Set-Service', 'Start-Service', 'Stop-Service',
-              'Update-PnpDevice'
+              'Set-NetFirewallRule', 'Set-Service', 'Start-Service', 'Stop-Service'
           )
 
           $missing = @{}
@@ -6242,6 +6241,15 @@ jobs:
           $npmMissingPrefixDetected = Test-WmtNpmMissingGlobalPrefixError -ErrorObject $npmMissingPrefixError -GlobalPrefix $missingNpmPrefix
           $missingDriverInf = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-missing-driver-" + [Guid]::NewGuid().ToString("N") + ".inf")
           $driverInstallResult = Invoke-WmtInstallDriverOnDevice -DeviceId 'WMT_TEST_DEVICE' -InfFullPath $missingDriverInf
+          $probeDriverInf = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-driver-probe-" + [Guid]::NewGuid().ToString("N") + ".inf")
+          $driverProbeResult = $null
+          try {
+              [System.IO.File]::WriteAllText($probeDriverInf, "; WMT pooled driver probe`n")
+              $driverProbeResult = Invoke-WmtInstallDriverOnDevice -DeviceId 'ROOT\WMT_NONEXISTENT_DEVICE\0000' -InfFullPath $probeDriverInf
+          }
+          finally {
+              try { Remove-Item -LiteralPath $probeDriverInf -Force -ErrorAction SilentlyContinue } catch {}
+          }
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6273,6 +6281,9 @@ jobs:
               DriverInstallSuccess = [bool]$driverInstallResult.Success
               DriverInstallExitCode = [int]$driverInstallResult.ExitCode
               DriverInstallOutput = [string]$driverInstallResult.Output
+              DriverProbeSuccess = [bool]$driverProbeResult.Success
+              DriverProbeExitCode = [int]$driverProbeResult.ExitCode
+              DriverProbeOutput = [string]$driverProbeResult.Output
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6309,7 +6320,11 @@ jobs:
                   -not $helperResult[0].NpmMissingPrefixDetected -or
                   $helperResult[0].DriverInstallSuccess -or
                   $helperResult[0].DriverInstallExitCode -ne -1 -or
-                  $helperResult[0].DriverInstallOutput -notmatch 'INF not found') {
+                  $helperResult[0].DriverInstallOutput -notmatch 'INF not found' -or
+                  $helperResult[0].DriverProbeSuccess -or
+                  $helperResult[0].DriverProbeExitCode -eq 0 -or
+                  $helperResult[0].DriverProbeOutput -notmatch 'Could not open device' -or
+                  $helperResult[0].DriverProbeOutput -notmatch 'pnputil /add-driver exited with code') {
                   throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
               }
               Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, npm-prefix, Store-GUI result, driver-install, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
@@ -6320,6 +6335,69 @@ jobs:
               try { if ($pool) { $pool.Close() } } catch {}
               try { if ($pool) { $pool.Dispose() } } catch {}
           }
+      - name: Smoke test native driver install helper
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [System.IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+          if ($source -match 'Update-PnpDevice') {
+              throw 'WMT-GUI.ps1 still references the nonexistent Update-PnpDevice cmdlet.'
+          }
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -ne 0) { throw 'WMT-GUI.ps1 failed to parse.' }
+          $installFn = $ast.Find({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq 'Invoke-WmtInstallDriverOnDevice'
+              }, $true)
+          if (-not $installFn) { throw 'Invoke-WmtInstallDriverOnDevice is missing.' }
+          $nativeAssign = $installFn.Find({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left.Extent.Text -eq '$nativeSource'
+              }, $true)
+          if (-not $nativeAssign) { throw 'Embedded native driver installer source is missing.' }
+          $nativeSource = [string]$nativeAssign.Right.Expression.Value
+          foreach ($marker in @(
+                  'SetupDiCreateDeviceInfoList', 'SetupDiOpenDeviceInfoW',
+                  'SetupDiGetDeviceInstallParamsW', 'SetupDiSetDeviceInstallParamsW',
+                  'SetupDiBuildDriverInfoList', 'SetupDiEnumDriverInfoW',
+                  'SetupDiGetDriverInstallParamsW', 'SetupDiDestroyDriverInfoList',
+                  'SetupDiDestroyDeviceInfoList', 'DiInstallDevice',
+                  'DI_ENUMSINGLEINF', 'DI_QUIETINSTALL', 'DI_FLAGSEX_ALLOWEXCLUDEDDRVS',
+                  'DIIDFLAG_NOFINISHINSTALLUI'
+              )) {
+              if ($nativeSource -notmatch [regex]::Escape($marker)) {
+                  throw "Embedded native driver installer is missing $marker."
+              }
+          }
+          $addTypeArgs = @{ TypeDefinition = $nativeSource; Language = 'CSharp'; ErrorAction = 'Stop' }
+          if ($PSVersionTable.PSVersion.Major -ge 6) { $addTypeArgs['CompilerOptions'] = @('/langversion:5') }
+          Add-Type @addTypeArgs
+          if (-not ('WmtDriverInstall.Native' -as [type])) { throw 'Native driver installer type did not load.' }
+          $missingInfPath = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-missing-driver-' + [guid]::NewGuid().ToString('N') + '.inf')
+          $missingResult = [WmtDriverInstall.Native]::InstallDriver('ROOT\WMT_NONEXISTENT_DEVICE\0000', $missingInfPath)
+          if ($missingResult.Success -or $missingResult.ErrorCode -eq 0 -or $missingResult.Message -notmatch 'INF not found') {
+              throw 'Native driver installer did not reject a missing INF path with useful detail.'
+          }
+          $tempInf = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-driver-probe-' + [guid]::NewGuid().ToString('N') + '.inf')
+          try {
+              [System.IO.File]::WriteAllText($tempInf, "; WMT native helper test`r`n")
+              $missingDeviceResult = [WmtDriverInstall.Native]::InstallDriver('ROOT\WMT_NONEXISTENT_DEVICE\0000', $tempInf)
+              if ($missingDeviceResult.Success -or $missingDeviceResult.ErrorCode -eq 0) {
+                  throw 'Native driver installer unexpectedly reported success for a nonexistent device.'
+              }
+              if ([string]$missingDeviceResult.Message -notmatch 'Could not open device' -or
+                  [string]$missingDeviceResult.Message -notmatch 'Win32 error -?\d+ \(0x[0-9A-F]{8}\):') {
+                  throw "Native driver installer did not report device-open failure details: $($missingDeviceResult.Message)"
+              }
+          }
+          finally {
+              try { Remove-Item -LiteralPath $tempInf -Force -ErrorAction SilentlyContinue } catch {}
+          }
+          Write-Host 'OK: native driver installer source compiles and reports Win32 failure details without modifying devices.'
       - name: Smoke test Disk Usage Analyzer scanner, navigation and handler safety
         shell: powershell
         run: |
@@ -6976,6 +7054,20 @@ jobs:
               $result = Invoke-WmtDriverCleanupBatch -Items @([pscustomobject]@{ PublishedName = 'invalid.inf'; OriginalName = 'invalid' }) -Mode NoBackup -BackupRoot $backupRoot
               Assert-Wmt ($result.Failed -eq 1 -and $script:ciProcessCalls.Count -eq 0) 'WMT driver cleanup rejects malformed published INF identifiers'
           } finally { Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+          # Verify the embedded SetupAPI/NewDev installer compiles under the C# 5
+          # language level forced for PowerShell 7 and reports failures cleanly.
+          $driverInstallFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-WmtInstallDriverOnDevice' }, $true)
+          Assert-Wmt ($null -ne $driverInstallFn) 'driver install helper is defined'
+          $driverNativeAssign = $driverInstallFn.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$nativeSource' }, $true)
+          Assert-Wmt ($null -ne $driverNativeAssign) 'driver install helper contains embedded native source'
+          $driverNativeSource = [string]$driverNativeAssign.Right.Expression.Value
+          Add-Type -TypeDefinition $driverNativeSource -Language CSharp -CompilerOptions @('/langversion:5') -ErrorAction Stop
+          $driverProbeInf = Join-Path ([IO.Path]::GetTempPath()) ('wmt-driver-probe-' + [guid]::NewGuid().ToString('N') + '.inf')
+          [IO.File]::WriteAllText($driverProbeInf, "; WMT native driver probe`n")
+          try {
+              $driverProbe = [WmtDriverInstall.Native]::InstallDriver('ROOT\WMT_NONEXISTENT_DEVICE\0000', $driverProbeInf)
+              Assert-Wmt (-not $driverProbe.Success -and $driverProbe.ErrorCode -ne 0 -and [string]$driverProbe.Message -match 'Could not open device') 'native driver installer compiles for PowerShell 7 and reports device-open failures'
+          } finally { Remove-Item -LiteralPath $driverProbeInf -Force -ErrorAction SilentlyContinue }
           # Exercise the real background-operation manager with isolated runspaces and no UI.
           foreach ($name in @('Write-WmtBackgroundOperationLog', 'Initialize-WmtBackgroundOperationManager', 'Start-WmtBackgroundOperation', 'Request-WmtBackgroundOperationCancellation', 'Update-WmtBackgroundOperations', 'Stop-WmtBackgroundOperationManager')) { Import-WmtFunction $name }
           $script:WmtBackgroundOperationState = [pscustomobject]@{

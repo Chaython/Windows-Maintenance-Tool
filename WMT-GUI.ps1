@@ -7807,7 +7807,8 @@ finally { $stream.Dispose() }
 
 function Invoke-WmtInstallDriverOnDevice {
 # Stages a specific INF into the driver store (pnputil /add-driver; idempotent if
-# already present) then rebinds the device to it via Update-PnpDevice. Mirrors
+# already present) then installs that exact INF on the selected device instance
+# with SetupAPI/NewDev (DI_ENUMSINGLEINF driver list + DiInstallDevice). Mirrors
 # Windows' "Let me pick from a list of available drivers on my computer." Returns
 # Success/ExitCode/Output.
 param(
@@ -7820,25 +7821,374 @@ if ([string]::IsNullOrWhiteSpace($DeviceId) -or [string]::IsNullOrWhiteSpace($In
 if (-not (Test-Path -LiteralPath $InfFullPath -PathType Leaf)) {
     return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "INF not found: $InfFullPath" }
 }
-$exit = -1
+$resolvedInfPath = $InfFullPath
+try { $resolvedInfPath = [System.IO.Path]::GetFullPath($InfFullPath) }
+catch {
+    return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Invalid INF path: $($_.Exception.Message)" }
+}
+$nativeType = 'WmtDriverInstall.Native' -as [type]
+if (-not $nativeType) {
+    # Compiled lazily because this helper also runs in pooled runspaces that do
+    # not execute top-level Add-Type statements. C# 5 syntax keeps Windows
+    # PowerShell 5.1's CodeDom compiler and PowerShell 7 (with /langversion:5)
+    # compatible.
+    $nativeSource = @'
+using System;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace WmtDriverInstall
+{
+    public sealed class InstallResult
+    {
+        public bool Success;
+        public int ErrorCode;
+        public bool RebootRequired;
+        public string Message;
+    }
+
+    public static class Native
+    {
+        private const uint SPDIT_COMPATDRIVER = 0x00000002;
+        private const uint DI_ENUMSINGLEINF = 0x00010000;
+        private const uint DI_QUIETINSTALL = 0x00800000;
+        private const uint DI_COMPAT_FROM_CLASS = 0x00080000;
+        private const uint DI_FLAGSEX_ALLOWEXCLUDEDDRVS = 0x00000800;
+        private const uint DI_FLAGSEX_USECLASSFORCOMPAT = 0x00002000;
+        private const uint DI_FLAGSEX_APPENDDRIVERLIST = 0x00040000;
+        private const uint DI_FLAGSEX_DRIVERLIST_FROM_URL = 0x00200000;
+        private const uint DIIDFLAG_NOFINISHINSTALLUI = 0x00000002;
+        private const int ERROR_NO_MORE_ITEMS = 259;
+        private const int MAX_PATH = 260;
+        private const int LINE_LEN = 256;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SP_DEVINSTALL_PARAMS_W
+        {
+            public uint cbSize;
+            public uint Flags;
+            public uint FlagsEx;
+            public IntPtr hwndParent;
+            public IntPtr InstallMsgHandler;
+            public IntPtr InstallMsgHandlerContext;
+            public IntPtr FileQueue;
+            public UIntPtr ClassInstallReserved;
+            public uint Reserved;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = MAX_PATH)]
+            public char[] DriverPath;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SP_DRVINFO_DATA_W
+        {
+            public uint cbSize;
+            public uint DriverType;
+            public IntPtr Reserved;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = LINE_LEN)]
+            public char[] Description;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = LINE_LEN)]
+            public char[] MfgName;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = LINE_LEN)]
+            public char[] ProviderName;
+            public uint DriverDateLow;
+            public uint DriverDateHigh;
+            public ulong DriverVersion;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DRVINSTALL_PARAMS
+        {
+            public uint cbSize;
+            public uint Rank;
+            public uint Flags;
+            public UIntPtr PrivateData;
+            public uint Reserved;
+        }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr ClassGuid, IntPtr hwndParent);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+
+        [DllImport("setupapi.dll", EntryPoint = "SetupDiOpenDeviceInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiOpenDeviceInfoW(IntPtr DeviceInfoSet, string DeviceInstanceId, IntPtr hwndParent, uint OpenFlags, ref SP_DEVINFO_DATA DeviceInfoData);
+
+        [DllImport("setupapi.dll", EntryPoint = "SetupDiGetDeviceInstallParamsW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiGetDeviceInstallParamsW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, ref SP_DEVINSTALL_PARAMS_W DeviceInstallParams);
+
+        [DllImport("setupapi.dll", EntryPoint = "SetupDiSetDeviceInstallParamsW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiSetDeviceInstallParamsW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, ref SP_DEVINSTALL_PARAMS_W DeviceInstallParams);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiBuildDriverInfoList(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, uint DriverType);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiDestroyDriverInfoList(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, uint DriverType);
+
+        [DllImport("setupapi.dll", EntryPoint = "SetupDiEnumDriverInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiEnumDriverInfoW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, uint DriverType, uint MemberIndex, ref SP_DRVINFO_DATA_W DriverInfoData);
+
+        [DllImport("setupapi.dll", EntryPoint = "SetupDiGetDriverInstallParamsW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiGetDriverInstallParamsW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, ref SP_DRVINFO_DATA_W DriverInfoData, ref SP_DRVINSTALL_PARAMS DriverInstallParams);
+
+        [DllImport("newdev.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DiInstallDevice(IntPtr hwndParent, IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, ref SP_DRVINFO_DATA_W DriverInfoData, uint Flags, [MarshalAs(UnmanagedType.Bool)] out bool NeedReboot);
+
+        private static SP_DRVINFO_DATA_W NewDriverInfo()
+        {
+            SP_DRVINFO_DATA_W drv = new SP_DRVINFO_DATA_W();
+            drv.cbSize = (uint)Marshal.SizeOf(typeof(SP_DRVINFO_DATA_W));
+            drv.Description = new char[LINE_LEN];
+            drv.MfgName = new char[LINE_LEN];
+            drv.ProviderName = new char[LINE_LEN];
+            return drv;
+        }
+
+        private static string ErrorDetail(int errorCode)
+        {
+            string description;
+            try { description = new System.ComponentModel.Win32Exception(errorCode).Message; }
+            catch { description = "unknown error"; }
+            return "Win32 error " + errorCode.ToString(CultureInfo.InvariantCulture) +
+                " (0x" + unchecked((uint)errorCode).ToString("X8", CultureInfo.InvariantCulture) + "): " + description;
+        }
+
+        public static InstallResult InstallDriver(string deviceInstanceId, string infFullPath)
+        {
+            InstallResult result = new InstallResult();
+            result.Message = "";
+            if (string.IsNullOrWhiteSpace(deviceInstanceId))
+            {
+                result.ErrorCode = 87;
+                result.Message = "DeviceId is required.";
+                return result;
+            }
+            if (string.IsNullOrWhiteSpace(infFullPath))
+            {
+                result.ErrorCode = 87;
+                result.Message = "InfFullPath is required.";
+                return result;
+            }
+            string fullInfPath;
+            try { fullInfPath = Path.GetFullPath(infFullPath); }
+            catch (Exception ex)
+            {
+                result.ErrorCode = 161;
+                result.Message = "Invalid INF path: " + ex.Message;
+                return result;
+            }
+            if (!File.Exists(fullInfPath))
+            {
+                result.ErrorCode = 2;
+                result.Message = "INF not found: " + fullInfPath;
+                return result;
+            }
+            if (fullInfPath.Length >= MAX_PATH)
+            {
+                result.ErrorCode = 206;
+                result.Message = "The INF path is too long for the Windows driver installer (maximum " + (MAX_PATH - 1) + " characters).";
+                return result;
+            }
+
+            IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            if (set == IntPtr.Zero || set == new IntPtr(-1))
+            {
+                int createError = Marshal.GetLastWin32Error();
+                result.ErrorCode = createError;
+                result.Message = "Could not create a device information set (" + ErrorDetail(createError) + ").";
+                return result;
+            }
+            SP_DEVINFO_DATA dev = new SP_DEVINFO_DATA();
+            dev.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+            bool listBuilt = false;
+            try
+            {
+                if (!SetupDiOpenDeviceInfoW(set, deviceInstanceId, IntPtr.Zero, 0, ref dev))
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    result.ErrorCode = openError;
+                    result.Message = "Could not open device '" + deviceInstanceId + "' (" + ErrorDetail(openError) + ").";
+                    return result;
+                }
+                SP_DEVINSTALL_PARAMS_W prm = new SP_DEVINSTALL_PARAMS_W();
+                prm.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINSTALL_PARAMS_W));
+                prm.DriverPath = new char[MAX_PATH];
+                if (!SetupDiGetDeviceInstallParamsW(set, ref dev, ref prm))
+                {
+                    int paramsError = Marshal.GetLastWin32Error();
+                    result.ErrorCode = paramsError;
+                    result.Message = "Could not read device installation parameters (" + ErrorDetail(paramsError) + ").";
+                    return result;
+                }
+                prm.Flags = (prm.Flags | DI_ENUMSINGLEINF | DI_QUIETINSTALL) & ~DI_COMPAT_FROM_CLASS;
+                prm.FlagsEx = (prm.FlagsEx | DI_FLAGSEX_ALLOWEXCLUDEDDRVS) &
+                    ~(DI_FLAGSEX_APPENDDRIVERLIST | DI_FLAGSEX_DRIVERLIST_FROM_URL | DI_FLAGSEX_USECLASSFORCOMPAT);
+                if (prm.DriverPath == null || prm.DriverPath.Length != MAX_PATH) prm.DriverPath = new char[MAX_PATH];
+                else Array.Clear(prm.DriverPath, 0, prm.DriverPath.Length);
+                for (int i = 0; i < fullInfPath.Length; i++) prm.DriverPath[i] = fullInfPath[i];
+                if (!SetupDiSetDeviceInstallParamsW(set, ref dev, ref prm))
+                {
+                    int setError = Marshal.GetLastWin32Error();
+                    result.ErrorCode = setError;
+                    result.Message = "Could not restrict driver selection to '" + fullInfPath + "' (" + ErrorDetail(setError) + ").";
+                    return result;
+                }
+                if (!SetupDiBuildDriverInfoList(set, ref dev, SPDIT_COMPATDRIVER))
+                {
+                    int buildError = Marshal.GetLastWin32Error();
+                    result.ErrorCode = buildError;
+                    result.Message = "Could not find a driver for device '" + deviceInstanceId + "' in '" + fullInfPath + "' (" + ErrorDetail(buildError) + ").";
+                    return result;
+                }
+                listBuilt = true;
+
+                SP_DRVINFO_DATA_W best = NewDriverInfo();
+                uint bestRank = uint.MaxValue;
+                bool found = false;
+                for (uint i = 0; ; i++)
+                {
+                    SP_DRVINFO_DATA_W drv = NewDriverInfo();
+                    if (!SetupDiEnumDriverInfoW(set, ref dev, SPDIT_COMPATDRIVER, i, ref drv))
+                    {
+                        int enumError = Marshal.GetLastWin32Error();
+                        if (enumError == ERROR_NO_MORE_ITEMS) break;
+                        result.ErrorCode = enumError;
+                        result.Message = "Could not enumerate matching drivers from '" + fullInfPath + "' (" + ErrorDetail(enumError) + ").";
+                        return result;
+                    }
+                    SP_DRVINSTALL_PARAMS dp = new SP_DRVINSTALL_PARAMS();
+                    dp.cbSize = (uint)Marshal.SizeOf(typeof(SP_DRVINSTALL_PARAMS));
+                    if (!SetupDiGetDriverInstallParamsW(set, ref dev, ref drv, ref dp))
+                    {
+                        int rankError = Marshal.GetLastWin32Error();
+                        result.ErrorCode = rankError;
+                        result.Message = "Could not rank matching drivers from '" + fullInfPath + "' (" + ErrorDetail(rankError) + ").";
+                        return result;
+                    }
+                    if (!found || dp.Rank < bestRank)
+                    {
+                        best = drv;
+                        bestRank = dp.Rank;
+                        found = true;
+                    }
+                }
+                if (!found)
+                {
+                    result.ErrorCode = ERROR_NO_MORE_ITEMS;
+                    result.Message = "The INF '" + fullInfPath + "' does not provide a matching driver for device '" + deviceInstanceId + "'.";
+                    return result;
+                }
+
+                bool needReboot = false;
+                if (!DiInstallDevice(IntPtr.Zero, set, ref dev, ref best, DIIDFLAG_NOFINISHINSTALLUI, out needReboot))
+                {
+                    int installError = Marshal.GetLastWin32Error();
+                    result.ErrorCode = installError;
+                    result.Message = "Windows could not install '" + Path.GetFileName(fullInfPath) + "' on device '" + deviceInstanceId + "' (" + ErrorDetail(installError) + ").";
+                    return result;
+                }
+                result.Success = true;
+                result.ErrorCode = 0;
+                result.RebootRequired = needReboot;
+                result.Message = needReboot
+                    ? "Driver installed on device '" + deviceInstanceId + "'. Restart Windows to finish installing it."
+                    : "Driver installed on device '" + deviceInstanceId + "'.";
+                return result;
+            }
+            finally
+            {
+                if (listBuilt)
+                {
+                    try { SetupDiDestroyDriverInfoList(set, ref dev, SPDIT_COMPATDRIVER); } catch { }
+                }
+                SetupDiDestroyDeviceInfoList(set);
+            }
+        }
+    }
+}
+'@
+    $addTypeArgs = @{
+        TypeDefinition = $nativeSource
+        Language = 'CSharp'
+        ErrorAction = 'Stop'
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 6) { $addTypeArgs['CompilerOptions'] = @('/langversion:5') }
+    try {
+        Add-Type @addTypeArgs
+    }
+    catch {
+        $compileError = $_.Exception.Message
+        $nativeType = 'WmtDriverInstall.Native' -as [type]
+        if (-not $nativeType) {
+            return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Could not initialize the Windows driver installer: $compileError" }
+        }
+    }
+    if (-not $nativeType) { $nativeType = 'WmtDriverInstall.Native' -as [type] }
+    if (-not $nativeType) {
+        return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Could not initialize the Windows driver installer: the native helper type was not loaded." }
+    }
+}
+$stageLines = [System.Collections.Generic.List[string]]::new()
+$stageExit = 0
+$pnputilPath = Join-Path $env:SystemRoot "System32\pnputil.exe"
+try {
+    $stage = @(& $pnputilPath /add-driver "$resolvedInfPath" 2>&1)
+    $stageExit = $LASTEXITCODE
+    foreach ($o in @($stage)) { [void]$stageLines.Add([string]$o) }
+}
+catch {
+    $stageExit = -1
+    [void]$stageLines.Add($_.Exception.Message)
+}
+$nativeResult = $null
+$nativeError = ""
+try {
+    $nativeResult = $nativeType::InstallDriver($DeviceId, $resolvedInfPath)
+}
+catch {
+    $nativeError = $_.Exception.Message
+}
 $out = [System.Collections.Generic.List[string]]::new()
-try {
-    $stage = @(& pnputil.exe /add-driver "$InfFullPath" 2>&1)
-    $exit = $LASTEXITCODE
-    foreach ($o in @($stage)) { [void]$out.Add([string]$o) }
+if ($null -ne $nativeResult -and [bool]$nativeResult.Success) {
+    if ($stageExit -ne 0 -and $stageExit -ne 3010) {
+        [void]$out.Add("pnputil /add-driver exited with code $stageExit; the selected INF was already available to Windows.")
+    }
+    foreach ($line in $stageLines) { [void]$out.Add($line) }
+    if ($stageExit -eq 3010) { [void]$out.Add("pnputil /add-driver requested a restart (exit code 3010).") }
+    [void]$out.Add([string]$nativeResult.Message)
+    return [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ($out -join "`n") }
 }
-catch {
-    [void]$out.Add($_.Exception.Message)
+foreach ($line in $stageLines) { [void]$out.Add($line) }
+if ($stageExit -ne 0) { [void]$out.Add("pnputil /add-driver exited with code $stageExit.") }
+if ($null -ne $nativeResult) {
+    [void]$out.Add([string]$nativeResult.Message)
+    $nativeExit = [int]$nativeResult.ErrorCode
+    if ($nativeExit -eq 0) { $nativeExit = -1 }
+    return [PSCustomObject]@{ Success = $false; ExitCode = $nativeExit; Output = ($out -join "`n") }
 }
-try {
-    $rebind = Update-PnpDevice -InstanceId $DeviceId -InstallDriver -Confirmed -ErrorAction Stop 2>&1
-    foreach ($o in @($rebind)) { [void]$out.Add([string]$o) }
-}
-catch {
-    [void]$out.Add($_.Exception.Message)
-    if ($exit -eq 0) { $exit = -1 }
-}
-return [PSCustomObject]@{ Success = ($exit -eq 0); ExitCode = $exit; Output = ($out -join "`n") }
+if ([string]::IsNullOrWhiteSpace($nativeError)) { $nativeError = "The native driver installer returned no result." }
+[void]$out.Add($nativeError)
+return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = ($out -join "`n") }
 }
 
 # ============================================================================
@@ -76329,7 +76679,7 @@ try {
             $selInf = [string]$chosen.PublishedName
             $selPath = [string]$chosen._InfPath
             $dialog.Close()
-            $warn = "Install driver package '$selInf' on device '$devName'?`n`nThis stages the INF (pnputil /add-driver) and rebinds the device to it (Update-PnpDevice). The device may restart or briefly stop working.`n`nDevice: $devId`nPackage: $selInf"
+            $warn = "Install driver package '$selInf' on device '$devName'?`n`nThis stages the INF (pnputil /add-driver) and installs it on the device (SetupAPI DiInstallDevice). The device may restart or briefly stop working.`n`nDevice: $devId`nPackage: $selInf"
             $choice = Show-WmtMessageBox -Message $warn -Title "Install Driver" -Button YesNo -Image Question
             if ($choice -ne [System.Windows.MessageBoxResult]::Yes) {
                 return
