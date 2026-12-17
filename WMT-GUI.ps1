@@ -12563,8 +12563,8 @@ foreach ($buttonName in @("btnWingetScan", "btnWingetUpdateSel", "btnWingetUpdat
 }
 
 try {
-    $statusLabel = Get-Variable -Name "lblWingetStatus" -Scope Script -ValueOnly -ErrorAction SilentlyContinue
-    if ($statusLabel) { $statusLabel.Text = "Update monitor recovered from an internal error. See data\last-crash.txt." }
+    Set-WmtUpdateProgressText -Text "Update monitor recovered."
+    Set-WmtUpdateErrorText -Text "Update monitor recovered from an internal error. See data\last-crash.txt." -Append
 }
 catch {}
 
@@ -12953,16 +12953,14 @@ if ([string]::IsNullOrWhiteSpace($name)) { $name = $id }
 
 Write-GuiLog "Loading app manifest for $name ($id) from $source..."
 if ($lblWingetStatus) {
-    $lblWingetStatus.Text = "Loading manifest for $name..."
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateProgressText -Text "Loading manifest for $name..."
 }
 Set-WmtBusyCursor -Busy
 
 $finishManifestUi = {
     Set-WmtBusyCursor
     if ($lblWingetStatus) {
-        $lblWingetStatus.Text = "Ready"
-        $lblWingetStatus.Visibility = "Hidden"
+        Set-WmtUpdateProgressText -Clear
     }
 }.GetNewClosure()
 
@@ -13213,15 +13211,13 @@ if ($source -in @("chocolatey","choco") -and $isInstalled) {
 
 Write-GuiLog "Loading provider metadata for $name ($id) from $source..."
 if ($lblWingetStatus) {
-    $lblWingetStatus.Text = "Loading $source metadata for $name..."
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateProgressText -Text "Loading $source metadata for $name..."
 }
 
 $complete = {
     param($results)
     if ($lblWingetStatus) {
-        $lblWingetStatus.Text = "Ready"
-        $lblWingetStatus.Visibility = "Hidden"
+        Set-WmtUpdateProgressText -Clear
     }
     $payload = @($results | Where-Object { $_ -and $_.PSObject.Properties["Text"] } | Select-Object -Last 1)
     if ($payload.Count -eq 0) {
@@ -13234,8 +13230,7 @@ $complete = {
 $errorHandler = {
     param($err)
     if ($lblWingetStatus) {
-        $lblWingetStatus.Text = "Ready"
-        $lblWingetStatus.Visibility = "Hidden"
+        Set-WmtUpdateProgressText -Clear
     }
     $message = if ($err -and $err.Exception) { $err.Exception.Message } else { [string]$err }
     Write-GuiLog "Provider metadata lookup failed for $name ($source / $id): $message"
@@ -13592,8 +13587,7 @@ if ([string]::IsNullOrWhiteSpace($name)) { $name = $id }
 
 Write-GuiLog "Loading chocolatey manifest for $name ($id)..."
 if ($lblWingetStatus) {
-    $lblWingetStatus.Text = "Loading chocolatey manifest for $name..."
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateProgressText -Text "Loading chocolatey manifest for $name..."
 }
 
 Set-WmtBusyCursor -Busy
@@ -13629,8 +13623,7 @@ try {
 finally {
     Set-WmtBusyCursor
     if ($lblWingetStatus) {
-        $lblWingetStatus.Text = "Ready"
-        $lblWingetStatus.Visibility = "Hidden"
+        Set-WmtUpdateProgressText -Clear
     }
 }
 }
@@ -45748,17 +45741,55 @@ catch { & $failed $_ }
                        </Grid>
                       </HeaderedContentControl.Header>
                       <StackPanel>
-                        <TextBlock Name="lblWingetStatus" Text="Ready to scan"
-                                   Foreground="{DynamicResource TextSecondary}" FontSize="13" Visibility="Visible"
-                                   TextWrapping="Wrap"/>
+                        <Grid Name="pnlWingetStatusMessage">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+                          <TextBlock Name="lblWingetStatus" Text="Ready to scan"
+                                     Grid.Column="0" Foreground="{DynamicResource TextSecondary}" FontSize="13" Visibility="Visible"
+                                     TextWrapping="Wrap" VerticalAlignment="Center"/>
+                          <Button Name="btnWingetStatusCopy" Grid.Column="1" Content="Copy"
+                                  Width="42" Height="24" Margin="6,0,2,0"
+                                  Visibility="Visible" Cursor="Hand"
+                                  ToolTip="Copy Package Updates progress text"
+                                  AutomationProperties.Name="Copy Package Updates progress text"
+                                  Style="{StaticResource SearchClearBtnStyle}"/>
+                          <Button Name="btnWingetStatusClose" Grid.Column="2" Content="X"
+                                  Width="24" Height="24" Margin="0"
+                                  Visibility="Visible" Cursor="Hand"
+                                  ToolTip="Close Package Updates progress text"
+                                  AutomationProperties.Name="Close Package Updates progress text"
+                                  Style="{StaticResource SearchClearBtnStyle}"/>
+                        </Grid>
                         <ProgressBar Name="pbWingetProgress" Height="8" Margin="0,8,0,0"
                                      Minimum="0" Maximum="100" Value="0" Visibility="Collapsed"/>
                         <TextBlock Name="lblWingetProgress" Text="" Margin="0,6,0,0"
                                    Foreground="{DynamicResource TextMuted}" FontSize="12" Visibility="Collapsed"
                                    TextWrapping="Wrap"/>
-                        <TextBlock Name="lblWingetLastResult" Text="" Margin="0,6,0,0"
-                                   Foreground="{DynamicResource TextMuted}" FontSize="12" Visibility="Collapsed"
-                                   TextWrapping="Wrap"/>
+                        <Grid Name="pnlWingetErrorMessage" Margin="0,6,0,0" Visibility="Collapsed">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+                          <TextBlock Name="lblWingetLastResult" Text="" Grid.Column="0"
+                                     Foreground="{DynamicResource Warning}" FontSize="12" Visibility="Collapsed"
+                                     TextWrapping="Wrap" VerticalAlignment="Center"/>
+                          <Button Name="btnWingetErrorCopy" Grid.Column="1" Content="Copy"
+                                  Width="42" Height="24" Margin="6,0,2,0"
+                                  Visibility="Collapsed" Cursor="Hand"
+                                  ToolTip="Copy Package Updates error text"
+                                  AutomationProperties.Name="Copy Package Updates error text"
+                                  Style="{StaticResource SearchClearBtnStyle}"/>
+                          <Button Name="btnWingetErrorClose" Grid.Column="2" Content="X"
+                                  Width="24" Height="24" Margin="0"
+                                  Visibility="Collapsed" Cursor="Hand"
+                                  ToolTip="Close Package Updates error text"
+                                  AutomationProperties.Name="Close Package Updates error text"
+                                  Style="{StaticResource SearchClearBtnStyle}"/>
+                        </Grid>
                       </StackPanel>
                     </HeaderedContentControl>
                 </Border>
@@ -48313,6 +48344,52 @@ $lblWingetTitle = Get-Ctrl "lblWingetTitle"
 $pbWingetProgress = Get-Ctrl "pbWingetProgress"
 $lblWingetProgress = Get-Ctrl "lblWingetProgress"
 $lblWingetLastResult = Get-Ctrl "lblWingetLastResult"
+$pnlWingetStatusMessage = Get-Ctrl "pnlWingetStatusMessage"
+$pnlWingetErrorMessage = Get-Ctrl "pnlWingetErrorMessage"
+$btnWingetStatusCopy = Get-Ctrl "btnWingetStatusCopy"
+$btnWingetStatusClose = Get-Ctrl "btnWingetStatusClose"
+$btnWingetErrorCopy = Get-Ctrl "btnWingetErrorCopy"
+$btnWingetErrorClose = Get-Ctrl "btnWingetErrorClose"
+
+if ($btnWingetStatusCopy) {
+    $btnWingetStatusCopy.Add_Click({
+        try {
+            $copyText = [string]$lblWingetStatus.Text
+            if (-not [string]::IsNullOrWhiteSpace($copyText)) {
+                [Windows.Clipboard]::SetText($copyText)
+                Write-GuiLog "[Updates] Copied Package Updates progress text to the clipboard."
+            }
+        }
+        catch {
+            try { Write-GuiLog "[Updates] Could not copy Package Updates progress text: $($_.Exception.Message)" } catch {}
+        }
+    })
+}
+if ($btnWingetStatusClose) {
+    $btnWingetStatusClose.Add_Click({
+        Clear-WmtUpdateCompletionProgressState
+        Set-WmtUpdateProgressText -Clear
+    })
+}
+if ($btnWingetErrorCopy) {
+    $btnWingetErrorCopy.Add_Click({
+        try {
+            $copyText = [string]$lblWingetLastResult.Text
+            if (-not [string]::IsNullOrWhiteSpace($copyText)) {
+                [Windows.Clipboard]::SetText($copyText)
+                Write-GuiLog "[Updates] Copied Package Updates error text to the clipboard."
+            }
+        }
+        catch {
+            try { Write-GuiLog "[Updates] Could not copy Package Updates error text: $($_.Exception.Message)" } catch {}
+        }
+    })
+}
+if ($btnWingetErrorClose) {
+    $btnWingetErrorClose.Add_Click({
+        Set-WmtUpdateErrorText -Clear
+    })
+}
 
 $btnSFC = Get-Ctrl "btnSFC"
 $btnDISMCheck = Get-Ctrl "btnDISMCheck"
@@ -54357,8 +54434,7 @@ $btnWingetClearSearch.Add_Click({
     foreach ($item in @($script:WingetSavedScanItems)) { [void]$lstWinget.Items.Add($item) }
     $script:WingetSavedScanItems = $null
     $lblWingetTitle.Text = "Package Updates"
-    $lblWingetStatus.Text = "Ready"
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateProgressText -Text "Ready"
     $btnWingetInstall.Visibility = "Collapsed"
     $btnWingetUpdateSel.Visibility = "Visible"
     if ($btnWingetUpdateAll) { $btnWingetUpdateAll.Visibility = "Visible" }
@@ -55780,31 +55856,138 @@ $script:WmtUpdateSkipReasonStatusText = ""
 $script:WmtUpdateSkipReasonPackageText = ""
 }
 
-function Get-WmtUpdateStatusText {
-param([string]$StatusText = "")
+function Clear-WmtUpdateCompletionProgressState {
+$script:WmtUpdateCompletionProgressText = ""
+}
 
-$statusText = ([string]$StatusText).Trim()
-$skipDetailText = ([string]$script:WmtUpdateSkipReasonDetailText).Trim()
-$skipStatusText = ([string]$script:WmtUpdateSkipReasonStatusText).Trim()
-$skipPackageText = ([string]$script:WmtUpdateSkipReasonPackageText).Trim()
-if ([string]::IsNullOrWhiteSpace($skipStatusText)) { return $statusText }
+function Set-WmtUpdateProgressText {
+param(
+    [string]$Text = "",
+    [switch]$Clear
+)
 
-# Completion text already includes the skipped package and reason. Do not
-# append the same dependency detail a second time in that case.
-if (-not [string]::IsNullOrWhiteSpace($skipDetailText) -and
-    $statusText.IndexOf($skipDetailText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    return $statusText
+if (-not $lblWingetStatus) { return }
+$statusText = ([string]$Text).Trim()
+if ($Clear -or [string]::IsNullOrWhiteSpace($statusText)) {
+    $lblWingetStatus.Text = ""
+    $lblWingetStatus.Visibility = "Hidden"
+    if ($pnlWingetStatusMessage) { $pnlWingetStatusMessage.Visibility = "Collapsed" }
+    if ($btnWingetStatusCopy) { $btnWingetStatusCopy.Visibility = "Collapsed" }
+    if ($btnWingetStatusClose) { $btnWingetStatusClose.Visibility = "Collapsed" }
+    return
 }
-if ($statusText.IndexOf($skipStatusText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    return $statusText
+
+$lblWingetStatus.Text = $statusText
+$lblWingetStatus.Visibility = "Visible"
+if ($pnlWingetStatusMessage) { $pnlWingetStatusMessage.Visibility = "Visible" }
+if ($btnWingetStatusCopy) { $btnWingetStatusCopy.Visibility = "Visible" }
+if ($btnWingetStatusClose) { $btnWingetStatusClose.Visibility = "Visible" }
 }
-if (-not [string]::IsNullOrWhiteSpace($skipPackageText) -and
-    $statusText -match '(?i)Skipped update:' -and
-    $statusText.IndexOf($skipPackageText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    return $statusText
+
+function Set-WmtUpdateErrorText {
+param(
+    [string]$Text = "",
+    [switch]$Append,
+    [switch]$Clear
+)
+
+if (-not $lblWingetLastResult) { return }
+if ($Clear) {
+    $lblWingetLastResult.Text = ""
+    $lblWingetLastResult.Visibility = "Collapsed"
+    if ($pnlWingetErrorMessage) { $pnlWingetErrorMessage.Visibility = "Collapsed" }
+    if ($btnWingetErrorCopy) { $btnWingetErrorCopy.Visibility = "Collapsed" }
+    if ($btnWingetErrorClose) { $btnWingetErrorClose.Visibility = "Collapsed" }
+    return
 }
-if ([string]::IsNullOrWhiteSpace($statusText)) { return $skipStatusText }
-return "$statusText | $skipStatusText"
+
+$errorText = ([string]$Text).Trim()
+if ([string]::IsNullOrWhiteSpace($errorText)) { return }
+$currentText = ([string]$lblWingetLastResult.Text).Trim()
+if ($Append -and -not [string]::IsNullOrWhiteSpace($currentText)) {
+    $combinedErrorLines = New-Object System.Collections.Generic.List[string]
+    $seenErrorLines = @{}
+    foreach ($currentLine in @($currentText -split "\r?\n")) {
+        $currentLineText = ([string]$currentLine).Trim()
+        if ([string]::IsNullOrWhiteSpace($currentLineText) -or $seenErrorLines.ContainsKey($currentLineText)) { continue }
+        $seenErrorLines[$currentLineText] = $true
+        [void]$combinedErrorLines.Add($currentLineText)
+    }
+    $currentLineCount = $combinedErrorLines.Count
+    foreach ($incomingLine in @($errorText -split "\r?\n")) {
+        $incomingLineText = ([string]$incomingLine).Trim()
+        if ([string]::IsNullOrWhiteSpace($incomingLineText) -or $seenErrorLines.ContainsKey($incomingLineText)) { continue }
+        $seenErrorLines[$incomingLineText] = $true
+        [void]$combinedErrorLines.Add($incomingLineText)
+    }
+    if ($combinedErrorLines.Count -eq $currentLineCount) { return }
+    $errorText = ($combinedErrorLines -join [Environment]::NewLine)
+}
+
+$lblWingetLastResult.Text = $errorText
+$lblWingetLastResult.Visibility = "Visible"
+if ($pnlWingetErrorMessage) { $pnlWingetErrorMessage.Visibility = "Visible" }
+if ($btnWingetErrorCopy) { $btnWingetErrorCopy.Visibility = "Visible" }
+if ($btnWingetErrorClose) { $btnWingetErrorClose.Visibility = "Visible" }
+}
+
+function Get-WmtUpdatePreflightDisplayIssues {
+param(
+    [object[]]$BlockedItems = @(),
+    [object[]]$Blockers = @(),
+    [string]$ErrorMessage = ""
+)
+
+$skipIssues = New-Object System.Collections.Generic.List[string]
+$errorIssues = New-Object System.Collections.Generic.List[string]
+$errorText = ([string]$ErrorMessage).Trim()
+foreach ($blockedItem in @($BlockedItems)) {
+    if (-not $blockedItem) { continue }
+    $blockedItemKey = ""
+    try { $blockedItemKey = [string](Get-WmtUpdateItemKey -Item $blockedItem) } catch {}
+    $blockedItemName = ""
+    try {
+        if ($blockedItem.PSObject.Properties["Name"]) {
+            $blockedItemName = ([string]$blockedItem.Name).Trim()
+        }
+    }
+    catch {}
+    if ([string]::IsNullOrWhiteSpace($blockedItemName)) { $blockedItemName = "item" }
+
+    $matchingBlockers = @($Blockers | Where-Object {
+            if (-not $_) { return $false }
+            $packageKeys = @()
+            try { $packageKeys = @($_.PackageKeys) } catch {}
+            $packageKeys -contains $blockedItemKey
+        })
+    if ($matchingBlockers.Count -gt 0) {
+        $runningProcessNames = @($matchingBlockers | ForEach-Object {
+                $processName = ""
+                $processId = 0
+                try { $processName = ([string]$_.ProcessName).Trim() } catch {}
+                try { $processId = [int]$_.ProcessId } catch {}
+                if ([string]::IsNullOrWhiteSpace($processName)) { $processName = "a running application" }
+                "$processName (PID $processId)"
+            } | Sort-Object -Unique)
+        $runningProcessText = ($runningProcessNames -join ", ")
+        [void]$skipIssues.Add("${blockedItemName}: update skipped because $runningProcessText remained running.")
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($errorText)) {
+        [void]$skipIssues.Add("${blockedItemName}: update skipped because the running-application check failed.")
+    }
+    else {
+        [void]$skipIssues.Add("${blockedItemName}: update skipped.")
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($errorText)) {
+    [void]$errorIssues.Add("Running-application check failed: $errorText")
+}
+
+return [PSCustomObject]@{
+    SkipIssues  = @($skipIssues.ToArray())
+    ErrorIssues = @($errorIssues.ToArray())
+}
 }
 
 function Set-WmtUpdateSkipReasonUi {
@@ -55848,10 +56031,7 @@ $script:WmtUpdateSkipReasonPackageText = $packageText
 $script:WingetActionSkipIssueKeys[$issueKey] = $true
 
 [void]$script:WingetActionSkipIssues.Add($skipText)
-if ($lblWingetStatus) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $script:WmtUpdateSkipReasonStatusText
-    $lblWingetStatus.Visibility = "Visible"
-}
+Set-WmtUpdateErrorText -Text "Dependency conflict: $skipText" -Append
 }
 
 function Get-WmtUpdateCompletionStatusText {
@@ -55859,24 +56039,31 @@ param(
     [string]$ActionName = "Update",
     [int]$DoneCount = 0,
     [int]$TotalCount = 0,
+    [int]$SuccessCount = 0,
+    [int]$SkippedCount = 0,
     [int]$FailedCount = 0,
-    [object[]]$SkipIssues = @()
+    [int]$PreflightSkippedCount = 0,
+    [object[]]$StatusIssues = @()
 )
 
 $actionLabel = ([string]$ActionName).Trim()
 if ([string]::IsNullOrWhiteSpace($actionLabel)) { $actionLabel = "Action" }
-$text = if ($FailedCount -gt 0) {
-    "$actionLabel completed with failures. $DoneCount/$TotalCount done."
+$statusText = "$actionLabel completed. $DoneCount/$TotalCount done. $SuccessCount succeeded, $SkippedCount skipped, $FailedCount failed."
+if ($PreflightSkippedCount -gt 0) {
+    $statusText = "$statusText $PreflightSkippedCount preflight-skipped."
 }
-else {
-    "$actionLabel completed. $DoneCount/$TotalCount done."
+$statusIssueList = New-Object System.Collections.Generic.List[string]
+$seenStatusIssues = @{}
+foreach ($statusIssue in @($StatusIssues)) {
+    $issueText = ([string]$statusIssue).Trim()
+    if ([string]::IsNullOrWhiteSpace($issueText) -or $seenStatusIssues.ContainsKey($issueText)) { continue }
+    $seenStatusIssues[$issueText] = $true
+    [void]$statusIssueList.Add($issueText)
 }
-$skipIssueList = @($SkipIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-if ($skipIssueList.Count -gt 0) {
-    $lastSkipIssue = ([string]$skipIssueList[$skipIssueList.Count - 1]).Trim()
-    $text = "$text Skipped update: $lastSkipIssue"
+if ($statusIssueList.Count -gt 0) {
+    $statusText = "$statusText Last skipped update: $($statusIssueList[$statusIssueList.Count - 1])"
 }
-return $text
+return $statusText
 }
 
 function Set-WmtUpdateLastResultUi {
@@ -55889,52 +56076,68 @@ param(
     [switch]$Attempted
 )
 
-if (-not $lblWingetLastResult) { return }
 $detailText = ([string]$Detail).Trim()
 if ($detailText.Length -gt 700) { $detailText = $detailText.Substring(0, 700) + '...' }
 
 $isFailure = $ResultCode -in @("FAILED", "CANCELLED")
-if ($isFailure -and [string]::IsNullOrWhiteSpace($detailText)) {
+if (-not $isFailure) {
+    # Success and non-error skips belong in the progress/count flow. They must
+    # never erase an error that is already shown in the error row.
+    return
+}
+if ([string]::IsNullOrWhiteSpace($detailText)) {
     $detailText = 'The provider reported an unsuccessful update without additional error detail.'
 }
-$retainedIssue = ""
-if ($isFailure -and -not [string]::IsNullOrWhiteSpace($detailText)) {
-    $issueKey = "$DoneIndex|$ResultCode|$PackageName"
-    Add-WmtUpdateCompletionIssue `
-        -IssueKey $issueKey `
-        -Message "${PackageName}: $detailText" `
-        -Failure `
-        -AttemptedFailure:$Attempted
+
+$issueKey = "$DoneIndex|$ResultCode|$PackageName"
+Add-WmtUpdateCompletionIssue `
+    -IssueKey $issueKey `
+    -Message "${PackageName}: $detailText" `
+    -Failure `
+    -AttemptedFailure:$Attempted
+
+# Prefer an attempted-install failure while an action is running because it
+# is the error the user explicitly chose to run despite a blocker. The final
+# completion summary includes every distinct failure.
+$preferredFailureList = $script:WingetActionAttemptedFailureIssues
+if (-not $preferredFailureList -or $preferredFailureList.Count -eq 0) {
+    $preferredFailureList = $script:WingetActionFailureIssues
 }
-elseif ($script:WingetActionFailureIssues -and $script:WingetActionFailureIssues.Count -gt 0) {
-    # A later success must not erase an earlier failure from the only visible
-    # result line. Prefer the most recent attempted-install failure because
-    # that is the error the user explicitly chose to run despite a blocker.
-    $preferredFailureList = $script:WingetActionAttemptedFailureIssues
-    if (-not $preferredFailureList -or $preferredFailureList.Count -eq 0) {
-        $preferredFailureList = $script:WingetActionFailureIssues
+if ($preferredFailureList -and $preferredFailureList.Count -gt 0) {
+    $preferredIssue = ([string]$preferredFailureList[$preferredFailureList.Count - 1]).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($preferredIssue)) {
+        # Keep dependency conflicts visible without replacing the preferred
+        # attempted failure with a later, less important provider failure.
+        $liveErrorLines = New-Object System.Collections.Generic.List[string]
+        $seenLiveErrors = @{}
+        if ($script:WingetActionPreflightErrorIssues) {
+            foreach ($preflightErrorIssue in @($script:WingetActionPreflightErrorIssues)) {
+                $preflightErrorText = ([string]$preflightErrorIssue).Trim()
+                if ([string]::IsNullOrWhiteSpace($preflightErrorText)) { continue }
+                $preflightErrorLine = "Error: $preflightErrorText"
+                if ($seenLiveErrors.ContainsKey($preflightErrorLine)) { continue }
+                $seenLiveErrors[$preflightErrorLine] = $true
+                [void]$liveErrorLines.Add($preflightErrorLine)
+            }
+        }
+        if ($script:WingetActionSkipIssues) {
+            foreach ($skipIssue in @($script:WingetActionSkipIssues.ToArray())) {
+                $skipText = ([string]$skipIssue).Trim()
+                if ([string]::IsNullOrWhiteSpace($skipText)) { continue }
+                $dependencyText = "Dependency conflict: $skipText"
+                if ($seenLiveErrors.ContainsKey($dependencyText)) { continue }
+                $seenLiveErrors[$dependencyText] = $true
+                [void]$liveErrorLines.Add($dependencyText)
+            }
+        }
+        $failureText = "Error: $preferredIssue"
+        if (-not $seenLiveErrors.ContainsKey($failureText)) {
+            $seenLiveErrors[$failureText] = $true
+            [void]$liveErrorLines.Add($failureText)
+        }
+        Set-WmtUpdateErrorText -Text ($liveErrorLines -join [Environment]::NewLine)
     }
-    $retainedIssue = ([string]$preferredFailureList[$preferredFailureList.Count - 1]).Trim()
-    if ($retainedIssue.Length -gt 500) { $retainedIssue = $retainedIssue.Substring(0, 500) + '...' }
 }
-
-$text = "Last: [$ResultCode] $DoneIndex/$TotalCount - $PackageName"
-if (-not [string]::IsNullOrWhiteSpace($detailText)) { $text = "$text - $detailText" }
-if (-not [string]::IsNullOrWhiteSpace($retainedIssue)) {
-    $text = "$text - Previous issue: $retainedIssue"
-}
-
-$brush = [System.Windows.Media.Brushes]::LightGray
-switch ($ResultCode) {
-    "SUCCESS" { $brush = if ($retainedIssue) { [System.Windows.Media.Brushes]::Gold } else { [System.Windows.Media.Brushes]::LightGreen } }
-    "SKIPPED" { $brush = [System.Windows.Media.Brushes]::Gold }
-    "CANCELLED" { $brush = [System.Windows.Media.Brushes]::Orange }
-    "FAILED" { $brush = [System.Windows.Media.Brushes]::Tomato }
-}
-
-$lblWingetLastResult.Text = $text
-$lblWingetLastResult.Foreground = $brush
-$lblWingetLastResult.Visibility = "Visible"
 }
 
 function Set-WmtUpdateCompletionSummaryUi {
@@ -55950,8 +56153,8 @@ param(
     [object[]]$SkipIssues = @()
 )
 
-if (-not $lblWingetLastResult) { return }
-$issueList = @($Issues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+# Dependency skip issues are update conflicts, so keep their exact reasons in
+# the yellow error row instead of mixing them into the progress/status row.
 $skipIssueList = @($SkipIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
 $failureList = @($FailureIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
 if ($failureList.Count -eq 0 -and $script:WingetActionFailureIssues -and $script:WingetActionFailureIssues.Count -gt 0) {
@@ -55963,51 +56166,29 @@ if ($attemptedFailureList.Count -eq 0 -and $script:WingetActionAttemptedFailureI
 }
 $otherFailureList = @($failureList | Where-Object { -not $attemptedFailureList.Contains([string]$_) })
 $orderedFailureList = @($attemptedFailureList) + @($otherFailureList)
-$preflightText = if ($PreflightSkippedCount -gt 0) { ", $PreflightSkippedCount preflight-skipped" } else { "" }
-if ($orderedFailureList.Count -gt 0) {
-    if ($orderedFailureList.Count -eq 1) {
-        $failureText = [string]$orderedFailureList[0]
-        $failureLabel = if ($attemptedFailureList.Count -gt 0) { 'Attempted update error' } else { 'Last error' }
-    }
-    else {
-        $failureText = ($orderedFailureList -join ' | ')
-        $failureLabel = if ($attemptedFailureList.Count -gt 0) {
-            "$($orderedFailureList.Count) errors (attempted updates first)"
-        }
-        else {
-            "$($orderedFailureList.Count) errors"
-        }
-    }
-    if ($failureText.Length -gt 1800) { $failureText = $failureText.Substring(0, 1800) + '...' }
-    $text = "Completion: $SuccessCount succeeded, $FailedCount failed, $SkippedCount skipped$preflightText. ${failureLabel}: $failureText"
-    $brush = [System.Windows.Media.Brushes]::Tomato
+
+$errorLines = New-Object System.Collections.Generic.List[string]
+$seenErrors = @{}
+foreach ($failureIssue in $orderedFailureList) {
+    $failureText = ([string]$failureIssue).Trim()
+    if ([string]::IsNullOrWhiteSpace($failureText) -or $seenErrors.ContainsKey($failureText)) { continue }
+    $seenErrors[$failureText] = $true
+    [void]$errorLines.Add("Error: $failureText")
 }
-elseif ($issueList.Count -gt 0) {
-    $lastIssue = [string]$issueList[$issueList.Count - 1]
-    if ($lastIssue.Length -gt 700) { $lastIssue = $lastIssue.Substring(0, 700) + '...' }
-    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText. Last skipped update: $lastIssue"
-    $brush = [System.Windows.Media.Brushes]::Gold
-}
-elseif ($FailedCount -gt 0) {
-    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText, $FailedCount failed."
-    $brush = [System.Windows.Media.Brushes]::Tomato
-}
-elseif ($SkippedCount -gt 0 -or $PreflightSkippedCount -gt 0) {
-    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText."
-    $brush = [System.Windows.Media.Brushes]::Gold
-}
-else {
-    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText, $FailedCount failed."
-    $brush = [System.Windows.Media.Brushes]::LightGreen
-}
-if ($skipIssueList.Count -gt 0) {
-    $lastSkipIssue = ([string]$skipIssueList[$skipIssueList.Count - 1]).Trim()
-    $text = "$text Skipped update: $lastSkipIssue"
+foreach ($skipIssue in $skipIssueList) {
+    $skipText = ([string]$skipIssue).Trim()
+    if ([string]::IsNullOrWhiteSpace($skipText)) { continue }
+    $dependencyText = "Dependency conflict: $skipText"
+    if ($seenErrors.ContainsKey($dependencyText)) { continue }
+    $seenErrors[$dependencyText] = $true
+    [void]$errorLines.Add($dependencyText)
 }
 
-$lblWingetLastResult.Text = $text
-$lblWingetLastResult.Foreground = $brush
-$lblWingetLastResult.Visibility = 'Visible'
+if ($errorLines.Count -eq 0) {
+    Set-WmtUpdateErrorText -Clear
+    return
+}
+Set-WmtUpdateErrorText -Text ($errorLines -join [Environment]::NewLine)
 }
 
 function Clear-WmtUpdateLastResultUi {
@@ -56020,11 +56201,13 @@ if ($Preserve) {
     # or manual scan replaces it.
     if (-not [string]::IsNullOrWhiteSpace([string]$lblWingetLastResult.Text)) {
         $lblWingetLastResult.Visibility = 'Visible'
+        if ($pnlWingetErrorMessage) { $pnlWingetErrorMessage.Visibility = 'Visible' }
+        if ($btnWingetErrorCopy) { $btnWingetErrorCopy.Visibility = 'Visible' }
+        if ($btnWingetErrorClose) { $btnWingetErrorClose.Visibility = 'Visible' }
     }
     return
 }
-$lblWingetLastResult.Text = ""
-$lblWingetLastResult.Visibility = "Collapsed"
+Set-WmtUpdateErrorText -Clear
 }
 
 function Initialize-WmtUpdateScanUi {
@@ -56033,15 +56216,13 @@ param([string]$StatusText = "Scanning all providers...")
 $preserveUpdateResult = [bool]$script:WmtPreserveUpdateResultOnNextScan
 $script:WmtPreserveUpdateResultOnNextScan = $false
 if (-not $preserveUpdateResult) {
-    # An explicit scan starts a fresh result lifecycle. The automatic
-    # verification scan keeps the dependency-skip reason visible instead.
+    # An explicit scan starts a fresh status/error lifecycle. The automatic
+    # verification scan keeps the retained update result visible instead.
     Clear-WmtUpdateSkipReasonState
+    Clear-WmtUpdateCompletionProgressState
 }
 Clear-WmtUpdateLastResultUi -Preserve:$preserveUpdateResult
-if ($lblWingetStatus) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $StatusText
-    $lblWingetStatus.Visibility = "Visible"
-}
+Set-WmtUpdateProgressText -Text $StatusText
 return $preserveUpdateResult
 }
 
@@ -56051,10 +56232,24 @@ param([string]$Message = "Scan failed. Click Scan to retry.")
 # A failed preparation must not leave the automatic-scan preservation token
 # for a later explicit scan to consume.
 $script:WmtPreserveUpdateResultOnNextScan = $false
-if ($lblWingetStatus) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $Message
-    $lblWingetStatus.Visibility = "Visible"
+Set-WmtUpdateTerminalProgressText -ScanStatusText "Scan stopped. Click Scan to retry."
+Set-WmtUpdateErrorText -Text "Scan error: $Message" -Append
 }
+
+function Set-WmtUpdateTerminalProgressText {
+param([string]$ScanStatusText = "")
+
+$completionText = ([string]$script:WmtUpdateCompletionProgressText).Trim()
+$scanText = ([string]$ScanStatusText).Trim()
+if ([string]::IsNullOrWhiteSpace($completionText)) {
+    Set-WmtUpdateProgressText -Text $scanText
+    return
+}
+if ([string]::IsNullOrWhiteSpace($scanText)) {
+    Set-WmtUpdateProgressText -Text $completionText
+    return
+}
+Set-WmtUpdateProgressText -Text "$completionText | $scanText"
 }
 
 function Set-WmtUpdateScanCompletionStatusUi {
@@ -56063,30 +56258,22 @@ param(
     [int]$RebootPendingCount = 0
 )
 
-if (-not $ScanCompletion -or -not $lblWingetStatus) { return }
+if (-not $ScanCompletion) { return }
 $hasProviderFailures = @($ScanCompletion.FailedProviders).Count -gt 0
 $hasUnavailableProviders = @($ScanCompletion.UnavailableProviders).Count -gt 0
 if (-not $ScanCompletion.IsComplete) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $ScanCompletion.StatusText
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateTerminalProgressText -ScanStatusText "Scan incomplete. Click Scan to retry."
+    Set-WmtUpdateErrorText -Text "Scan error: $($ScanCompletion.StatusText)" -Append
 }
 elseif ($hasProviderFailures -or $hasUnavailableProviders) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $ScanCompletion.StatusText
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateTerminalProgressText -ScanStatusText "Scan complete."
+    Set-WmtUpdateErrorText -Text "Scan error: $($ScanCompletion.StatusText)" -Append
 }
 elseif ($RebootPendingCount -gt 0) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "Restart required - $RebootPendingCount Windows update(s) waiting"
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateTerminalProgressText -ScanStatusText "Restart required - $RebootPendingCount Windows update(s) waiting"
 }
 else {
-    $retainedUpdateStatusText = Get-WmtUpdateStatusText
-    if ([string]::IsNullOrWhiteSpace($retainedUpdateStatusText)) {
-        $lblWingetStatus.Visibility = "Hidden"
-    }
-    else {
-        $lblWingetStatus.Text = $retainedUpdateStatusText
-        $lblWingetStatus.Visibility = "Visible"
-    }
+    Set-WmtUpdateTerminalProgressText -ScanStatusText "Scan complete."
 }
 }
 
@@ -57009,6 +57196,7 @@ $preflightBlockedItems = @()
 $preflightBlockedCount = 0
 $preflightBlockers = @()
 $preflightIssues = New-Object System.Collections.Generic.List[string]
+$preflightErrorIssues = @()
 # Reset completion state before preflight so an all-blocked action cannot
 # inherit a previous action's failure text.
 $script:WingetActionCompletionIssues = New-Object System.Collections.Generic.List[string]
@@ -57017,7 +57205,10 @@ $script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Gener
 $script:WingetActionIssueKeys = @{}
 $script:WingetActionSkipIssues = New-Object System.Collections.Generic.List[string]
 $script:WingetActionSkipIssueKeys = @{}
+$script:WingetActionPreflightErrorIssues = New-Object System.Collections.Generic.List[string]
 Clear-WmtUpdateSkipReasonState
+Clear-WmtUpdateCompletionProgressState
+Clear-WmtUpdateLastResultUi
 $script:WmtPreserveUpdateResultOnNextScan = $false
 $ignoreRunningAppWarning = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "IgnoreRunningAppWarning")
 $attemptWithRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AttemptWithRunningApps")
@@ -57046,8 +57237,7 @@ if ($ActionName -eq "Update") {
     # on the UI thread before any provider worker starts.
     $script:WmtUpdatePreflightActive = $true
     try {
-        $lblWingetStatus.Text = "Checking for running applications..."
-        $lblWingetStatus.Visibility = "Visible"
+        Set-WmtUpdateProgressText -Text "Checking for running applications..."
         $processPreflight = Invoke-WmtUpdateRunningProcessPreflight `
             -Items $uniqueItems `
             -Prompt:(-not $NonInteractive) `
@@ -57088,36 +57278,35 @@ if ($ActionName -eq "Update") {
         catch {}
     }
 
+    $preflightDisplayIssues = Get-WmtUpdatePreflightDisplayIssues `
+        -BlockedItems @($preflightBlockedItems) `
+        -Blockers @($preflightBlockers) `
+        -ErrorMessage $preflightErrorMessage
     $preflightIssues = New-Object System.Collections.Generic.List[string]
-    foreach ($blockedItem in @($preflightBlockedItems)) {
-        $blockedItemKey = Get-WmtUpdateItemKey -Item $blockedItem
-        $blockedItemName = if ($blockedItem.PSObject.Properties["Name"] -and -not [string]::IsNullOrWhiteSpace([string]$blockedItem.Name)) { [string]$blockedItem.Name } else { [string]$blockedItem.Id }
-        $matchingBlockers = @($preflightBlockers | Where-Object { @($_.PackageKeys) -contains [string]$blockedItemKey })
-        if ($matchingBlockers.Count -gt 0) {
-            $runningLabels = @($matchingBlockers | ForEach-Object {
-                    "$($_.ProcessName) (PID $($_.ProcessId))"
-                } | Sort-Object -Unique)
-            [void]$preflightIssues.Add("${blockedItemName}: update skipped because $($runningLabels -join ', ') remained running.")
-        }
-        elseif (-not [string]::IsNullOrWhiteSpace($preflightErrorMessage)) {
-            [void]$preflightIssues.Add("${blockedItemName}: update skipped because the running-application check failed. $preflightErrorMessage")
-        }
-        else {
-            [void]$preflightIssues.Add("${blockedItemName}: update skipped by the running-application preflight.")
+    foreach ($preflightSkipIssue in @($preflightDisplayIssues.SkipIssues)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$preflightSkipIssue)) {
+            [void]$preflightIssues.Add([string]$preflightSkipIssue)
         }
     }
+    $preflightErrorIssues = @($preflightDisplayIssues.ErrorIssues)
 
     $preflightBlockedCount = @($preflightBlockedItems).Count
     if ($uniqueItems.Count -eq 0) {
         Write-GuiLog "[Update] No updates remain after the running-application preflight."
-        $lblWingetStatus.Text = "Update skipped: the running-application preflight blocked every selected update."
-        Set-WmtUpdateCompletionSummaryUi `
-            -TotalCount $preflightBlockedCount `
-            -SuccessCount 0 `
-            -SkippedCount 0 `
-            -FailedCount 0 `
-            -PreflightSkippedCount $preflightBlockedCount `
-            -Issues @($preflightIssues.ToArray())
+        foreach ($preflightIssue in @($preflightIssues.ToArray())) {
+            Write-GuiLog "[Update] $preflightIssue"
+        }
+        $preflightProgressText = "Preflight complete. No updates were started."
+        $preflightProgressIssues = @($preflightIssues.ToArray() | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($preflightProgressIssues.Count -gt 0) {
+            $preflightProgressText = "$preflightProgressText Skipped: $($preflightProgressIssues -join ' | ')"
+        }
+        Set-WmtUpdateProgressText -Text $preflightProgressText
+        Clear-WmtUpdateLastResultUi
+        if ($preflightErrorIssues.Count -gt 0) {
+            $preflightErrorText = @($preflightErrorIssues | ForEach-Object { "Error: $(([string]$_).Trim())" }) -join [Environment]::NewLine
+            Set-WmtUpdateErrorText -Text $preflightErrorText
+        }
         return $false
     }
 
@@ -57138,8 +57327,7 @@ $btnWingetUpdateSel.IsEnabled = $false
 if ($btnWingetUpdateAll) { $btnWingetUpdateAll.IsEnabled = $false }
 if ($btnWingetInstall) { $btnWingetInstall.IsEnabled = $false }
 if ($btnWingetUninstall) { $btnWingetUninstall.IsEnabled = $false }
-$lblWingetStatus.Text = "$ActionName in progress..."
-$lblWingetStatus.Visibility = "Visible"
+Set-WmtUpdateProgressText -Text "$ActionName in progress..."
 $script:WingetActiveAction = $ActionName
 $script:WingetActionStartedAt = Get-Date
 $script:WingetProgressTotal = $totalItems
@@ -57164,6 +57352,21 @@ $script:WingetActionIssueKeys = @{}
 foreach ($preflightIssue in @($preflightIssues.ToArray())) {
     if (-not [string]::IsNullOrWhiteSpace([string]$preflightIssue)) {
         [void]$script:WingetActionCompletionIssues.Add([string]$preflightIssue)
+    }
+}
+foreach ($preflightErrorIssue in @($preflightErrorIssues)) {
+    $preflightErrorText = ([string]$preflightErrorIssue).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($preflightErrorText)) {
+        Add-WmtUpdateCompletionIssue `
+            -IssueKey "preflight-error|$preflightErrorText" `
+            -Message $preflightErrorText `
+            -Failure
+        if (-not ($script:WingetActionPreflightErrorIssues -is [System.Collections.Generic.List[string]])) {
+            $script:WingetActionPreflightErrorIssues = New-Object System.Collections.Generic.List[string]
+        }
+        if (-not $script:WingetActionPreflightErrorIssues.Contains($preflightErrorText)) {
+            [void]$script:WingetActionPreflightErrorIssues.Add($preflightErrorText)
+        }
     }
 }
 $script:WingetPreflightSkippedCount = [int]$preflightBlockedCount
@@ -57196,6 +57399,10 @@ if ($lblWingetProgress) {
 }
 $script:WmtPreserveUpdateResultOnNextScan = $false
 Clear-WmtUpdateLastResultUi
+if ($preflightErrorIssues.Count -gt 0) {
+    $preflightErrorText = @($preflightErrorIssues | ForEach-Object { "Error: $(([string]$_).Trim())" }) -join [Environment]::NewLine
+    Set-WmtUpdateErrorText -Text $preflightErrorText
+}
 
 $script:RefreshWingetProgressUi = {
     $total = [Math]::Max(1, [int]$script:WingetProgressTotal)
@@ -62370,7 +62577,7 @@ $script:ProcessWingetLines = {
             $script:WingetCurrentIndex = $i
             $script:WingetCurrentPercent = 0
             $script:WingetCurrentItemName = $n
-            $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "$($script:WingetActiveAction) ${i}/${t}: $n"
+            Set-WmtUpdateProgressText -Text "$($script:WingetActiveAction) ${i}/${t}: $n"
             & $script:RefreshWingetProgressUi
             continue
         }
@@ -62452,7 +62659,7 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                     $elapsed = (Get-Date) - [DateTime]$runningActionJob.StartedAt
                     $elapsedText = $elapsed.ToString("mm\:ss", [System.Globalization.CultureInfo]::InvariantCulture)
                     $curIdx = [Math]::Max(1, [int]$runningActionJob.CurrentIndex)
-                    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "$($script:WingetActiveAction) [$($runningActionJob.ProviderKey)] ${curIdx}/$($script:WingetProgressTotal): $($runningActionJob.CurrentItemName)  (${elapsedText})"
+                    Set-WmtUpdateProgressText -Text "$($script:WingetActiveAction) [$($runningActionJob.ProviderKey)] ${curIdx}/$($script:WingetProgressTotal): $($runningActionJob.CurrentItemName)  (${elapsedText})"
                 }
                 catch {}
             }
@@ -62480,16 +62687,42 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                     return
                 }
                 Unregister-WmtUiPollOperation -Name "WingetAction"
+                $completionIssues = @()
+                if ($script:WingetActionCompletionIssues) { $completionIssues = @($script:WingetActionCompletionIssues.ToArray()) }
                 $completionSkipIssues = @()
                 if ($script:WingetActionSkipIssues) { $completionSkipIssues = @($script:WingetActionSkipIssues.ToArray()) }
+                $completionFailureIssues = @()
+                if ($script:WingetActionFailureIssues) { $completionFailureIssues = @($script:WingetActionFailureIssues.ToArray()) }
+
+                # Provider failures belong exclusively in the yellow error row.
+                # Keep genuine skips in the neutral progress/status row.
+                $completionStatusIssues = @()
+                foreach ($completionIssue in $completionIssues) {
+                    $completionIssueText = [string]$completionIssue
+                    $completionIssueIsFailure = $false
+                    foreach ($completionFailureIssue in $completionFailureIssues) {
+                        if ([string]$completionFailureIssue -eq $completionIssueText) {
+                            $completionIssueIsFailure = $true
+                            break
+                        }
+                    }
+                    if (-not $completionIssueIsFailure) {
+                        $completionStatusIssues += $completionIssueText
+                    }
+                }
+
                 if ($script:WingetActiveAction) {
                     $completionStatusText = Get-WmtUpdateCompletionStatusText `
                         -ActionName ([string]$script:WingetActiveAction) `
                         -DoneCount ([int]$script:WingetProgressDone) `
                         -TotalCount ([int]$script:WingetProgressTotal) `
+                        -SuccessCount ([int]$script:WingetProgressSuccess) `
+                        -SkippedCount ([int]$script:WingetProgressSkipped) `
                         -FailedCount ([int]$script:WingetProgressFailed) `
-                        -SkipIssues $completionSkipIssues
-                    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText $completionStatusText
+                        -PreflightSkippedCount ([int]$script:WingetPreflightSkippedCount) `
+                        -StatusIssues $completionStatusIssues
+                    $script:WmtUpdateCompletionProgressText = $completionStatusText
+                    Set-WmtUpdateProgressText -Text $completionStatusText
                     if ($script:WingetProgressFailed -gt 0) {
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed with $($script:WingetProgressFailed) failure(s)."
                     }
@@ -62497,10 +62730,6 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed."
                     }
                 }
-                $completionIssues = @()
-                if ($script:WingetActionCompletionIssues) { $completionIssues = @($script:WingetActionCompletionIssues.ToArray()) }
-                $completionFailureIssues = @()
-                if ($script:WingetActionFailureIssues) { $completionFailureIssues = @($script:WingetActionFailureIssues.ToArray()) }
                 $completionAttemptedFailureIssues = @()
                 if ($script:WingetActionAttemptedFailureIssues) { $completionAttemptedFailureIssues = @($script:WingetActionAttemptedFailureIssues.ToArray()) }
                 Set-WmtUpdateCompletionSummaryUi `
@@ -67329,8 +67558,7 @@ $txtWingetSearch.ToolTip = "Wait for the scan to finish before searching."
 
 Write-GuiLog "Preparing winget sources before package scan: $($script:WingetSourcePreflightSources -join ', ')"
 if ($lblWingetStatus) {
-    $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "Scanning providers (winget is refreshing its sources first)..."
-    $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateProgressText -Text "Scanning providers (winget is refreshing its sources first)..."
 }
 
 try { Unregister-WmtUiPollOperation -Name "WingetSourcePreflight" } catch {}
@@ -67830,8 +68058,7 @@ $btnWingetScan.Add_Click({
 
         $script:WmtWingetScanPreparationPending = $true
         $btnWingetScan.IsEnabled = $false
-        $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText "Preparing scan inputs..."
-        $lblWingetStatus.Visibility = "Visible"
+        Set-WmtUpdateProgressText -Text "Preparing scan inputs..."
         $scanSettings = $script:WmtSettingsCache
         if (-not $scanSettings) { $scanSettings = Get-WmtSettings }
         $scanSettingsJson = ConvertTo-Json -InputObject $scanSettings -Depth 8 -Compress
@@ -68071,8 +68298,7 @@ $btnWingetScan.Add_Click({
         if ($script:WmtPoolOpenAsync -and $script:WmtPoolOpenAsync.ContainsKey('Background')) {
             $script:WmtWingetScanRunspaceWaitPending = $true
             $btnWingetScan.IsEnabled = $false
-            $lblWingetStatus.Text = Get-WmtUpdateStatusText -StatusText 'Waiting for a background worker...'
-            $lblWingetStatus.Visibility = 'Visible'
+            Set-WmtUpdateProgressText -Text 'Waiting for a background worker...'
             $readyTest = {
                 (Get-WmtReadyRunspacePool -PoolKind Background -TimeoutMs 0) -is [System.Management.Automation.Runspaces.RunspacePool]
             }.GetNewClosure()
@@ -71276,8 +71502,8 @@ $script:SearchTimer.Add_Tick({
         catch {
             try { if ($script:AsyncPowerShell) { Start-WmtPowerShellCleanupDetached -PowerShell $script:AsyncPowerShell -Invocation $script:AsyncSearch -Name "Package search timeout" } } catch {}
         }
-        $lblWingetStatus.Text = "Search timed out"
-        $lblWingetStatus.Visibility = "Visible"
+        Set-WmtUpdateProgressText -Text "Search stopped."
+        Set-WmtUpdateErrorText -Text "Search error: Search timed out." -Append
         $txtWingetSearch.IsEnabled = $true
         $txtWingetSearch.ToolTip = ""
         $script:AsyncSearch = $null
@@ -71302,8 +71528,7 @@ $script:SearchTimer.Add_Tick({
                     $script:SearchProvidersExpected++
                     $doneNames = @($script:SearchProvidersDone.Keys)
                     $doneStr = if ($doneNames.Count -gt 0) { ($doneNames -join ", ") + ", " } else { "" }
-                    $lblWingetStatus.Text = "Searching all providers... ($doneStr$prov...)"
-                    $lblWingetStatus.Visibility = "Visible"
+                    Set-WmtUpdateProgressText -Text "Searching all providers... ($doneStr$prov...)"
                 }
                 elseif ($item.StartsWith("PROVIDER_DONE:")) {
                     $parts = $item.Substring(14) -split ":", 2
@@ -71314,11 +71539,10 @@ $script:SearchTimer.Add_Tick({
                     $doneNames = @($script:SearchProvidersDone.Keys) | ForEach-Object { "$_ ($($script:SearchProvidersDone[$_]))" }
                     $remaining = $script:SearchProvidersExpected - $script:SearchProvidersDone.Count
                     if ($remaining -gt 0) {
-                        $lblWingetStatus.Text = "Searching all providers... [$($doneNames -join ", ")] ($remaining remaining)"
+                        Set-WmtUpdateProgressText -Text "Searching all providers... [$($doneNames -join ", ")] ($remaining remaining)"
                     } else {
-                        $lblWingetStatus.Text = "Done. Found $script:SearchProvidersTotal results."
+                        Set-WmtUpdateProgressText -Text "Done. Found $script:SearchProvidersTotal results."
                     }
-                    $lblWingetStatus.Visibility = "Visible"
                 }
             }
             elseif ($item.PSObject.Properties["Name"]) {
@@ -71383,12 +71607,11 @@ $script:SearchTimer.Add_Tick({
         $txtWingetSearch.IsEnabled = $true
         $txtWingetSearch.ToolTip = ""
         if ($lstWinget.Items.Count -eq 0) {
-            $lblWingetStatus.Text = "No results found"
-            $lblWingetStatus.Visibility = "Visible"
+            Set-WmtUpdateProgressText -Text "No results found"
             Write-GuiLog "Search Complete. No results found."
         }
         else {
-            $lblWingetStatus.Visibility = "Hidden"
+            Set-WmtUpdateProgressText -Clear
             Write-GuiLog "Search Complete. Found $($lstWinget.Items.Count) results."
         }
         $script:AsyncSearch = $null
@@ -71430,7 +71653,7 @@ $script:InvokeWingetSearch = {
     $query = $txtWingetSearch.Text
     $script:WmtPackageSearchQuery = $query.ToLowerInvariant()
     $lblWingetTitle.Text = "Search Results: $query"
-    $lblWingetStatus.Text = "Searching all providers..."; $lblWingetStatus.Visibility = "Visible"
+    Set-WmtUpdateProgressText -Text "Searching all providers..."
     $btnWingetUpdateSel.Visibility = "Collapsed"
     if ($btnWingetUpdateAll) { $btnWingetUpdateAll.Visibility = "Collapsed" }
     $btnWingetInstall.Visibility = "Collapsed"
@@ -71486,8 +71709,7 @@ $script:InvokeWingetSearch = {
     Write-GuiLog "Search-enabled providers: $($enabled -join ', ')"
     if ($enabled.Count -eq 0) {
         Write-GuiLog "No providers have search enabled. Check Provider settings."
-        $lblWingetStatus.Text = "No search-enabled providers"
-        $lblWingetStatus.Visibility = "Visible"
+        Set-WmtUpdateProgressText -Text "No search-enabled providers"
         $txtWingetSearch.IsEnabled = $true
         $script:WmtPackageSearchActive = $false
         return
@@ -72743,8 +72965,8 @@ $script:InvokeWingetSearch = {
         Write-GuiLog "Search launch failed: $errMsg"
         $txtWingetSearch.IsEnabled = $true
         $txtWingetSearch.ToolTip = ""
-        $lblWingetStatus.Text = "Search failed to start: $errMsg"
-        $lblWingetStatus.Visibility = "Visible"
+        Set-WmtUpdateProgressText -Text "Search stopped."
+        Set-WmtUpdateErrorText -Text "Search error: failed to start: $errMsg" -Append
         $script:WmtPackageSearchActive = $false
         try { if ($script:AsyncPowerShell) { $script:AsyncPowerShell.Dispose() } } catch {}
         $script:AsyncPowerShell = $null
@@ -72759,8 +72981,8 @@ $script:InvokeWingetSearch = {
         if ([string]::IsNullOrWhiteSpace($errMsg)) { $errMsg = [string]$_ }
         Write-GuiLog "Search error: $errMsg"
         try { $txtWingetSearch.IsEnabled = $true; $txtWingetSearch.ToolTip = "" } catch {}
-        $lblWingetStatus.Text = "Search error: $errMsg"
-        $lblWingetStatus.Visibility = "Visible"
+        Set-WmtUpdateProgressText -Text "Search stopped."
+        Set-WmtUpdateErrorText -Text "Search error: $errMsg" -Append
         $script:WmtPackageSearchActive = $false
         $script:WmtPackageSearchQuery = $null
     }

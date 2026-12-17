@@ -2178,7 +2178,7 @@ jobs:
               $runningApplicationDialogShowText = Get-WmtFunctionSource 'Show-WmtRunningApplicationDialog'
               Assert-True ($runningApplicationDialogShowText -match 'New-WmtRunningApplicationDialog' -and $runningApplicationDialogShowText -match 'ShowDialog') 'The running-application decision wrapper does not show the virtualized dialog.'
               $lastResultFunctionText = Get-WmtFunctionSource 'Set-WmtUpdateLastResultUi'
-              Assert-True ($lastResultFunctionText -match 'WingetActionFailureIssues' -and $lastResultFunctionText -match 'Previous issue') 'A later successful result can hide an earlier update failure.'
+              Assert-True ($lastResultFunctionText -match 'WingetActionFailureIssues' -and $lastResultFunctionText -match '\$isFailure\s*=\s*\$ResultCode\s+-in' -and $lastResultFunctionText -match 'if\s*\(-not\s+\$isFailure\)\s*\{' -and $lastResultFunctionText -match 'return') 'A later successful result can hide an earlier update failure.'
               Assert-True ($source -match 'WmtPreserveUpdateResultOnNextScan' -and $source -match 'Clear-WmtUpdateLastResultUi -Preserve:\$preserveUpdateResult') 'The automatic verification scan can erase a retained update failure.'
               $providerManagerText = Get-WmtFunctionSource 'Show-ProviderManager'
               Assert-True ($providerManagerText -match 'Ignore running apps warning' -and $providerManagerText -match 'Attempt install' -and $providerManagerText -match 'Auto/headless: always bypass') 'Provider Settings does not expose the running-application warning, attempt-install, and auto/headless bypasses.'
@@ -2985,7 +2985,7 @@ jobs:
                       -DoneIndex 2 `
                       -TotalCount 3 `
                       -Detail 'Update completed'
-                  Assert ($script:lblWingetLastResult.Text -match 'Previous issue' -and $script:lblWingetLastResult.Text -match 'Resources Currently In Use') 'A later success hid the attempted update error.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Resources Currently In Use' -and $script:lblWingetLastResult.Text -notmatch 'Update completed') 'A later success replaced or hid the attempted update error.'
                   Set-WmtUpdateLastResultUi `
                       -ResultCode 'FAILED' `
                       -PackageName 'Second Blocked App' `
@@ -3023,9 +3023,15 @@ jobs:
               }
           }
 
-          Test-Case 'Pip dependency skip reason survives live progress and scan preservation' {
+          Test-Case 'Package Updates progress and dependency error rows stay separate' {
               $previousStatusLabel = $script:lblWingetStatus
               $previousLastResultLabel = $script:lblWingetLastResult
+              $previousStatusPanel = $script:pnlWingetStatusMessage
+              $previousErrorPanel = $script:pnlWingetErrorMessage
+              $previousStatusCopyButton = $script:btnWingetStatusCopy
+              $previousStatusCloseButton = $script:btnWingetStatusClose
+              $previousErrorCopyButton = $script:btnWingetErrorCopy
+              $previousErrorCloseButton = $script:btnWingetErrorClose
               $previousActionItems = $script:WingetActionItems
               $previousActiveAction = $script:WingetActiveAction
               $previousSkipIssues = $script:WingetActionSkipIssues
@@ -3073,6 +3079,12 @@ jobs:
               try {
                   $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
                   $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
+                  $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
+                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
                   $script:WingetActionItems = @(
                       [pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip'; WmtActionIndex = 1 },
                       [pscustomobject]@{ Name = 'Healthy App'; Id = 'healthy'; Source = 'npm'; WmtActionIndex = 2 }
@@ -3202,12 +3214,13 @@ jobs:
                   Assert ($scanFinalizerCommandNames -contains 'Set-WmtUpdateScanCompletionStatusUi') 'The production Package Updates scan finalizer does not use the retained-result status boundary.'
 
                   # Keep the reason longer than the legacy 700-character detail
-                  # cap so completion status and summary must retain it exactly.
+                  # cap so the yellow error row must retain it exactly.
                   $dependencyReason = 'the latest version 2.0 conflicts with installed dependency requirements: installed-parent 1.0 requires child<2.0, but the latest available version is 2.0 ' + ('dependency-context-' * 45)
                   $encodedReason = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dependencyReason))
                   & $processorScript @("PIP_SKIP_REASON:1:$encodedReason") $null
 
-                  Assert ($script:lblWingetStatus.Text -eq "Update skipped: Child - $dependencyReason") 'The pip dependency skip reason was not shown with the expected live Package Updates status.'
+                  Assert ([string]::IsNullOrWhiteSpace($script:lblWingetStatus.Text)) 'A dependency error was written to the progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The pip dependency skip reason was not shown in the yellow error row.'
                   Assert ($script:WingetActionSkipIssues.Count -eq 1 -and [string]$script:WingetActionSkipIssues[0] -match [regex]::Escape($dependencyReason)) 'The pip dependency skip reason was not retained for the completion summary.'
                   & $processorScript @("PIP_SKIP_REASON:1:$encodedReason") $null
                   Assert ($script:WingetActionSkipIssues.Count -eq 1) 'A duplicate pip dependency skip reason was retained more than once.'
@@ -3215,17 +3228,18 @@ jobs:
                   $encodedConflictingReason = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($conflictingReason))
                   & $processorScript @("PIP_SKIP_REASON:1:$encodedConflictingReason") $null
                   Assert ($script:WingetActionSkipIssues.Count -eq 1 -and [string]$script:WingetActionSkipIssues[0] -match [regex]::Escape($dependencyReason)) 'A conflicting replay for the same action index replaced the canonical pip dependency skip reason.'
-                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($conflictingReason)) 'A conflicting replay for the same action index replaced the canonical Package Updates status reason.'
+                  Assert ($script:lblWingetLastResult.Text -notmatch [regex]::Escape($conflictingReason)) 'A conflicting replay for the same action index replaced the canonical dependency error reason.'
 
                   # Exercise the real output processor with the same PROGRESS
-                  # message emitted by a sibling provider. The progress text may
-                  # change, but the dependency reason must remain visible.
+                  # message emitted by a sibling provider. Only progress text
+                  # may change; the dependency reason stays in the error row.
                   & $processorScript @('PROGRESS:2/2:Sibling App') $null
-                  Assert ($script:lblWingetStatus.Text -match 'Update 2/2: Sibling App' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'A concurrent provider progress message erased the pip dependency skip reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -match 'Update 2/2: Sibling App' -and $script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'A concurrent provider progress message mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'A concurrent provider progress message erased the dependency reason from the yellow error row.'
 
                   # Exercise the real action poll callback while another provider
-                  # is still running. Its elapsed-time status must also retain
-                  # the dependency reason.
+                  # is still running. It must update only the progress row while
+                  # the dependency reason remains in the error row.
                   $registrationAst = $ast.Find({
                           param($candidate)
                           $candidate -is [Management.Automation.Language.CommandAst] -and
@@ -3255,13 +3269,14 @@ jobs:
                           Items = @()
                       })
                   & $onTickScriptBlock
-                  Assert ($script:lblWingetStatus.Text -match 'Update \[npm\] 2/2: Sibling App' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The action poll callback erased the pip dependency skip reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -match 'Update \[npm\] 2/2: Sibling App' -and $script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The action poll callback mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The action poll callback erased the dependency reason from the yellow error row.'
 
                   # Let the same production poll callback enter its real
-                  # completion branch with one successful sibling update. Both
-                  # the completed header and the completion summary must retain
-                  # the dependency reason, and the callback must request the
-                  # automatic verification scan that preserves them. Capture the
+                  # completion branch with one successful sibling update. The
+                  # completed progress row keeps the result counts while the
+                  # dependency error remains in the yellow row. The callback must request
+                  # the automatic verification scan that preserves the error. Capture the
                   # production scan-button event so the test observes the real
                   # preservation token before consuming it through the same
                   # production scan-initialization helper used by the click path.
@@ -3287,21 +3302,27 @@ jobs:
                   $script:WingetCompletedIndexes = @{ 1 = $true; 2 = $true }
                   $script:WingetActionFinalized = $false
                   & $onTickScriptBlock
-                  Assert ($scanClickState.CompletionStatusBeforeInitialize -match 'Update completed' -and $scanClickState.CompletionStatusBeforeInitialize -match 'Skipped update: Child' -and $scanClickState.CompletionStatusBeforeInitialize -match [regex]::Escape($dependencyReason)) 'The real action completion callback erased the pip dependency skip reason from the completed Package Updates header.'
-                  Assert ($script:lblWingetLastResult.Text -match 'Skipped update: Child' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The real action completion callback erased the pip dependency skip reason from the completion summary.'
+                  Assert ($scanClickState.CompletionStatusBeforeInitialize -eq 'Update completed. 2/2 done. 1 succeeded, 1 skipped, 0 failed.') 'The real action completion callback did not keep the Package Updates result counts in the progress row.'
+                  Assert ($scanClickState.CompletionStatusBeforeInitialize -notmatch [regex]::Escape($dependencyReason)) 'The real action completion callback mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Dependency conflict: Child' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The real action completion callback erased the pip dependency reason from the yellow error row.'
                   Assert ($scanClickState.ClickCount -eq 1) 'The real action completion callback did not raise exactly one automatic verification scan request.'
                   Assert ([bool]$scanClickState.TokenBeforeInitialize) 'The real action completion callback did not create the automatic verification scan preservation token.'
                   Assert ([bool]$scanClickState.Preserved) 'The automatic verification scan did not recognize its preservation request.'
                   Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The automatic verification scan did not consume its preservation request.'
-                  Assert ($script:lblWingetStatus.Text -match 'Scanning all providers' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -match 'Scanning all providers' -and $script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The automatic verification scan mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the dependency reason from the yellow error row.'
 
                   $completionStatus = Get-WmtUpdateCompletionStatusText `
                       -ActionName 'Update' `
                       -DoneCount 2 `
                       -TotalCount 2 `
+                      -SuccessCount 1 `
+                      -SkippedCount 1 `
                       -FailedCount 0 `
-                      -SkipIssues @($script:WingetActionSkipIssues.ToArray())
-                  Assert ($completionStatus -match 'Skipped update: Child' -and $completionStatus -match [regex]::Escape($dependencyReason)) 'The completed Package Updates header did not retain the pip dependency skip reason.'
+                      -PreflightSkippedCount 1 `
+                      -StatusIssues @()
+                  Assert ($completionStatus -eq 'Update completed. 2/2 done. 1 succeeded, 1 skipped, 0 failed. 1 preflight-skipped.') 'The completed Package Updates progress row did not retain the result counts.'
+                  Assert ($completionStatus -notmatch [regex]::Escape($dependencyReason)) 'The completed Package Updates progress row mixed in the dependency error.'
 
                   Set-WmtUpdateCompletionSummaryUi `
                       -TotalCount 2 `
@@ -3312,22 +3333,32 @@ jobs:
                       -FailureIssues @('Access is denied') `
                       -AttemptedFailureIssues @() `
                       -SkipIssues @($script:WingetActionSkipIssues.ToArray())
-                  Assert ($script:lblWingetLastResult.Text -match 'Access is denied' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The final completion summary hid the pip dependency skip reason.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Access is denied' -and $script:lblWingetLastResult.Text -match 'Dependency conflict: Child' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The final completion summary hid the pip dependency reason or the real failure.'
 
                   # The automatic verification scan must preserve both the
                   # completion summary and the dependency reason in the status.
                   Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the pip dependency completion summary.'
-                  Assert ($script:lblWingetStatus.Text -match 'Scanning all providers' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -match 'Scanning all providers' -and $script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The automatic verification scan mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The automatic verification scan erased the dependency reason from the yellow error row.'
                   # Exercise the production scan-completion status boundary for
                   # clean, provider-failure, and reboot outcomes.
                   $cleanScanCompletion = Get-WmtUpdateScanCompletion -UpdateCount 0
                   Set-WmtUpdateScanCompletionStatusUi -ScanCompletion $cleanScanCompletion -RebootPendingCount 0
-                  Assert ($script:lblWingetStatus.Visibility -eq [Windows.Visibility]::Visible -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The completed verification scan erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Visibility -eq [Windows.Visibility]::Visible -and $script:lblWingetStatus.Text -eq 'Update completed. 2/2 done. 1 succeeded, 1 skipped, 0 failed. | Scan complete.') 'The completed verification scan did not preserve the final Package Updates completion summary.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The completed verification scan mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The completed verification scan erased the dependency reason from the yellow error row.'
                   $failedScanCompletion = Get-WmtUpdateScanCompletion -UpdateCount 0 -ProviderFailures @('pip')
                   Set-WmtUpdateScanCompletionStatusUi -ScanCompletion $failedScanCompletion -RebootPendingCount 0
-                  Assert ($script:lblWingetStatus.Text -match 'provider errors' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'A provider-failed verification scan erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -eq 'Update completed. 2/2 done. 1 succeeded, 1 skipped, 0 failed. | Scan complete.') 'A provider-failed verification scan did not preserve the final Package Updates completion summary.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'A provider-failed verification scan mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Scan error:' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'A provider-failed verification scan erased the dependency reason from the yellow error row.'
                   Set-WmtUpdateScanCompletionStatusUi -ScanCompletion $cleanScanCompletion -RebootPendingCount 1
-                  Assert ($script:lblWingetStatus.Text -match 'Restart required' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'A reboot-pending verification scan erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -eq 'Update completed. 2/2 done. 1 succeeded, 1 skipped, 0 failed. | Restart required - 1 Windows update(s) waiting') 'A reboot-pending verification scan did not preserve the final Package Updates completion summary.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'A reboot-pending verification scan mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'A reboot-pending verification scan erased the dependency reason from the yellow error row.'
+                  Set-WmtUpdateScanFailureUi -Message 'Automatic verification scan failed.'
+                  Assert ($script:lblWingetStatus.Text -eq 'Update completed. 2/2 done. 1 succeeded, 1 skipped, 0 failed. | Scan stopped. Click Scan to retry.') 'A failed automatic verification scan did not preserve the final Package Updates completion summary.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Scan error: Automatic verification scan failed.') 'A failed automatic verification scan did not report its error in the yellow error row.'
 
                   # A later explicit scan starts a fresh result lifecycle and
                   # must not inherit the retained dependency summary.
@@ -3335,6 +3366,7 @@ jobs:
                   Assert (-not [bool]$explicitScanPreserved) 'An explicit scan consumed the automatic-scan preservation request.'
                   Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Collapsed) 'An explicit scan retained the old pip dependency completion summary.'
                   Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'An explicit scan retained the old pip dependency reason in the Package Updates status.'
+                  Assert ([string]::IsNullOrWhiteSpace([string]$script:WmtUpdateCompletionProgressText)) 'An explicit scan retained the old final Package Updates completion summary in the progress row.'
 
                   # Drive the production preparation failure callbacks. Each
                   # must clear the one-shot token while retaining the dependency
@@ -3360,25 +3392,65 @@ jobs:
                   $script:WmtPreserveUpdateResultOnNextScan = $true
                   & $onCompleteScript @()
                   Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The production no-result scan-preparation callback leaked its automatic-scan preservation request.'
-                  Assert ($script:lblWingetStatus.Text -match 'Scan preparation failed' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The production no-result scan-preparation callback erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -eq 'Scan stopped. Click Scan to retry.') 'The production no-result scan-preparation callback did not keep the Package Updates progress row concise.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The production no-result scan-preparation callback mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Scan error: Scan preparation failed. Click Scan to retry.' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The production no-result scan-preparation callback erased the dependency reason from the yellow error row.'
 
                   $script:WmtPreserveUpdateResultOnNextScan = $true
                   & $onErrorScript ([Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('test scan failure'), 'TestScanFailure', [Management.Automation.ErrorCategory]::OperationStopped, $null))
                   Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The production scan-preparation error callback leaked its automatic-scan preservation request.'
-                  Assert ($script:lblWingetStatus.Text -match 'Scan preparation failed' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The production scan-preparation error callback erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -eq 'Scan stopped. Click Scan to retry.') 'The production scan-preparation error callback did not keep the Package Updates progress row concise.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The production scan-preparation error callback mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Scan error: Scan preparation failed. Click Scan to retry.' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The production scan-preparation error callback erased the dependency reason from the yellow error row.'
 
                   $script:WmtPreserveUpdateResultOnNextScan = $true
                   & $onTimeoutScript
                   Assert (-not [bool]$script:WmtPreserveUpdateResultOnNextScan) 'The production scan runspace-wait timeout leaked its automatic-scan preservation request.'
-                  Assert ($script:lblWingetStatus.Text -match 'Background workers did not become ready' -and $script:lblWingetStatus.Text -match [regex]::Escape($dependencyReason)) 'The production scan runspace-wait timeout erased the pip dependency reason from the Package Updates status.'
+                  Assert ($script:lblWingetStatus.Text -eq 'Scan stopped. Click Scan to retry.') 'The production scan runspace-wait timeout did not keep the Package Updates progress row concise.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($dependencyReason)) 'The production scan runspace-wait timeout mixed the dependency error into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match 'Scan error: Background workers did not become ready. Click Scan to retry.' -and $script:lblWingetLastResult.Text -match [regex]::Escape($dependencyReason)) 'The production scan runspace-wait timeout erased the dependency reason from the yellow error row.'
 
                   $retryScanPreserved = Initialize-WmtUpdateScanUi -StatusText 'Scanning all providers...'
                   Assert (-not [bool]$retryScanPreserved) 'A later explicit scan consumed a stale failed-preparation preservation request.'
                   Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Collapsed) 'A later explicit scan retained the old pip dependency completion summary.'
+
+                  # Complete a real failed action through the same poll callback.
+                  # Provider failures are yellow-only and must never be copied
+                  # into the neutral progress row as a skipped status.
+                  $providerFailure = 'Blocked App: update failed because access is denied.'
+                  $script:WingetActionItems = @(
+                      [pscustomobject]@{ Name = 'Blocked App'; Id = 'blocked'; Source = 'winget'; WmtActionIndex = 1 }
+                  )
+                  $script:WingetActiveAction = 'Update'
+                  $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionCompletionIssues.Add($providerFailure)
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionFailureIssues.Add($providerFailure)
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues.Add($providerFailure)
+                  $script:WingetActionJobs.Clear()
+                  $script:WingetProgressTotal = 1
+                  $script:WingetProgressDone = 1
+                  $script:WingetProgressSuccess = 0
+                  $script:WingetProgressSkipped = 0
+                  $script:WingetProgressFailed = 1
+                  $script:WingetCompletedIndexes = @{ 1 = $true }
+                  $script:WingetActionFinalized = $false
+                  $script:lblWingetStatus.Text = 'Update 1/1: Blocked App'
+                  & $onTickScriptBlock
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($providerFailure)) 'The real action completion callback mixed a provider failure into the Package Updates progress row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($providerFailure)) 'The real action completion callback hid the provider failure from the yellow error row.'
+                  Assert ($scanClickState.ClickCount -eq 1) 'The failed action incorrectly requested a verification scan.'
               }
               finally {
                   $script:lblWingetStatus = $previousStatusLabel
                   $script:lblWingetLastResult = $previousLastResultLabel
+                  $script:pnlWingetStatusMessage = $previousStatusPanel
+                  $script:pnlWingetErrorMessage = $previousErrorPanel
+                  $script:btnWingetStatusCopy = $previousStatusCopyButton
+                  $script:btnWingetStatusClose = $previousStatusCloseButton
+                  $script:btnWingetErrorCopy = $previousErrorCopyButton
+                  $script:btnWingetErrorClose = $previousErrorCloseButton
                   $script:WingetActionItems = $previousActionItems
                   $script:WingetActiveAction = $previousActiveAction
                   $script:WingetActionSkipIssues = $previousSkipIssues
@@ -3426,8 +3498,348 @@ jobs:
               }
           }
 
+          Test-Case 'Package Updates rows expose copy and close actions' {
+              $previousStatusLabel = $script:lblWingetStatus
+              $previousLastResultLabel = $script:lblWingetLastResult
+              $previousStatusPanel = $script:pnlWingetStatusMessage
+              $previousErrorPanel = $script:pnlWingetErrorMessage
+              $previousStatusCopyButton = $script:btnWingetStatusCopy
+              $previousStatusCloseButton = $script:btnWingetStatusClose
+              $previousErrorCopyButton = $script:btnWingetErrorCopy
+              $previousErrorCloseButton = $script:btnWingetErrorClose
+              try {
+                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
+                  $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
+                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
+
+                  Set-WmtUpdateProgressText -Text 'Progress copy text'
+                  Assert ($script:lblWingetStatus.Text -eq 'Progress copy text' -and
+                      $script:pnlWingetStatusMessage.Visibility -eq [Windows.Visibility]::Visible -and
+                      $script:btnWingetStatusCopy.Visibility -eq [Windows.Visibility]::Visible -and
+                      $script:btnWingetStatusClose.Visibility -eq [Windows.Visibility]::Visible) 'The Package Updates progress row did not expose its text, copy action, and close action.'
+
+                  Set-WmtUpdateErrorText -Text 'Error copy text'
+                  Assert ($script:lblWingetLastResult.Text -eq 'Error copy text' -and
+                      $script:pnlWingetErrorMessage.Visibility -eq [Windows.Visibility]::Visible -and
+                      $script:btnWingetErrorCopy.Visibility -eq [Windows.Visibility]::Visible -and
+                      $script:btnWingetErrorClose.Visibility -eq [Windows.Visibility]::Visible) 'The yellow Package Updates error row did not expose its text, copy action, and close action.'
+
+                  Set-WmtUpdateErrorText -Text 'Error' -Append
+                  Set-WmtUpdateErrorText -Text 'Error detail' -Append
+                  Set-WmtUpdateErrorText -Text 'Error detail' -Append
+                  $errorLines = @($script:lblWingetLastResult.Text -split "\r?\n")
+                  Assert ($errorLines -contains 'Error' -and $errorLines -contains 'Error detail' -and
+                      @($errorLines | Where-Object { $_ -eq 'Error detail' }).Count -eq 1) 'The yellow Package Updates error row did not append distinct errors exactly once.'
+
+                  $sourceText = Get-Content -LiteralPath $SourcePath -Raw
+                  foreach ($controlName in @('pnlWingetStatusMessage', 'lblWingetStatus', 'btnWingetStatusCopy', 'btnWingetStatusClose', 'pnlWingetErrorMessage', 'lblWingetLastResult', 'btnWingetErrorCopy', 'btnWingetErrorClose')) {
+                      Assert ($sourceText -match ('Name="' + [regex]::Escape($controlName) + '"')) "The Package Updates XAML is missing the $controlName control."
+                  }
+
+                  foreach ($buttonName in @('btnWingetStatusCopy', 'btnWingetErrorCopy')) {
+                      $copyRegistration = $ast.Find({
+                              param($candidate)
+                              $candidate -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+                              $candidate.Extent.Text -match ('^\$' + $buttonName + '\.Add_Click')
+                          }, $true)
+                      Assert ($null -ne $copyRegistration) "The $buttonName copy handler is missing."
+                      Assert ($copyRegistration.Extent.Text -match '\[Windows\.Clipboard\]::SetText\(\$copyText\)') "The $buttonName copy handler does not copy its row text to the clipboard."
+                      $copyScript = @($copyRegistration.Arguments | Where-Object {
+                              $_ -is [Management.Automation.Language.ScriptBlockExpressionAst]
+                          })[0]
+                      Assert ($null -ne $copyScript) "The $buttonName copy callback is missing."
+                      $copyButton = if ($buttonName -eq 'btnWingetStatusCopy') { $script:btnWingetStatusCopy } else { $script:btnWingetErrorCopy }
+                      $copyButton.Add_Click($copyScript.ScriptBlock.GetScriptBlock())
+                      [Windows.Clipboard]::Clear()
+                      $copyButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+                      $expectedClipboardText = if ($buttonName -eq 'btnWingetStatusCopy') { [string]$script:lblWingetStatus.Text } else { [string]$script:lblWingetLastResult.Text }
+                      Assert ([Windows.Clipboard]::GetText() -eq $expectedClipboardText) "The $buttonName button did not copy its row text to the clipboard."
+                  }
+
+                  foreach ($buttonName in @('btnWingetStatusClose', 'btnWingetErrorClose')) {
+                      $closeRegistration = $ast.Find({
+                              param($candidate)
+                              $candidate -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+                              $candidate.Extent.Text -match ('^\$' + $buttonName + '\.Add_Click')
+                          }, $true)
+                      Assert ($null -ne $closeRegistration) "The $buttonName close handler is missing."
+                      $closeScript = @($closeRegistration.Arguments | Where-Object {
+                              $_ -is [Management.Automation.Language.ScriptBlockExpressionAst]
+                          })[0]
+                      Assert ($null -ne $closeScript) "The $buttonName close callback is missing."
+                      $closeButton = if ($buttonName -eq 'btnWingetStatusClose') { $script:btnWingetStatusClose } else { $script:btnWingetErrorClose }
+                      $closeButton.Add_Click($closeScript.ScriptBlock.GetScriptBlock())
+                      $closeButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+                  }
+
+                  Assert ([string]::IsNullOrWhiteSpace($script:lblWingetStatus.Text) -and
+                      $script:pnlWingetStatusMessage.Visibility -eq [Windows.Visibility]::Collapsed) 'The Package Updates progress close action did not clear and collapse its row.'
+                  Assert ([string]::IsNullOrWhiteSpace($script:lblWingetLastResult.Text) -and
+                      $script:pnlWingetErrorMessage.Visibility -eq [Windows.Visibility]::Collapsed) 'The yellow Package Updates error close action did not clear and collapse its row.'
+              }
+              finally {
+                  $script:lblWingetStatus = $previousStatusLabel
+                  $script:lblWingetLastResult = $previousLastResultLabel
+                  $script:pnlWingetStatusMessage = $previousStatusPanel
+                  $script:pnlWingetErrorMessage = $previousErrorPanel
+                  $script:btnWingetStatusCopy = $previousStatusCopyButton
+                  $script:btnWingetStatusClose = $previousStatusCloseButton
+                  $script:btnWingetErrorCopy = $previousErrorCopyButton
+                  $script:btnWingetErrorClose = $previousErrorCloseButton
+              }
+          }
+
+          Test-Case 'Preflight skips stay out of the yellow error row' {
+              $previousStatusLabel = $script:lblWingetStatus
+              $previousLastResultLabel = $script:lblWingetLastResult
+              $previousStatusPanel = $script:pnlWingetStatusMessage
+              $previousErrorPanel = $script:pnlWingetErrorMessage
+              $previousStatusCopyButton = $script:btnWingetStatusCopy
+              $previousStatusCloseButton = $script:btnWingetStatusClose
+              $previousErrorCopyButton = $script:btnWingetErrorCopy
+              $previousErrorCloseButton = $script:btnWingetErrorClose
+              $previousFailureIssues = $script:WingetActionFailureIssues
+              $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
+              try {
+                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
+                  $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
+                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+
+                  $preflightIssue = 'Blocked App: update skipped because helper.exe remained running.'
+                  $completionStatus = Get-WmtUpdateCompletionStatusText `
+                      -ActionName 'Update' `
+                      -DoneCount 2 `
+                      -TotalCount 2 `
+                      -FailedCount 0 `
+                      -StatusIssues @($preflightIssue)
+                  Assert ($completionStatus -match [regex]::Escape($preflightIssue) -and $completionStatus -notmatch '(?i)Error:') 'The preflight skip reason was not retained in the Package Updates progress row.'
+
+                  Set-WmtUpdateCompletionSummaryUi `
+                      -TotalCount 2 `
+                      -SuccessCount 2 `
+                      -SkippedCount 0 `
+                      -FailedCount 0 `
+                      -Issues @($preflightIssue) `
+                      -FailureIssues @() `
+                      -AttemptedFailureIssues @() `
+                      -SkipIssues @()
+                  Assert ([string]::IsNullOrWhiteSpace($script:lblWingetLastResult.Text) -and
+                      $script:pnlWingetErrorMessage.Visibility -eq [Windows.Visibility]::Collapsed) 'A preflight skip was incorrectly shown in the yellow Package Updates error row.'
+
+                  Set-WmtUpdateCompletionSummaryUi `
+                      -TotalCount 2 `
+                      -SuccessCount 1 `
+                      -SkippedCount 1 `
+                      -FailedCount 1 `
+                      -Issues @($preflightIssue) `
+                      -FailureIssues @('Access is denied') `
+                      -AttemptedFailureIssues @() `
+                      -SkipIssues @()
+                  Assert ($script:lblWingetLastResult.Text -match 'Error: Access is denied' -and
+                      $script:lblWingetLastResult.Text -notmatch [regex]::Escape($preflightIssue)) 'The yellow Package Updates error row mixed a preflight skip into its error details.'
+              }
+              finally {
+                  $script:lblWingetStatus = $previousStatusLabel
+                  $script:lblWingetLastResult = $previousLastResultLabel
+                  $script:pnlWingetStatusMessage = $previousStatusPanel
+                  $script:pnlWingetErrorMessage = $previousErrorPanel
+                  $script:btnWingetStatusCopy = $previousStatusCopyButton
+                  $script:btnWingetStatusClose = $previousStatusCloseButton
+                  $script:btnWingetErrorCopy = $previousErrorCopyButton
+                  $script:btnWingetErrorClose = $previousErrorCloseButton
+                  $script:WingetActionFailureIssues = $previousFailureIssues
+                  $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
+              }
+          }
+
+          Test-Case 'Running-application check failures stay out of the progress row' {
+              $previousStatusLabel = $script:lblWingetStatus
+              $previousLastResultLabel = $script:lblWingetLastResult
+              $previousStatusPanel = $script:pnlWingetStatusMessage
+              $previousErrorPanel = $script:pnlWingetErrorMessage
+              $previousStatusCopyButton = $script:btnWingetStatusCopy
+              $previousStatusCloseButton = $script:btnWingetStatusClose
+              $previousErrorCopyButton = $script:btnWingetErrorCopy
+              $previousErrorCloseButton = $script:btnWingetErrorClose
+              $previousCompletionIssues = $script:WingetActionCompletionIssues
+              $previousFailureIssues = $script:WingetActionFailureIssues
+              $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
+              $previousIssueKeys = $script:WingetActionIssueKeys
+              $previousPreflightErrorIssues = $script:WingetActionPreflightErrorIssues
+              try {
+                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
+                  $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
+                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
+                  $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionIssueKeys = @{}
+                  $script:WingetActionPreflightErrorIssues = [Collections.Generic.List[string]]::new()
+
+                  $preflightError = 'Access is denied while inspecting running applications.'
+                  $blockedItem = [pscustomobject]@{
+                      Name = 'Blocked App'
+                      Id = 'Acme.Blocked'
+                      Source = 'winget'
+                  }
+                  $displayIssues = Get-WmtUpdatePreflightDisplayIssues `
+                      -BlockedItems @($blockedItem) `
+                      -Blockers @() `
+                      -ErrorMessage $preflightError
+                  Assert (@($displayIssues.SkipIssues).Count -eq 1 -and
+                      [string]$displayIssues.SkipIssues[0] -notmatch [regex]::Escape($preflightError)) 'The preflight failure detail leaked into the neutral skip status.'
+                  Assert (@($displayIssues.ErrorIssues).Count -eq 1 -and
+                      [string]$displayIssues.ErrorIssues[0] -match [regex]::Escape($preflightError)) 'The running-application check failure was not retained as an error.'
+
+                  $skipText = [string]$displayIssues.SkipIssues[0]
+                  $errorText = [string]$displayIssues.ErrorIssues[0]
+                  Set-WmtUpdateProgressText -Text "Preflight complete. No updates were started. Skipped: $skipText"
+                  Set-WmtUpdateErrorText -Text "Error: $errorText"
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($preflightError) -and
+                      $script:lblWingetLastResult.Text -match [regex]::Escape($preflightError)) 'The preflight failure was not isolated to the yellow Package Updates error row.'
+
+                  Add-WmtUpdateCompletionIssue `
+                      -IssueKey "preflight-error|$errorText" `
+                      -Message $errorText `
+                      -Failure
+                  $script:WingetActionPreflightErrorIssues.Add($errorText)
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'FAILED' `
+                      -PackageName 'Blocked App' `
+                      -DoneIndex 1 `
+                      -TotalCount 2 `
+                      -Detail 'Resources Currently In Use' `
+                      -Attempted
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($preflightError) -and
+                      $script:lblWingetLastResult.Text -match 'Error: Blocked App: Resources Currently In Use') 'A live provider failure erased the running-application check error from the yellow row.'
+
+                  Set-WmtUpdateCompletionSummaryUi `
+                      -TotalCount 2 `
+                      -SuccessCount 0 `
+                      -SkippedCount 1 `
+                      -FailedCount 1 `
+                      -Issues @($script:WingetActionCompletionIssues.ToArray()) `
+                      -FailureIssues @($script:WingetActionFailureIssues.ToArray()) `
+                      -AttemptedFailureIssues @($script:WingetActionAttemptedFailureIssues.ToArray())
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($preflightError) -and
+                      $script:lblWingetLastResult.Text -match 'Error: Blocked App: Resources Currently In Use') 'The final completion summary dropped the running-application check error.'
+
+                  $startActionText = [string]($ast.Find({
+                          param($node)
+                          $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                          $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+                          $node.Left.VariablePath.UserPath -eq 'Script:StartWingetAction'
+                      }, $true).Extent.Text)
+                  Assert ($startActionText -match 'Get-WmtUpdatePreflightDisplayIssues' -and
+                      $startActionText -match 'Set-WmtUpdateErrorText' -and
+                      $startActionText -match 'WingetActionPreflightErrorIssues') 'The production update action does not route running-application check failures through the yellow error row.'
+              }
+              finally {
+                  $script:lblWingetStatus = $previousStatusLabel
+                  $script:lblWingetLastResult = $previousLastResultLabel
+                  $script:pnlWingetStatusMessage = $previousStatusPanel
+                  $script:pnlWingetErrorMessage = $previousErrorPanel
+                  $script:btnWingetStatusCopy = $previousStatusCopyButton
+                  $script:btnWingetStatusClose = $previousStatusCloseButton
+                  $script:btnWingetErrorCopy = $previousErrorCopyButton
+                  $script:btnWingetErrorClose = $previousErrorCloseButton
+                  $script:WingetActionCompletionIssues = $previousCompletionIssues
+                  $script:WingetActionFailureIssues = $previousFailureIssues
+                  $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
+                  $script:WingetActionIssueKeys = $previousIssueKeys
+                  $script:WingetActionPreflightErrorIssues = $previousPreflightErrorIssues
+              }
+          }
+
+          Test-Case 'Live provider failure keeps dependency conflicts in the yellow error row' {
+              $previousStatusLabel = $script:lblWingetStatus
+              $previousLastResultLabel = $script:lblWingetLastResult
+              $previousStatusPanel = $script:pnlWingetStatusMessage
+              $previousErrorPanel = $script:pnlWingetErrorMessage
+              $previousStatusCopyButton = $script:btnWingetStatusCopy
+              $previousStatusCloseButton = $script:btnWingetStatusClose
+              $previousErrorCopyButton = $script:btnWingetErrorCopy
+              $previousErrorCloseButton = $script:btnWingetErrorClose
+              $previousSkipIssues = $script:WingetActionSkipIssues
+              $previousCompletionIssues = $script:WingetActionCompletionIssues
+              $previousFailureIssues = $script:WingetActionFailureIssues
+              $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
+              $previousIssueKeys = $script:WingetActionIssueKeys
+              try {
+                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
+                  $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
+                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
+                  $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
+                  $script:WingetActionSkipIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionIssueKeys = @{}
+
+                  $dependencyIssue = 'Blocked App: package requires a newer parent version.'
+                  $script:WingetActionSkipIssues.Add($dependencyIssue)
+                  Set-WmtUpdateErrorText -Text "Dependency conflict: $dependencyIssue"
+
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'FAILED' `
+                      -PackageName 'Blocked App' `
+                      -DoneIndex 1 `
+                      -TotalCount 2 `
+                      -Detail 'Resources Currently In Use' `
+                      -Attempted
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($dependencyIssue) -and
+                      $script:lblWingetLastResult.Text -match 'Error: Blocked App: Resources Currently In Use') 'A live provider failure erased the dependency conflict from the yellow error row.'
+
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'FAILED' `
+                      -PackageName 'Other App' `
+                      -DoneIndex 2 `
+                      -TotalCount 2 `
+                      -Detail 'Access is denied'
+                  Assert ($script:lblWingetLastResult.Text -match 'Error: Blocked App: Resources Currently In Use' -and
+                      $script:lblWingetLastResult.Text -notmatch 'Access is denied') 'A later non-attempted failure displaced the preferred live error.'
+              }
+              finally {
+                  $script:lblWingetStatus = $previousStatusLabel
+                  $script:lblWingetLastResult = $previousLastResultLabel
+                  $script:pnlWingetStatusMessage = $previousStatusPanel
+                  $script:pnlWingetErrorMessage = $previousErrorPanel
+                  $script:btnWingetStatusCopy = $previousStatusCopyButton
+                  $script:btnWingetStatusClose = $previousStatusCloseButton
+                  $script:btnWingetErrorCopy = $previousErrorCopyButton
+                  $script:btnWingetErrorClose = $previousErrorCloseButton
+                  $script:WingetActionSkipIssues = $previousSkipIssues
+                  $script:WingetActionCompletionIssues = $previousCompletionIssues
+                  $script:WingetActionFailureIssues = $previousFailureIssues
+                  $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
+                  $script:WingetActionIssueKeys = $previousIssueKeys
+              }
+          }
+
           Test-Case 'Update monitor recovery clears retained pip dependency state' {
               $previousStatusLabel = $script:lblWingetStatus
+              $previousLastResultLabel = $script:lblWingetLastResult
               $previousActiveAction = $script:WingetActiveAction
               $previousActionItems = $script:WingetActionItems
               $previousActionProviderGroups = $script:WingetActionProviderGroups
@@ -3452,6 +3864,8 @@ jobs:
               $previousPreserveOnNextScan = $script:WmtPreserveUpdateResultOnNextScan
               try {
                   $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult.Text = 'Dependency conflict: Child - dependency conflict'
                   $script:WingetActionJobs = [Collections.Generic.List[object]]::new()
                   $script:RefreshWingetProgressUi = {}
                   $script:WingetActiveAction = 'Update'
@@ -3477,9 +3891,12 @@ jobs:
                   Assert ([string]::IsNullOrWhiteSpace([string]$script:WmtUpdateSkipReasonStatusText)) 'Update monitor recovery retained the pip dependency skip status.'
                   Assert ([string]::IsNullOrWhiteSpace([string]$script:WmtUpdateSkipReasonPackageText)) 'Update monitor recovery retained the pip dependency skip package.'
                   Assert ($script:lblWingetStatus.Text -notmatch 'dependency conflict') 'Update monitor recovery retained the pip dependency skip reason in the Package Updates status.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape('Dependency conflict: Child - dependency conflict')) 'Update monitor recovery erased the existing dependency error from the yellow error row.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape('Update monitor recovered from an internal error.')) 'Update monitor recovery did not append its recovery error to the yellow error row.'
               }
               finally {
                   $script:lblWingetStatus = $previousStatusLabel
+                  $script:lblWingetLastResult = $previousLastResultLabel
                   $script:WingetActiveAction = $previousActiveAction
                   $script:WingetActionItems = $previousActionItems
                   $script:WingetActionProviderGroups = $previousActionProviderGroups
@@ -4276,17 +4693,27 @@ jobs:
                   $last=$d.FindName('lblWingetLastResult')
                   $last.Text='Last: [SUCCESS] 1/5 - Comfy Desktop 1.1.3'
                   foreach ($control in @($progress,$summary,$last)) { $control.Visibility='Visible' }
+                  $d.FindName('pnlWingetStatusMessage').Visibility='Visible'
+                  $d.FindName('pnlWingetErrorMessage').Visibility='Visible'
                   foreach ($width in @(950,1050,1400,950)) {
                       Measure-Window $d $width 900
                       $search=$d.FindName('txtWingetSearch')
                       $searchBottom=$search.TranslatePoint([Windows.Point]::new(0,$search.ActualHeight),$d.Content).Y
                       $card=Get-WmtVisualAncestor -Element $summary -AncestorType ([Windows.Controls.Border])
                       $contentWidth=$card.ActualWidth-$card.Padding.Left-$card.Padding.Right
-                      foreach ($name in @('lblWingetStatus','pbWingetProgress','lblWingetProgress','lblWingetLastResult')) {
+                      foreach ($name in @('pbWingetProgress','lblWingetProgress')) {
                           $control=$d.FindName($name)
                           $position=$control.TranslatePoint([Windows.Point]::new(0,0),$d.Content)
                           Assert ($position.Y -ge $searchBottom) "$name shares the search row at window width $width."
                           Assert ($control.ActualWidth -ge $contentWidth-1) "$name is squeezed into a narrow title column at window width $width."
+                      }
+                      foreach ($pair in @(@('pnlWingetStatusMessage','lblWingetStatus'), @('pnlWingetErrorMessage','lblWingetLastResult'))) {
+                          $row=$d.FindName($pair[0])
+                          $text=$d.FindName($pair[1])
+                          $position=$text.TranslatePoint([Windows.Point]::new(0,0),$d.Content)
+                          Assert ($position.Y -ge $searchBottom) "$($pair[1]) shares the search row at window width $width."
+                          Assert ($row.ActualWidth -ge $contentWidth-1) "$($pair[0]) is squeezed into a narrow title column at window width $width."
+                          Assert ($text.ActualWidth -ge [Math]::Max(1,$contentWidth-100)) "$($pair[1]) leaves no usable text width at window width $width."
                       }
                       Assert ($card.ActualHeight -lt 200) "Update progress makes the header excessively tall at window width $width."
                       Assert ($d.FindName('lstWinget').ActualHeight -gt 250) 'Update progress consumes the package list area.'
