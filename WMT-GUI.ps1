@@ -9755,6 +9755,17 @@ while ($true) {
 }
 }
 
+function Get-WmtMessageCopyText {
+    param(
+        [object]$MessageBox,
+        [string]$Message
+    )
+
+    $selectedText = [string]($MessageBox.SelectedText)
+    if (-not [string]::IsNullOrEmpty($selectedText)) { return $selectedText }
+    return [string]$Message
+}
+
 function Show-WmtMessageBox {
 param(
     [string]$Message,
@@ -9827,9 +9838,12 @@ $dialogXaml = @"
             <Grid Grid.Row="1" Margin="22,20,22,16">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="46"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <TextBlock Name="lblIcon" Grid.Column="0" FontSize="27" FontWeight="SemiBold" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="0,0,12,0"/>
-                <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" MaxHeight="330" HorizontalScrollBarVisibility="Disabled">
-                    <TextBlock Name="lblMessage" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                </ScrollViewer>
+                <TextBox Name="lblMessage" Grid.Column="1" MaxHeight="330"
+                    IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                    Background="Transparent" BorderThickness="0" Padding="0"
+                    VerticalContentAlignment="Center" Focusable="True"
+                    VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                    IsReadOnlyCaretVisible="False"/>
             </Grid>
             <StackPanel Name="spButtons" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right"
                 Margin="12,0,16,16"/>
@@ -9895,19 +9909,47 @@ $dragHandler = { param($s, $e) $null = $s; if ($e.LeftButton -eq [System.Windows
 $titleBar.Add_MouseLeftButtonDown($dragHandler)
 $dialog.Add_KeyDown({ param($s, $e) if ($e.Key -eq [System.Windows.Input.Key]::Escape) { $s.Tag = $closeResult; $s.Close(); $e.Handled = $true } }.GetNewClosure())
 $dialog.Add_Closed({ param($s, $e) $null = $e; if ($null -eq $s.Tag) { $s.Tag = $closeResult } }.GetNewClosure())
-# Ctrl+C and right-click copy the whole message, so a long error can be pasted into a report.
+# The message is a read-only text box so users can highlight and copy only the
+# text they need. Keep whole-message copying as a fallback when no selection
+# exists or focus is outside the message.
 $copyText = [string]$Message
+$messageBox = $dialog.FindName('lblMessage')
+$copyTextToClipboard = {
+        param([string]$Text)
+        $value = [string]$Text
+        if (-not [string]::IsNullOrEmpty($value)) {
+            try { [System.Windows.Clipboard]::SetText($value) } catch {}
+        }
+    }.GetNewClosure()
+# Preview tunneling runs before the TextBox class handles Ctrl+C. This keeps
+# the whole-message fallback reachable when the caret has no selection.
+$messageBox.Add_PreviewKeyDown({
+        param($s, $e)
+        if ($e.Key -eq [System.Windows.Input.Key]::C -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
+            $selectedText = Get-WmtMessageCopyText -MessageBox $s -Message $copyText
+            & $copyTextToClipboard $selectedText
+            $e.Handled = $true
+        }
+    }.GetNewClosure())
 $dialog.Add_KeyDown({
         param($s, $e)
         $null = $s
         if ($e.Key -eq [System.Windows.Input.Key]::C -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
-            try { [System.Windows.Clipboard]::SetText($copyText) } catch {}
+            if ($messageBox.IsKeyboardFocusWithin) { return }
+            & $copyTextToClipboard $copyText
             $e.Handled = $true
         }
     }.GetNewClosure())
 try {
-    $copyMenu = New-WmtContextMenu -Items @(@{ Header = 'Copy message'; Action = { try { [System.Windows.Clipboard]::SetText($copyText) } catch {} }.GetNewClosure() })
-    $dialog.FindName('lblMessage').ContextMenu = $copyMenu
+    $copyMenu = New-WmtContextMenu -Items @(
+        @{ Header = 'Copy'; Action = {
+                $selectedText = Get-WmtMessageCopyText -MessageBox $messageBox -Message $copyText
+                & $copyTextToClipboard $selectedText
+            }.GetNewClosure() },
+        @{ Header = 'Copy all'; Action = { & $copyTextToClipboard $copyText }.GetNewClosure() },
+        @{ Header = 'Select all'; Action = { $messageBox.Focus(); $messageBox.SelectAll() }.GetNewClosure() }
+    )
+    $messageBox.ContextMenu = $copyMenu
 }
 catch {}
 $dialog.Add_ContentRendered({

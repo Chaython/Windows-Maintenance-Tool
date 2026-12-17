@@ -3577,6 +3577,61 @@ jobs:
               }
           }
 
+          Test-Case 'Popup message text is selectable and copyable' {
+              $messageFunction = $ast.Find({
+                      param($candidate)
+                      $candidate -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                      $candidate.Name -eq 'Show-WmtMessageBox'
+                  }, $true)
+              Assert ($null -ne $messageFunction) 'The popup message function is missing.'
+              $copyTextFunction = $ast.Find({
+                      param($candidate)
+                      $candidate -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                      $candidate.Name -eq 'Get-WmtMessageCopyText'
+                  }, $true)
+              Assert ($null -ne $copyTextFunction) 'The popup message copy helper is missing.'
+              Invoke-Expression $copyTextFunction.Extent.Text
+              $xamlAssignment = $messageFunction.Body.Find({
+                      param($candidate)
+                      $candidate -is [Management.Automation.Language.AssignmentStatementAst] -and
+                      $candidate.Left.Extent.Text -eq '$dialogXaml'
+                  }, $true)
+              Assert ($null -ne $xamlAssignment) 'The popup message XAML is missing.'
+              $messageXaml = $xamlAssignment.Right.Expression.Extent.Text
+              $messageXaml = $messageXaml -replace '^@"', '' -replace '"@$', ''
+              $messageXaml = $messageXaml -replace '\$escapedTitle', 'Test'
+              $popup = $null
+              try {
+                  $popup = [Windows.Markup.XamlReader]::Parse($messageXaml)
+                  $messageBox = $popup.FindName('lblMessage')
+                  Assert ($messageBox -is [Windows.Controls.TextBox] -and
+                      $messageBox.IsReadOnly -and
+                      $messageBox.AcceptsReturn -and
+                      $messageBox.TextWrapping -eq [Windows.TextWrapping]::Wrap -and
+                      $messageBox.BorderThickness.Left -eq 0) 'The popup message is not a borderless read-only text box.'
+                  $messageBox.Text = 'copy this tail'
+                  $messageBox.Select(5, 4)
+                  Assert ($messageBox.SelectedText -eq 'this') 'The popup message text could not be highlighted.'
+                  Assert ((Get-WmtMessageCopyText -MessageBox $messageBox -Message 'copy this tail') -eq 'this') 'The popup message copy helper did not return the selected text.'
+                  $messageBox.SelectAll()
+                  Assert ($messageBox.SelectedText -eq 'copy this tail') 'The popup message text could not be selected in full.'
+                  Assert ((Get-WmtMessageCopyText -MessageBox $messageBox -Message 'copy this tail') -eq 'copy this tail') 'The popup message copy helper did not return the full message after Select all.'
+                  $messageBox.Select(0, 0)
+                  Assert ((Get-WmtMessageCopyText -MessageBox $messageBox -Message 'copy this tail') -eq 'copy this tail') 'The popup message copy helper did not fall back to the full message when no text was selected.'
+
+                  $messageSource = $messageFunction.Extent.Text
+                  Assert ($messageSource -match 'Get-WmtMessageCopyText' -and
+                      $messageSource -match '\$messageBox\.Add_PreviewKeyDown' -and
+                      $messageSource -notmatch '\$messageBox\.Add_KeyDown' -and
+                      $messageSource -match "Header = 'Copy'" -and
+                      $messageSource -match "Header = 'Copy all'" -and
+                      $messageSource -match "Header = 'Select all'") 'The popup message copy actions do not support selected text or the whole-message Ctrl+C fallback.'
+              }
+              finally {
+                  if ($null -ne $popup) { $popup.Close() }
+              }
+          }
+
           Test-Case 'Preflight skips stay out of the yellow error row' {
               $previousStatusLabel = $script:lblWingetStatus
               $previousLastResultLabel = $script:lblWingetLastResult
