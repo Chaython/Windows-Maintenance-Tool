@@ -45745,18 +45745,13 @@ catch { & $failed $_ }
                           <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
                           </Grid.ColumnDefinitions>
-                          <TextBlock Name="lblWingetStatus" Text="Ready to scan"
-                                     Grid.Column="0" Foreground="{DynamicResource TextSecondary}" FontSize="13" Visibility="Visible"
-                                     TextWrapping="Wrap" VerticalAlignment="Center"/>
-                          <Button Name="btnWingetStatusCopy" Grid.Column="1" Content="Copy"
-                                  Width="42" Height="24" Margin="6,0,2,0"
-                                  Visibility="Visible" Cursor="Hand"
-                                  ToolTip="Copy Package Updates progress text"
-                                  AutomationProperties.Name="Copy Package Updates progress text"
-                                  Style="{StaticResource SearchClearBtnStyle}"/>
-                          <Button Name="btnWingetStatusClose" Grid.Column="2" Content="X"
+                          <TextBox Name="lblWingetStatus" Text="Ready to scan" Grid.Column="0"
+                                   Foreground="{DynamicResource TextSecondary}" Background="Transparent"
+                                   BorderThickness="0" Padding="0" FontSize="13" Visibility="Visible"
+                                   IsReadOnly="True" TextWrapping="Wrap" VerticalAlignment="Center"
+                                   HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"/>
+                          <Button Name="btnWingetStatusClose" Grid.Column="1" Content="X"
                                   Width="24" Height="24" Margin="0"
                                   Visibility="Visible" Cursor="Hand"
                                   ToolTip="Close Package Updates progress text"
@@ -45772,18 +45767,13 @@ catch { & $failed $_ }
                           <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
                           </Grid.ColumnDefinitions>
-                          <TextBlock Name="lblWingetLastResult" Text="" Grid.Column="0"
-                                     Foreground="{DynamicResource Warning}" FontSize="12" Visibility="Collapsed"
-                                     TextWrapping="Wrap" VerticalAlignment="Center"/>
-                          <Button Name="btnWingetErrorCopy" Grid.Column="1" Content="Copy"
-                                  Width="42" Height="24" Margin="6,0,2,0"
-                                  Visibility="Collapsed" Cursor="Hand"
-                                  ToolTip="Copy Package Updates error text"
-                                  AutomationProperties.Name="Copy Package Updates error text"
-                                  Style="{StaticResource SearchClearBtnStyle}"/>
-                          <Button Name="btnWingetErrorClose" Grid.Column="2" Content="X"
+                          <TextBox Name="lblWingetLastResult" Text="" Grid.Column="0"
+                                   Foreground="{DynamicResource Warning}" Background="Transparent"
+                                   BorderThickness="0" Padding="0" FontSize="12" Visibility="Collapsed"
+                                   IsReadOnly="True" TextWrapping="Wrap" VerticalAlignment="Center"
+                                   HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"/>
+                          <Button Name="btnWingetErrorClose" Grid.Column="1" Content="X"
                                   Width="24" Height="24" Margin="0"
                                   Visibility="Collapsed" Cursor="Hand"
                                   ToolTip="Close Package Updates error text"
@@ -48346,43 +48336,13 @@ $lblWingetProgress = Get-Ctrl "lblWingetProgress"
 $lblWingetLastResult = Get-Ctrl "lblWingetLastResult"
 $pnlWingetStatusMessage = Get-Ctrl "pnlWingetStatusMessage"
 $pnlWingetErrorMessage = Get-Ctrl "pnlWingetErrorMessage"
-$btnWingetStatusCopy = Get-Ctrl "btnWingetStatusCopy"
 $btnWingetStatusClose = Get-Ctrl "btnWingetStatusClose"
-$btnWingetErrorCopy = Get-Ctrl "btnWingetErrorCopy"
 $btnWingetErrorClose = Get-Ctrl "btnWingetErrorClose"
 
-if ($btnWingetStatusCopy) {
-    $btnWingetStatusCopy.Add_Click({
-        try {
-            $copyText = [string]$lblWingetStatus.Text
-            if (-not [string]::IsNullOrWhiteSpace($copyText)) {
-                [Windows.Clipboard]::SetText($copyText)
-                Write-GuiLog "[Updates] Copied Package Updates progress text to the clipboard."
-            }
-        }
-        catch {
-            try { Write-GuiLog "[Updates] Could not copy Package Updates progress text: $($_.Exception.Message)" } catch {}
-        }
-    })
-}
 if ($btnWingetStatusClose) {
     $btnWingetStatusClose.Add_Click({
         Clear-WmtUpdateCompletionProgressState
         Set-WmtUpdateProgressText -Clear
-    })
-}
-if ($btnWingetErrorCopy) {
-    $btnWingetErrorCopy.Add_Click({
-        try {
-            $copyText = [string]$lblWingetLastResult.Text
-            if (-not [string]::IsNullOrWhiteSpace($copyText)) {
-                [Windows.Clipboard]::SetText($copyText)
-                Write-GuiLog "[Updates] Copied Package Updates error text to the clipboard."
-            }
-        }
-        catch {
-            try { Write-GuiLog "[Updates] Could not copy Package Updates error text: $($_.Exception.Message)" } catch {}
-        }
     })
 }
 if ($btnWingetErrorClose) {
@@ -55872,7 +55832,6 @@ if ($Clear -or [string]::IsNullOrWhiteSpace($statusText)) {
     $lblWingetStatus.Text = ""
     $lblWingetStatus.Visibility = "Hidden"
     if ($pnlWingetStatusMessage) { $pnlWingetStatusMessage.Visibility = "Collapsed" }
-    if ($btnWingetStatusCopy) { $btnWingetStatusCopy.Visibility = "Collapsed" }
     if ($btnWingetStatusClose) { $btnWingetStatusClose.Visibility = "Collapsed" }
     return
 }
@@ -55880,7 +55839,6 @@ if ($Clear -or [string]::IsNullOrWhiteSpace($statusText)) {
 $lblWingetStatus.Text = $statusText
 $lblWingetStatus.Visibility = "Visible"
 if ($pnlWingetStatusMessage) { $pnlWingetStatusMessage.Visibility = "Visible" }
-if ($btnWingetStatusCopy) { $btnWingetStatusCopy.Visibility = "Visible" }
 if ($btnWingetStatusClose) { $btnWingetStatusClose.Visibility = "Visible" }
 }
 
@@ -55896,7 +55854,6 @@ if ($Clear) {
     $lblWingetLastResult.Text = ""
     $lblWingetLastResult.Visibility = "Collapsed"
     if ($pnlWingetErrorMessage) { $pnlWingetErrorMessage.Visibility = "Collapsed" }
-    if ($btnWingetErrorCopy) { $btnWingetErrorCopy.Visibility = "Collapsed" }
     if ($btnWingetErrorClose) { $btnWingetErrorClose.Visibility = "Collapsed" }
     return
 }
@@ -55927,7 +55884,6 @@ if ($Append -and -not [string]::IsNullOrWhiteSpace($currentText)) {
 $lblWingetLastResult.Text = $errorText
 $lblWingetLastResult.Visibility = "Visible"
 if ($pnlWingetErrorMessage) { $pnlWingetErrorMessage.Visibility = "Visible" }
-if ($btnWingetErrorCopy) { $btnWingetErrorCopy.Visibility = "Visible" }
 if ($btnWingetErrorClose) { $btnWingetErrorClose.Visibility = "Visible" }
 }
 
@@ -56202,7 +56158,6 @@ if ($Preserve) {
     if (-not [string]::IsNullOrWhiteSpace([string]$lblWingetLastResult.Text)) {
         $lblWingetLastResult.Visibility = 'Visible'
         if ($pnlWingetErrorMessage) { $pnlWingetErrorMessage.Visibility = 'Visible' }
-        if ($btnWingetErrorCopy) { $btnWingetErrorCopy.Visibility = 'Visible' }
         if ($btnWingetErrorClose) { $btnWingetErrorClose.Visibility = 'Visible' }
     }
     return

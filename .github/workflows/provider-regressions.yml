@@ -2966,7 +2966,7 @@ jobs:
               $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
               $previousIssueKeys = $script:WingetActionIssueKeys
               try {
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
                   $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
@@ -3028,9 +3028,7 @@ jobs:
               $previousLastResultLabel = $script:lblWingetLastResult
               $previousStatusPanel = $script:pnlWingetStatusMessage
               $previousErrorPanel = $script:pnlWingetErrorMessage
-              $previousStatusCopyButton = $script:btnWingetStatusCopy
               $previousStatusCloseButton = $script:btnWingetStatusClose
-              $previousErrorCopyButton = $script:btnWingetErrorCopy
               $previousErrorCloseButton = $script:btnWingetErrorClose
               $previousActionItems = $script:WingetActionItems
               $previousActiveAction = $script:WingetActiveAction
@@ -3077,13 +3075,11 @@ jobs:
               $previousUninstallButton = Get-Variable -Name 'btnWingetUninstall' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
               $previousSearchBox = Get-Variable -Name 'txtWingetSearch' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
               try {
-                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetStatus = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
                   $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
                   $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
-                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
-                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
                   $script:WingetActionItems = @(
                       [pscustomobject]@{ Name = 'Child'; Id = 'child'; Source = 'pip'; WmtActionIndex = 1 },
@@ -3447,9 +3443,7 @@ jobs:
                   $script:lblWingetLastResult = $previousLastResultLabel
                   $script:pnlWingetStatusMessage = $previousStatusPanel
                   $script:pnlWingetErrorMessage = $previousErrorPanel
-                  $script:btnWingetStatusCopy = $previousStatusCopyButton
                   $script:btnWingetStatusClose = $previousStatusCloseButton
-                  $script:btnWingetErrorCopy = $previousErrorCopyButton
                   $script:btnWingetErrorClose = $previousErrorCloseButton
                   $script:WingetActionItems = $previousActionItems
                   $script:WingetActiveAction = $previousActiveAction
@@ -3498,36 +3492,39 @@ jobs:
               }
           }
 
-          Test-Case 'Package Updates rows expose copy and close actions' {
+          Test-Case 'Package Updates rows expose selectable text and close actions' {
               $previousStatusLabel = $script:lblWingetStatus
               $previousLastResultLabel = $script:lblWingetLastResult
               $previousStatusPanel = $script:pnlWingetStatusMessage
               $previousErrorPanel = $script:pnlWingetErrorMessage
-              $previousStatusCopyButton = $script:btnWingetStatusCopy
               $previousStatusCloseButton = $script:btnWingetStatusClose
-              $previousErrorCopyButton = $script:btnWingetErrorCopy
               $previousErrorCloseButton = $script:btnWingetErrorClose
               try {
-                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetStatus = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetStatus.IsReadOnly = $true
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetLastResult.IsReadOnly = $true
                   $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
                   $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
-                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
-                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
 
-                  Set-WmtUpdateProgressText -Text 'Progress copy text'
-                  Assert ($script:lblWingetStatus.Text -eq 'Progress copy text' -and
+                  Set-WmtUpdateProgressText -Text 'Progress selectable text'
+                  Assert ($script:lblWingetStatus.IsReadOnly -and
+                      $script:lblWingetStatus.Text -eq 'Progress selectable text' -and
                       $script:pnlWingetStatusMessage.Visibility -eq [Windows.Visibility]::Visible -and
-                      $script:btnWingetStatusCopy.Visibility -eq [Windows.Visibility]::Visible -and
-                      $script:btnWingetStatusClose.Visibility -eq [Windows.Visibility]::Visible) 'The Package Updates progress row did not expose its text, copy action, and close action.'
+                      $script:btnWingetStatusClose.Visibility -eq [Windows.Visibility]::Visible) 'The Package Updates progress row did not expose read-only selectable text and a close action.'
+                  $script:lblWingetStatus.SelectAll()
+                  Assert ($script:lblWingetStatus.SelectedText -eq 'Progress selectable text') 'The Package Updates progress text could not be highlighted.'
+                  [Windows.Clipboard]::Clear()
+                  $script:lblWingetStatus.Copy()
+                  Assert ([Windows.Clipboard]::GetText() -eq 'Progress selectable text') 'The highlighted Package Updates progress text did not copy as plain text.'
 
-                  Set-WmtUpdateErrorText -Text 'Error copy text'
-                  Assert ($script:lblWingetLastResult.Text -eq 'Error copy text' -and
+                  Set-WmtUpdateErrorText -Text 'Error selectable text'
+                  Assert ($script:lblWingetLastResult.IsReadOnly -and
+                      $script:lblWingetLastResult.Text -eq 'Error selectable text' -and
                       $script:pnlWingetErrorMessage.Visibility -eq [Windows.Visibility]::Visible -and
-                      $script:btnWingetErrorCopy.Visibility -eq [Windows.Visibility]::Visible -and
-                      $script:btnWingetErrorClose.Visibility -eq [Windows.Visibility]::Visible) 'The yellow Package Updates error row did not expose its text, copy action, and close action.'
+                      $script:btnWingetErrorClose.Visibility -eq [Windows.Visibility]::Visible) 'The yellow Package Updates error row did not expose read-only selectable text and a close action.'
 
                   Set-WmtUpdateErrorText -Text 'Error' -Append
                   Set-WmtUpdateErrorText -Text 'Error detail' -Append
@@ -3535,31 +3532,25 @@ jobs:
                   $errorLines = @($script:lblWingetLastResult.Text -split "\r?\n")
                   Assert ($errorLines -contains 'Error' -and $errorLines -contains 'Error detail' -and
                       @($errorLines | Where-Object { $_ -eq 'Error detail' }).Count -eq 1) 'The yellow Package Updates error row did not append distinct errors exactly once.'
+                  $script:lblWingetLastResult.SelectAll()
+                  Assert ($script:lblWingetLastResult.SelectedText -eq $script:lblWingetLastResult.Text) 'The yellow Package Updates error text could not be highlighted.'
+                  [Windows.Clipboard]::Clear()
+                  $script:lblWingetLastResult.Copy()
+                  Assert ([Windows.Clipboard]::GetText() -eq $script:lblWingetLastResult.Text) 'The highlighted yellow Package Updates error text did not copy as plain text.'
 
                   $sourceText = Get-Content -LiteralPath $SourcePath -Raw
-                  foreach ($controlName in @('pnlWingetStatusMessage', 'lblWingetStatus', 'btnWingetStatusCopy', 'btnWingetStatusClose', 'pnlWingetErrorMessage', 'lblWingetLastResult', 'btnWingetErrorCopy', 'btnWingetErrorClose')) {
+                  foreach ($controlName in @('pnlWingetStatusMessage', 'lblWingetStatus', 'btnWingetStatusClose', 'pnlWingetErrorMessage', 'lblWingetLastResult', 'btnWingetErrorClose')) {
                       Assert ($sourceText -match ('Name="' + [regex]::Escape($controlName) + '"')) "The Package Updates XAML is missing the $controlName control."
                   }
-
-                  foreach ($buttonName in @('btnWingetStatusCopy', 'btnWingetErrorCopy')) {
-                      $copyRegistration = $ast.Find({
-                              param($candidate)
-                              $candidate -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
-                              $candidate.Extent.Text -match ('^\$' + $buttonName + '\.Add_Click')
-                          }, $true)
-                      Assert ($null -ne $copyRegistration) "The $buttonName copy handler is missing."
-                      Assert ($copyRegistration.Extent.Text -match '\[Windows\.Clipboard\]::SetText\(\$copyText\)') "The $buttonName copy handler does not copy its row text to the clipboard."
-                      $copyScript = @($copyRegistration.Arguments | Where-Object {
-                              $_ -is [Management.Automation.Language.ScriptBlockExpressionAst]
-                          })[0]
-                      Assert ($null -ne $copyScript) "The $buttonName copy callback is missing."
-                      $copyButton = if ($buttonName -eq 'btnWingetStatusCopy') { $script:btnWingetStatusCopy } else { $script:btnWingetErrorCopy }
-                      $copyButton.Add_Click($copyScript.ScriptBlock.GetScriptBlock())
-                      [Windows.Clipboard]::Clear()
-                      $copyButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-                      $expectedClipboardText = if ($buttonName -eq 'btnWingetStatusCopy') { [string]$script:lblWingetStatus.Text } else { [string]$script:lblWingetLastResult.Text }
-                      Assert ([Windows.Clipboard]::GetText() -eq $expectedClipboardText) "The $buttonName button did not copy its row text to the clipboard."
+                  foreach ($labelName in @('lblWingetStatus', 'lblWingetLastResult')) {
+                      $labelXaml = [regex]::Match($sourceText, ('<TextBox\s+Name="' + [regex]::Escape($labelName) + '"[\s\S]*?/>')).Value
+                      Assert (-not [string]::IsNullOrWhiteSpace($labelXaml)) "The Package Updates $labelName control is not a read-only text box."
+                      Assert ($labelXaml -match 'IsReadOnly="True"' -and
+                          $labelXaml -match 'Background="Transparent"' -and
+                          $labelXaml -match 'TextWrapping="Wrap"') "The Package Updates $labelName control is not configured for selectable plain text."
                   }
+                  Assert ($sourceText -notmatch 'btnWingetStatusCopy' -and
+                      $sourceText -notmatch 'btnWingetErrorCopy') 'The Package Updates rows still contain dedicated copy buttons.'
 
                   foreach ($buttonName in @('btnWingetStatusClose', 'btnWingetErrorClose')) {
                       $closeRegistration = $ast.Find({
@@ -3587,9 +3578,7 @@ jobs:
                   $script:lblWingetLastResult = $previousLastResultLabel
                   $script:pnlWingetStatusMessage = $previousStatusPanel
                   $script:pnlWingetErrorMessage = $previousErrorPanel
-                  $script:btnWingetStatusCopy = $previousStatusCopyButton
                   $script:btnWingetStatusClose = $previousStatusCloseButton
-                  $script:btnWingetErrorCopy = $previousErrorCopyButton
                   $script:btnWingetErrorClose = $previousErrorCloseButton
               }
           }
@@ -3599,20 +3588,16 @@ jobs:
               $previousLastResultLabel = $script:lblWingetLastResult
               $previousStatusPanel = $script:pnlWingetStatusMessage
               $previousErrorPanel = $script:pnlWingetErrorMessage
-              $previousStatusCopyButton = $script:btnWingetStatusCopy
               $previousStatusCloseButton = $script:btnWingetStatusClose
-              $previousErrorCopyButton = $script:btnWingetErrorCopy
               $previousErrorCloseButton = $script:btnWingetErrorClose
               $previousFailureIssues = $script:WingetActionFailureIssues
               $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
               try {
-                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetStatus = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
                   $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
                   $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
-                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
-                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
                   $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
@@ -3655,9 +3640,7 @@ jobs:
                   $script:lblWingetLastResult = $previousLastResultLabel
                   $script:pnlWingetStatusMessage = $previousStatusPanel
                   $script:pnlWingetErrorMessage = $previousErrorPanel
-                  $script:btnWingetStatusCopy = $previousStatusCopyButton
                   $script:btnWingetStatusClose = $previousStatusCloseButton
-                  $script:btnWingetErrorCopy = $previousErrorCopyButton
                   $script:btnWingetErrorClose = $previousErrorCloseButton
                   $script:WingetActionFailureIssues = $previousFailureIssues
                   $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
@@ -3669,9 +3652,7 @@ jobs:
               $previousLastResultLabel = $script:lblWingetLastResult
               $previousStatusPanel = $script:pnlWingetStatusMessage
               $previousErrorPanel = $script:pnlWingetErrorMessage
-              $previousStatusCopyButton = $script:btnWingetStatusCopy
               $previousStatusCloseButton = $script:btnWingetStatusClose
-              $previousErrorCopyButton = $script:btnWingetErrorCopy
               $previousErrorCloseButton = $script:btnWingetErrorClose
               $previousCompletionIssues = $script:WingetActionCompletionIssues
               $previousFailureIssues = $script:WingetActionFailureIssues
@@ -3679,13 +3660,11 @@ jobs:
               $previousIssueKeys = $script:WingetActionIssueKeys
               $previousPreflightErrorIssues = $script:WingetActionPreflightErrorIssues
               try {
-                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetStatus = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
                   $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
                   $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
-                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
-                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
                   $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
@@ -3756,9 +3735,7 @@ jobs:
                   $script:lblWingetLastResult = $previousLastResultLabel
                   $script:pnlWingetStatusMessage = $previousStatusPanel
                   $script:pnlWingetErrorMessage = $previousErrorPanel
-                  $script:btnWingetStatusCopy = $previousStatusCopyButton
                   $script:btnWingetStatusClose = $previousStatusCloseButton
-                  $script:btnWingetErrorCopy = $previousErrorCopyButton
                   $script:btnWingetErrorClose = $previousErrorCloseButton
                   $script:WingetActionCompletionIssues = $previousCompletionIssues
                   $script:WingetActionFailureIssues = $previousFailureIssues
@@ -3773,9 +3750,7 @@ jobs:
               $previousLastResultLabel = $script:lblWingetLastResult
               $previousStatusPanel = $script:pnlWingetStatusMessage
               $previousErrorPanel = $script:pnlWingetErrorMessage
-              $previousStatusCopyButton = $script:btnWingetStatusCopy
               $previousStatusCloseButton = $script:btnWingetStatusClose
-              $previousErrorCopyButton = $script:btnWingetErrorCopy
               $previousErrorCloseButton = $script:btnWingetErrorClose
               $previousSkipIssues = $script:WingetActionSkipIssues
               $previousCompletionIssues = $script:WingetActionCompletionIssues
@@ -3783,13 +3758,11 @@ jobs:
               $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
               $previousIssueKeys = $script:WingetActionIssueKeys
               try {
-                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetStatus = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
                   $script:pnlWingetStatusMessage = [Windows.Controls.StackPanel]::new()
                   $script:pnlWingetErrorMessage = [Windows.Controls.StackPanel]::new()
-                  $script:btnWingetStatusCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetStatusClose = [Windows.Controls.Button]::new()
-                  $script:btnWingetErrorCopy = [Windows.Controls.Button]::new()
                   $script:btnWingetErrorClose = [Windows.Controls.Button]::new()
                   $script:WingetActionSkipIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
@@ -3825,9 +3798,7 @@ jobs:
                   $script:lblWingetLastResult = $previousLastResultLabel
                   $script:pnlWingetStatusMessage = $previousStatusPanel
                   $script:pnlWingetErrorMessage = $previousErrorPanel
-                  $script:btnWingetStatusCopy = $previousStatusCopyButton
                   $script:btnWingetStatusClose = $previousStatusCloseButton
-                  $script:btnWingetErrorCopy = $previousErrorCopyButton
                   $script:btnWingetErrorClose = $previousErrorCloseButton
                   $script:WingetActionSkipIssues = $previousSkipIssues
                   $script:WingetActionCompletionIssues = $previousCompletionIssues
@@ -3863,8 +3834,8 @@ jobs:
               $previousSkipPackageText = $script:WmtUpdateSkipReasonPackageText
               $previousPreserveOnNextScan = $script:WmtPreserveUpdateResultOnNextScan
               try {
-                  $script:lblWingetStatus = [Windows.Controls.TextBlock]::new()
-                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:lblWingetStatus = [Windows.Controls.TextBox]::new()
+                  $script:lblWingetLastResult = [Windows.Controls.TextBox]::new()
                   $script:lblWingetLastResult.Text = 'Dependency conflict: Child - dependency conflict'
                   $script:WingetActionJobs = [Collections.Generic.List[object]]::new()
                   $script:RefreshWingetProgressUi = {}
