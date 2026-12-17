@@ -1283,6 +1283,19 @@ jobs:
               Invoke-Expression (Get-WmtFunctionSource $name)
           }
 
+          # Workers that execute in pooled runspaces must have every helper they
+          # call registered in the shared InitialSessionState rather than only
+          # defined in the main session.
+          $sharedHelperNames = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $candidate.Left.Extent.Text -eq '$script:WmtRunspaceSharedHelperNames'
+              }, $true)
+          Assert-True ($null -ne $sharedHelperNames) 'The shared runspace helper list is missing.'
+          foreach ($pooledHelper in @('New-WmtStoreGuiNoUpdateResult', 'Test-WmtNpmMissingGlobalPrefixError', 'Invoke-WmtInstallDriverOnDevice')) {
+              Assert-True ($sharedHelperNames.Extent.Text -match [regex]::Escape($pooledHelper)) "The shared runspaces do not register $pooledHelper."
+          }
+
           # npm's missing global-prefix ENOENT is an empty global install only
           # when its lstat path exactly matches the configured prefix and that
           # prefix does not exist. Other ENOENT failures must remain visible.

@@ -7805,6 +7805,42 @@ try {
 finally { $stream.Dispose() }
 }
 
+function Invoke-WmtInstallDriverOnDevice {
+# Stages a specific INF into the driver store (pnputil /add-driver; idempotent if
+# already present) then rebinds the device to it via Update-PnpDevice. Mirrors
+# Windows' "Let me pick from a list of available drivers on my computer." Returns
+# Success/ExitCode/Output.
+param(
+    [Parameter(Mandatory = $true)][string]$DeviceId,
+    [Parameter(Mandatory = $true)][string]$InfFullPath
+)
+if ([string]::IsNullOrWhiteSpace($DeviceId) -or [string]::IsNullOrWhiteSpace($InfFullPath)) {
+    return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "DeviceId and InfFullPath are required." }
+}
+if (-not (Test-Path -LiteralPath $InfFullPath -PathType Leaf)) {
+    return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "INF not found: $InfFullPath" }
+}
+$exit = -1
+$out = [System.Collections.Generic.List[string]]::new()
+try {
+    $stage = @(& pnputil.exe /add-driver "$InfFullPath" 2>&1)
+    $exit = $LASTEXITCODE
+    foreach ($o in @($stage)) { [void]$out.Add([string]$o) }
+}
+catch {
+    [void]$out.Add($_.Exception.Message)
+}
+try {
+    $rebind = Update-PnpDevice -InstanceId $DeviceId -InstallDriver -Confirmed -ErrorAction Stop 2>&1
+    foreach ($o in @($rebind)) { [void]$out.Add([string]$o) }
+}
+catch {
+    [void]$out.Add($_.Exception.Message)
+    if ($exit -eq 0) { $exit = -1 }
+}
+return [PSCustomObject]@{ Success = ($exit -eq 0); ExitCode = $exit; Output = ($out -join "`n") }
+}
+
 # ============================================================================
 # Shared runspace pools
 # Fast UI-support work is isolated from long-running provider/network jobs so
@@ -7816,6 +7852,7 @@ finally { $stream.Dispose() }
 $script:WmtRunspaceSharedHelperNames = @(
     "ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText",
     "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch",
+    "Invoke-WmtInstallDriverOnDevice",
     "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails",
     "Get-WmtLegendaryGameVersion", "Test-WmtLegendaryUeAsset",
     "Test-WmtLegendaryGameIsUe", "Invoke-WmtLegendaryLibraryJson",
@@ -7828,6 +7865,7 @@ $script:WmtRunspaceSharedHelperNames = @(
     "Get-WmtScoopStatusTableColumns", "ConvertFrom-WmtScoopCurrentStatusRow",
     "ConvertFrom-WmtScoopStatusLine", "ConvertFrom-WmtScoopStatus",
     "New-WmtProviderScanStatus", "ConvertFrom-WmtPnpmOutdatedJson",
+    "Test-WmtNpmMissingGlobalPrefixError", "New-WmtStoreGuiNoUpdateResult",
     "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess",
     "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath",
     "Get-WmtProviderActionPath", "Start-WmtProviderCommand",
@@ -28131,79 +28169,6 @@ function script:Connect-WmtRegistryResultClipboard {
     [void]$ListView.CommandBindings.Add($copyBinding)
 }
 
-function Test-WmtRegistryFindingAutoSelected {
-    param($Item)
-
-    if ($Item -and $Item.PSObject.Properties["SafeToFix"]) {
-        return [bool]$Item.SafeToFix
-    }
-
-    $problem = [string]$Item.Problem
-    $type = [string]$Item.Type
-    if ($null -eq $script:WmtRegistryReviewOnlyRegex) {
-        $reviewOnlyPatterns = @(
-            '^ActiveX Issue$',
-            '^Protected ActiveX Issue$',
-            '^Unused Extension$',
-            '^Missing App Path$',
-            '^Invalid App Command',
-            '^Missing Uninstaller$',
-            '^Obsolete App Module Cache$',
-            '^Empty User Software Key$',
-            '^Invalid Shell Extension$',
-            '^Invalid Explorer Namespace$',
-            '^Invalid Font Entry$',
-            '^Orphaned TaskCache',
-            '^Invalid User Shell Command$',
-            '^Orphaned Service$',
-            '^Missing HelpDir$',
-            '^Missing TypeLib Path$',
-            '^Invalid Default Icon$',
-            '^Missing Shared Ref$',
-            '^Invalid Context Menu Command$',
-            '^Orphaned Context Menu Delegate$',
-            '^Invalid Protocol Handler$',
-            '^Orphaned Protocol CLSID$',
-            '^Orphaned (InprocServer32|LocalServer32|LocalServer)$',
-            '^Missing AppPath Executable$',
-            '^Ghosted USB Device$',
-            '^Broken Startup( Extension)?$',
-            '^Invalid (App Paths )?PATH Entry$',
-            '^Obsolete AppCompat Layer$',
-            '^Obsolete Notify Icon$',
-            '^Invalid Drive Letter Reference$',
-            '^Invalid FileExt MRU$',
-            '^Missing Installer Folder$',
-            '^Invalid App Execution Alias$',
-            '^Invalid Firewall Rule$',
-            '^Invalid EventLog (Message|Category|Parameter) DLL$',
-            '^Orphaned AppID$',
-            '^Missing Sound File$',
-            '^Invalid Uninstall Metadata$',
-            '^Invalid Mic Permission Package$',
-            '^Invalid Window Placement$',
-            '^Invalid Print (Monitor|Processor) DLL$',
-            '^Invalid (LSA Security|Authentication) Package DLL$',
-            '^Stale BAM/DAM Entry$',
-            '^Invalid Defender Exclusion$',
-            '^Invalid (Keyboard|IME) Layout DLL$',
-            '^Invalid App (Recovery|Restart) Entry$',
-            '^Broken Autoplay Handler$',
-            '^Invalid Pending (File )?Rename$',
-            '^Invalid Network Provider (DLL|Path)$',
-            '^Orphaned (COM\+|DCOM) Application$'
-        )
-        $script:WmtRegistryReviewOnlyRegex = [regex]::new(($reviewOnlyPatterns -join '|'), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    }
-    if ($script:WmtRegistryReviewOnlyRegex.IsMatch($problem)) { return $false }
-
-    if ($type -eq "Key") {
-        return $false
-    }
-
-    return $true
-}
-
 [xml]$registryCleanerXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -28657,6 +28622,79 @@ return $null
 # 1. GLOBAL REGISTRY HELPERS
 # (Place these ABOVE Invoke-RegistryTask)
 # =========================================================
+
+function Test-WmtRegistryFindingAutoSelected {
+    param($Item)
+
+    if ($Item -and $Item.PSObject.Properties["SafeToFix"]) {
+        return [bool]$Item.SafeToFix
+    }
+
+    $problem = [string]$Item.Problem
+    $type = [string]$Item.Type
+    if ($null -eq $script:WmtRegistryReviewOnlyRegex) {
+        $reviewOnlyPatterns = @(
+            '^ActiveX Issue$',
+            '^Protected ActiveX Issue$',
+            '^Unused Extension$',
+            '^Missing App Path$',
+            '^Invalid App Command',
+            '^Missing Uninstaller$',
+            '^Obsolete App Module Cache$',
+            '^Empty User Software Key$',
+            '^Invalid Shell Extension$',
+            '^Invalid Explorer Namespace$',
+            '^Invalid Font Entry$',
+            '^Orphaned TaskCache',
+            '^Invalid User Shell Command$',
+            '^Orphaned Service$',
+            '^Missing HelpDir$',
+            '^Missing TypeLib Path$',
+            '^Invalid Default Icon$',
+            '^Missing Shared Ref$',
+            '^Invalid Context Menu Command$',
+            '^Orphaned Context Menu Delegate$',
+            '^Invalid Protocol Handler$',
+            '^Orphaned Protocol CLSID$',
+            '^Orphaned (InprocServer32|LocalServer32|LocalServer)$',
+            '^Missing AppPath Executable$',
+            '^Ghosted USB Device$',
+            '^Broken Startup( Extension)?$',
+            '^Invalid (App Paths )?PATH Entry$',
+            '^Obsolete AppCompat Layer$',
+            '^Obsolete Notify Icon$',
+            '^Invalid Drive Letter Reference$',
+            '^Invalid FileExt MRU$',
+            '^Missing Installer Folder$',
+            '^Invalid App Execution Alias$',
+            '^Invalid Firewall Rule$',
+            '^Invalid EventLog (Message|Category|Parameter) DLL$',
+            '^Orphaned AppID$',
+            '^Missing Sound File$',
+            '^Invalid Uninstall Metadata$',
+            '^Invalid Mic Permission Package$',
+            '^Invalid Window Placement$',
+            '^Invalid Print (Monitor|Processor) DLL$',
+            '^Invalid (LSA Security|Authentication) Package DLL$',
+            '^Stale BAM/DAM Entry$',
+            '^Invalid Defender Exclusion$',
+            '^Invalid (Keyboard|IME) Layout DLL$',
+            '^Invalid App (Recovery|Restart) Entry$',
+            '^Broken Autoplay Handler$',
+            '^Invalid Pending (File )?Rename$',
+            '^Invalid Network Provider (DLL|Path)$',
+            '^Orphaned (COM\+|DCOM) Application$'
+        )
+        $script:WmtRegistryReviewOnlyRegex = [regex]::new(($reviewOnlyPatterns -join '|'), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    if ($script:WmtRegistryReviewOnlyRegex.IsMatch($problem)) { return $false }
+
+    if ($type -eq "Key") {
+        return $false
+    }
+
+    return $true
+}
 
 function Test-PathExists {
 param(
@@ -32348,6 +32386,7 @@ if ($Action -eq "DeepClean") {
     # --- RUNSPACE CONFIGURATION ---
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new("Test-PathExists", ${function:Test-PathExists}.ToString()))
+    $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new("Test-WmtRegistryFindingAutoSelected", ${function:Test-WmtRegistryFindingAutoSelected}.ToString()))
     $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
     # STA Mode is critical for Registry (HKCR) scans to work correctly
     $rs.ApartmentState = "STA"
@@ -75945,42 +75984,6 @@ foreach ($package in @($DriverPackages)) {
     }
 }
 return @($publishedNames | Sort-Object)
-}
-
-function Invoke-WmtInstallDriverOnDevice {
-# Stages a specific INF into the driver store (pnputil /add-driver; idempotent if
-# already present) then rebinds the device to it via Update-PnpDevice. Mirrors
-# Windows' "Let me pick from a list of available drivers on my computer." Returns
-# Success/ExitCode/Output.
-param(
-    [Parameter(Mandatory = $true)][string]$DeviceId,
-    [Parameter(Mandatory = $true)][string]$InfFullPath
-)
-if ([string]::IsNullOrWhiteSpace($DeviceId) -or [string]::IsNullOrWhiteSpace($InfFullPath)) {
-    return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "DeviceId and InfFullPath are required." }
-}
-if (-not (Test-Path -LiteralPath $InfFullPath -PathType Leaf)) {
-    return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "INF not found: $InfFullPath" }
-}
-$exit = -1
-$out = [System.Collections.Generic.List[string]]::new()
-try {
-    $stage = @(& pnputil.exe /add-driver "$InfFullPath" 2>&1)
-    $exit = $LASTEXITCODE
-    foreach ($o in @($stage)) { [void]$out.Add([string]$o) }
-}
-catch {
-    [void]$out.Add($_.Exception.Message)
-}
-try {
-    $rebind = Update-PnpDevice -InstanceId $DeviceId -InstallDriver -Confirmed -ErrorAction Stop 2>&1
-    foreach ($o in @($rebind)) { [void]$out.Add([string]$o) }
-}
-catch {
-    [void]$out.Add($_.Exception.Message)
-    if ($exit -eq 0) { $exit = -1 }
-}
-return [PSCustomObject]@{ Success = ($exit -eq 0); ExitCode = $exit; Output = ($out -join "`n") }
 }
 
 function Show-WmtPickCompatibleDriverDialog {

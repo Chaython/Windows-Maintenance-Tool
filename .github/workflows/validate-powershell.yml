@@ -6128,6 +6128,9 @@ jobs:
               'ConvertFrom-WmtScoopStatus',
               'New-WmtProviderScanStatus',
               'ConvertFrom-WmtPnpmOutdatedJson',
+              'Invoke-WmtInstallDriverOnDevice',
+              'Test-WmtNpmMissingGlobalPrefixError',
+              'New-WmtStoreGuiNoUpdateResult',
               'Start-WmtProviderProcess',
               'Complete-WmtProviderProcess',
               'Resolve-WmtProviderCommandPath',
@@ -6229,6 +6232,16 @@ jobs:
           )
           $pipSortConflict = [pscustomobject]@{ dependent_key = 'parent'; package_key = 'child' }
           $pipSortedItems = @(Get-WmtPipUpdateItemsSortedByDependency -Items $pipSortItems -Conflicts @($pipSortConflict))
+          $storeGuiCurrent = New-WmtStoreGuiNoUpdateResult -TargetFound $true -DisplayName 'Current Store App'
+          $storeGuiMissing = New-WmtStoreGuiNoUpdateResult -TargetFound $false -DisplayName 'Missing Store App'
+          $missingNpmPrefix = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-missing-npm-" + [Guid]::NewGuid().ToString("N"))
+          $npmMissingPrefixError = [pscustomobject]@{
+              code = 'ENOENT'
+              summary = "lstat '$($missingNpmPrefix.Replace('\', '/'))'"
+          }
+          $npmMissingPrefixDetected = Test-WmtNpmMissingGlobalPrefixError -ErrorObject $npmMissingPrefixError -GlobalPrefix $missingNpmPrefix
+          $missingDriverInf = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-missing-driver-" + [Guid]::NewGuid().ToString("N") + ".inf")
+          $driverInstallResult = Invoke-WmtInstallDriverOnDevice -DeviceId 'WMT_TEST_DEVICE' -InfFullPath $missingDriverInf
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6252,6 +6265,14 @@ jobs:
               PipDependencyVerified = ([bool]$pipDependencyState.Success -and -not [bool]$pipDependencyState.VerificationFailed)
               PipCandidateRuntimeSuccess = [bool]$pipCandidateRuntimeState.Success
               PipSortedFirst = [string]$pipSortedItems[0].Id
+              StoreGuiCurrentExitCode = [int]$storeGuiCurrent.ExitCode
+              StoreGuiCurrentAlreadyCurrent = [bool]$storeGuiCurrent.AlreadyCurrent
+              StoreGuiMissingExitCode = [int]$storeGuiMissing.ExitCode
+              StoreGuiMissingMessage = [string]$storeGuiMissing.Message
+              NpmMissingPrefixDetected = [bool]$npmMissingPrefixDetected
+              DriverInstallSuccess = [bool]$driverInstallResult.Success
+              DriverInstallExitCode = [int]$driverInstallResult.ExitCode
+              DriverInstallOutput = [string]$driverInstallResult.Output
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6280,10 +6301,18 @@ jobs:
                   -not $helperResult[0].PipConflictDetected -or
                   -not $helperResult[0].PipDependencyVerified -or
                   -not $helperResult[0].PipCandidateRuntimeSuccess -or
-                  $helperResult[0].PipSortedFirst -ne 'parent') {
+                  $helperResult[0].PipSortedFirst -ne 'parent' -or
+                  $helperResult[0].StoreGuiCurrentExitCode -ne 0 -or
+                  -not $helperResult[0].StoreGuiCurrentAlreadyCurrent -or
+                  $helperResult[0].StoreGuiMissingExitCode -eq 0 -or
+                  $helperResult[0].StoreGuiMissingMessage -notmatch 'Missing Store App' -or
+                  -not $helperResult[0].NpmMissingPrefixDetected -or
+                  $helperResult[0].DriverInstallSuccess -or
+                  $helperResult[0].DriverInstallExitCode -ne -1 -or
+                  $helperResult[0].DriverInstallOutput -notmatch 'INF not found') {
                   throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
               }
-              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
+              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, npm-prefix, Store-GUI result, driver-install, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
           }
           finally {
               try { if ($helperPs) { $helperPs.Dispose() } } catch {}

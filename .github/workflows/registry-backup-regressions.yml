@@ -912,6 +912,76 @@ jobs:
               }
           }
 
+          function Test-RegistryScanAutoSelectionRunspace {
+              # The registry deep scan runs in a dedicated runspace with its own
+              # InitialSessionState. Its consolidation pass catches errors, so a
+              # missing helper there silently marks review-only findings safe.
+              # ${function:...} only sees script-scope functions in the session
+              # running Invoke-RegistryTask; a nested helper resolves to $null
+              # and crashes the deep-scan setup before the scan starts.
+              $autoSelectNode = $ast.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $candidate.Name -eq 'Test-WmtRegistryFindingAutoSelected'
+                  }, $true)
+              Assert-True ($null -ne $autoSelectNode) 'The production Test-WmtRegistryFindingAutoSelected function was not found.'
+              if ($autoSelectNode) {
+                  $isTopLevel = $true
+                  $ancestor = $autoSelectNode.Parent
+                  while ($null -ne $ancestor) {
+                      if ($ancestor -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $isTopLevel = $false; break }
+                      $ancestor = $ancestor.Parent
+                  }
+                  Assert-True $isTopLevel 'Test-WmtRegistryFindingAutoSelected must be defined at script scope so ${function:Test-WmtRegistryFindingAutoSelected} resolves during the deep-scan runspace setup.'
+              }
+              $taskText = Get-ProductionFunctionText -Name 'Invoke-RegistryTask'
+              $issStart = $taskText.IndexOf('$iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()', [System.StringComparison]::Ordinal)
+              Assert-True ($issStart -ge 0) 'The registry deep-scan runspace setup was not found.'
+              if ($issStart -ge 0) {
+                  $issEnd = $taskText.IndexOf('$rs.Open()', $issStart, [System.StringComparison]::Ordinal)
+                  Assert-True ($issEnd -gt $issStart) 'The registry deep-scan runspace setup end was not found.'
+                  if ($issEnd -gt $issStart) {
+                      $issBlock = $taskText.Substring($issStart, $issEnd - $issStart)
+                      Assert-True ($issBlock -match [regex]::Escape('SessionStateFunctionEntry]::new("Test-WmtRegistryFindingAutoSelected", ${function:Test-WmtRegistryFindingAutoSelected}.ToString())')) 'The registry deep-scan runspace no longer registers Test-WmtRegistryFindingAutoSelected.'
+                  }
+              }
+
+              # Prove the registered function body works across a fresh runspace
+              # boundary and keeps the review-only fallback used by consolidation.
+              if (-not (Get-Command -Name 'Test-WmtRegistryFindingAutoSelected' -CommandType Function -ErrorAction SilentlyContinue)) {
+                  Invoke-Expression (Get-ProductionFunctionText -Name 'Test-WmtRegistryFindingAutoSelected')
+              }
+              $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+              $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new('Test-WmtRegistryFindingAutoSelected', ${function:Test-WmtRegistryFindingAutoSelected}.ToString()))
+              $runspace = $null
+              $powerShell = $null
+              try {
+                  $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+                  $runspace.Open()
+                  $powerShell = [System.Management.Automation.PowerShell]::Create()
+                  $powerShell.Runspace = $runspace
+                  [void]$powerShell.AddScript({
+                          $reviewOnly = [pscustomobject]@{ Problem = 'Unused Extension'; Type = 'Value' }
+                          $ordinary = [pscustomobject]@{ Problem = 'Regular Finding'; Type = 'Value' }
+                          [pscustomobject]@{
+                              ReviewOnlySelected = [bool](Test-WmtRegistryFindingAutoSelected -Item $reviewOnly)
+                              OrdinarySelected = [bool](Test-WmtRegistryFindingAutoSelected -Item $ordinary)
+                          }
+                      })
+                  $result = @($powerShell.Invoke())
+                  Assert-True (-not $powerShell.HadErrors) ("The registry deep-scan helper errored in a fresh runspace: " + ($powerShell.Streams.Error -join '; '))
+                  Assert-True ($result.Count -eq 1) 'The registry deep-scan helper runspace returned no result.'
+                  if ($result.Count -eq 1) {
+                      Assert-True (-not [bool]$result[0].ReviewOnlySelected) 'A review-only finding was auto-selected inside the registry deep-scan runspace.'
+                      Assert-True ([bool]$result[0].OrdinarySelected) 'An ordinary finding was not auto-selected inside the registry deep-scan runspace.'
+                  }
+              }
+              finally {
+                  if ($powerShell) { $powerShell.Dispose() }
+                  if ($runspace) { try { $runspace.Close() } catch {}; $runspace.Dispose() }
+              }
+          }
+
           function Test-DemotedFindingSafety {
               # Some findings deliberately stay review-only even though an
               # explicit SafeToFix property overrides the pattern fallback.
@@ -1833,6 +1903,7 @@ jobs:
               Test-AutoplayIconSafety
               Test-StartupApprovedKeyCreation
               Test-ReviewOnlyAutoSelection
+              Test-RegistryScanAutoSelectionRunspace
               Test-DemotedFindingSafety
               Test-RegExeDeleteFallbackSafety
               Test-HiveRootAndRegExeGuards
