@@ -1418,6 +1418,12 @@ jobs:
               $env:PATH = $tempRoot + ';' + $oldPath
               try {
                   $storeWorker = Get-WmtWorkerBlock 'Scanning Microsoft Store with Store CLI...'
+                  $storeWorkerText = $storeWorker.ToString()
+                  Assert-True ($storeWorkerText -match [regex]::Escape('Invoke-StoreCliUpdatesCapture -TimeoutMs 45000')) 'The Store CLI worker no longer bounds each read to 45 seconds.'
+                  Assert-True ($storeWorkerText -match [regex]::Escape('Start-Sleep -Seconds 5')) 'The Store CLI worker no longer bounds the delay between reads to 5 seconds.'
+                  Assert-True ($storeWorkerText -match [regex]::Escape('taskkill.exe /PID $killPid /T /F')) 'The Store CLI timeout no longer kills the complete process tree.'
+                  Assert-True ($storeWorkerText -notmatch [regex]::Escape('$p.Kill()')) 'The Store CLI timeout still kills only the parent process.'
+                  Assert-True ($storeWorkerText -match [regex]::Escape('Store CLI scan timed out after 45 seconds.')) 'The Store CLI timeout log does not match the 45-second timeout.'
                   $storeWorkerOutput = @(& $storeWorker @())
                   $storeWorkerItems = @($storeWorkerOutput | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'msstore' })
                   $storeWorkerFailures = @($storeWorkerOutput | Where-Object {

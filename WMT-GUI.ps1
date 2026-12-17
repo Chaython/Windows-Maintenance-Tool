@@ -69026,7 +69026,7 @@ $btnWingetScan.Add_Click({
                 }
 
                 function Invoke-StoreCliUpdatesCapture {
-                    param([int]$TimeoutMs = 60000)
+                    param([int]$TimeoutMs = 45000)
 
                     $storeCommand = Get-Command "store" -ErrorAction Stop
                     $commandPath = ([string]$storeCommand.Source).Trim()
@@ -69064,7 +69064,7 @@ $btnWingetScan.Add_Click({
                         if (-not $p.WaitForExit($TimeoutMs)) {
                             try {
                                 $killPid = $p.Id
-                                & $env:SystemRoot\System32\taskkill.exe /PID $killPid /T /F 2>$null
+                                & $env:SystemRoot\System32\taskkill.exe /PID $killPid /T /F 2>$null | Out-Null
                             }
                             catch {}
                             try { [void]$p.WaitForExit(2000) } catch {}
@@ -69108,7 +69108,7 @@ $btnWingetScan.Add_Click({
 
                     $firstCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 45000
                     if ($firstCapture.TimedOut) {
-                        Write-Output "LOG:Store CLI scan timed out after 60 seconds."
+                        Write-Output "LOG:Store CLI scan timed out after 45 seconds."
                         Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan timed out.")
                         return
                     }
