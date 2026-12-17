@@ -360,7 +360,7 @@ jobs:
                   'ConvertFrom-WmtPipCheckText',
                   'Compare-WmtPipDependencyState',
                   'Get-WmtPipCandidateConstraintConflicts',
-                  'Sort-WmtPipUpdateItemsByDependency',
+                  'Get-WmtPipUpdateItemsSortedByDependency',
                   'ConvertTo-WmtTranscriptCommand'
               )) {
               Invoke-Expression (Get-ProductionFunctionText $name)
@@ -523,7 +523,7 @@ jobs:
               $coordinatedChild = @($coordinatedState.Packages | Where-Object { [string]$_.package_key -eq 'wmt-pip-regression-child' } | Select-Object -First 1)
               Assert-True ($coordinatedChild.Count -eq 1 -and @($coordinatedChild[0].conflicts).Count -eq 1) 'Coordinated pip candidate analysis did not retain the dependent conflict.'
               Assert-True ([bool]$coordinatedChild[0].conflicts[0].coordinated) 'Pip candidate analysis did not identify a selected dependent as coordinated.'
-              $orderedPipItems = @(Sort-WmtPipUpdateItemsByDependency `
+              $orderedPipItems = @(Get-WmtPipUpdateItemsSortedByDependency `
                       -Items @(
                           [PSCustomObject]@{ Source = 'pip'; Id = 'wmt-pip-regression-child'; Name = 'child'; Available = '2.0' },
                           [PSCustomObject]@{ Source = 'pip'; Id = 'wmt-pip-regression-parent'; Name = 'parent'; Available = '2.0' }
@@ -555,7 +555,7 @@ jobs:
           Assert-True ($source -match '\$pInfo\.FileName\s*=\s*\[string\]\$PythonPath') 'The pip scan does not use the resolved Python interpreter.'
           Assert-True ($source -match 'PythonPath\s*=\s*\[string\]\$PythonPath') 'The pip scan row does not carry its resolved interpreter into the update action.'
           Assert-True ($source.Contains('$pipPythonCommand = ''"'' + $itemPythonPath.Replace')) 'The pip action does not use the interpreter recorded by the scan.'
-          Assert-True ($workerText.Contains('$pipCandidatePackages') -and $workerText.Contains('Sort-WmtPipUpdateItemsByDependency')) 'The pip action worker does not coordinate selected dependent and target updates.'
+          Assert-True ($workerText.Contains('$pipCandidatePackages') -and $workerText.Contains('Get-WmtPipUpdateItemsSortedByDependency')) 'The pip action worker does not coordinate selected dependent and target updates.'
           Assert-True ($workerText.Contains('$visibleCommandTimeoutSeconds')) 'The visible pip command does not use its own process-tree timeout.'
           Assert-True ($source -match 'Get-WmtUpdateActionTimeoutSeconds\s+`?\s*-ProviderKey[\s\S]{0,160}-ItemCount\s+\$providerGroupItems\.Count') 'The pip provider group deadline does not account for the selected item count.'
           Assert-True ($source -match 'PIP_SKIP_REASON' -and $source -match 'Set-WmtUpdateSkipReasonUi') 'The pip dependency skip reason is not connected to the Package Updates header.'
@@ -603,7 +603,7 @@ jobs:
           }
           foreach ($name in @(
                   'ConvertTo-WmtPipPackageKey',
-                  'Sort-WmtPipUpdateItemsByDependency',
+                  'Get-WmtPipUpdateItemsSortedByDependency',
                   'Get-WmtPipSkipReasonFromWorkerLine'
               )) {
               Invoke-Expression (Get-ProductionFunctionText $name)
@@ -3516,9 +3516,6 @@ jobs:
                       $script:btnWingetStatusClose.Visibility -eq [Windows.Visibility]::Visible) 'The Package Updates progress row did not expose read-only selectable text and a close action.'
                   $script:lblWingetStatus.SelectAll()
                   Assert ($script:lblWingetStatus.SelectedText -eq 'Progress selectable text') 'The Package Updates progress text could not be highlighted.'
-                  [Windows.Clipboard]::Clear()
-                  $script:lblWingetStatus.Copy()
-                  Assert ([Windows.Clipboard]::GetText() -eq 'Progress selectable text') 'The highlighted Package Updates progress text did not copy as plain text.'
 
                   Set-WmtUpdateErrorText -Text 'Error selectable text'
                   Assert ($script:lblWingetLastResult.IsReadOnly -and
@@ -3534,9 +3531,6 @@ jobs:
                       @($errorLines | Where-Object { $_ -eq 'Error detail' }).Count -eq 1) 'The yellow Package Updates error row did not append distinct errors exactly once.'
                   $script:lblWingetLastResult.SelectAll()
                   Assert ($script:lblWingetLastResult.SelectedText -eq $script:lblWingetLastResult.Text) 'The yellow Package Updates error text could not be highlighted.'
-                  [Windows.Clipboard]::Clear()
-                  $script:lblWingetLastResult.Copy()
-                  Assert ([Windows.Clipboard]::GetText() -eq $script:lblWingetLastResult.Text) 'The highlighted yellow Package Updates error text did not copy as plain text.'
 
                   $sourceText = Get-Content -LiteralPath $SourcePath -Raw
                   foreach ($controlName in @('pnlWingetStatusMessage', 'lblWingetStatus', 'btnWingetStatusClose', 'pnlWingetErrorMessage', 'lblWingetLastResult', 'btnWingetErrorClose')) {

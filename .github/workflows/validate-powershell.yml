@@ -6140,7 +6140,7 @@ jobs:
               'Get-WmtPipDependencyState',
               'Compare-WmtPipDependencyState',
               'Get-WmtPipCandidateConstraintConflicts',
-              'Sort-WmtPipUpdateItemsByDependency'
+              'Get-WmtPipUpdateItemsSortedByDependency'
           )
           foreach ($helperName in $requiredPoolHelpers) {
               $helperAst = $ast.Find({
@@ -6227,7 +6227,7 @@ jobs:
               [pscustomobject]@{ Source = 'pip'; Id = 'parent'; Name = 'parent'; Available = '2.0' }
           )
           $pipSortConflict = [pscustomobject]@{ dependent_key = 'parent'; package_key = 'child' }
-          $pipSortedItems = @(Sort-WmtPipUpdateItemsByDependency -Items $pipSortItems -Conflicts @($pipSortConflict))
+          $pipSortedItems = @(Get-WmtPipUpdateItemsSortedByDependency -Items $pipSortItems -Conflicts @($pipSortConflict))
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending

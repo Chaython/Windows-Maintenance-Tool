@@ -7590,7 +7590,7 @@ catch {
 }
 return $state
 }
-function Sort-WmtPipUpdateItemsByDependency {
+function Get-WmtPipUpdateItemsSortedByDependency {
 param(
     [object[]]$Items = @(),
     [object[]]$Conflicts = @()
@@ -7759,7 +7759,7 @@ $script:WmtRunspaceSharedHelperNames = @(
     "Get-WmtPythonExecutablePath", "ConvertTo-WmtPipPackageKey",
     "ConvertFrom-WmtPipCheckText", "Get-WmtPipDependencyState",
     "Compare-WmtPipDependencyState", "Get-WmtPipCandidateConstraintConflicts",
-    "Sort-WmtPipUpdateItemsByDependency"
+    "Get-WmtPipUpdateItemsSortedByDependency"
 )
 # Other feature tests create runspaces before the pagefile helpers are loaded.
 # Register only functions present in the calling session.
@@ -24247,15 +24247,6 @@ $getCleanerSectionOrder = {
     return 99
 }.GetNewClosure()
 
-$getCleanerGroupOrder = {
-    param($item)
-    $section = & $getCleanerDisplaySection $item
-    $group = & $getCleanerDisplayGroup $item
-    $key = "$section|$group"
-    if ($preferredGroupOrder.ContainsKey($key)) { return [int]$preferredGroupOrder[$key] }
-    return 50
-}.GetNewClosure()
-
 $setVisibility = {
     param($Element, [bool]$Visible)
     if ($Element) {
@@ -33250,7 +33241,6 @@ if ($Action -eq "DeepClean") {
                 if (-not $normalized) { return $false }
                 if (Test-WmtClsidExists $normalized) { return $true }
 
-                $userClassesPath = $null
                 if ($Target -and [string]$Target.RegPrefix -match '^HKEY_USERS\\(?<Sid>[^\\]+)\\') {
                     $sid = [string]$Matches.Sid
                     $usersRoot = [Microsoft.Win32.Registry]::Users
@@ -57545,7 +57535,7 @@ $wingetWorkerScript = {
                 -PythonPath $pipCandidatePythonPath `
                 -Packages $pipCandidatePackages.ToArray()
             if ($initialConstraintState.Success) {
-                $items = @(Sort-WmtPipUpdateItemsByDependency `
+                $items = @(Get-WmtPipUpdateItemsSortedByDependency `
                         -Items @($items) `
                         -Conflicts @($initialConstraintState.Conflicts))
             }
