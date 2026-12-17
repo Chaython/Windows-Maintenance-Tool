@@ -260,7 +260,8 @@ jobs:
                   -ProviderLabels @{ pip = 'Python (Pip)'; scoop = 'Scoop' }
               Assert-True ($partial.HasProviderFailures) 'A real provider failure was lost when a provider was also missing.'
               Assert-True ($partial.HasUnavailableProviders) 'A missing provider was lost when another provider failed.'
-              Assert-True ($partial.LogMessage -match 'provider failed independently: pip\.') 'The real provider failure was not summarized.'
+              Assert-True ($partial.LogMessage -match 'provider failed independently: Python \(Pip\)\.') 'The real provider failure was not summarized with its visible provider name.'
+              Assert-True ($partial.StatusText -match 'failed: Python \(Pip\)') 'The scan status did not name the failed provider.'
               Assert-True ($partial.LogMessage -match 'Scoop is not detected\.') 'The missing provider was not summarized alongside the real failure.'
 
               # Alias-only providers still use a narrow Get-Command fallback. The probe
@@ -1150,6 +1151,12 @@ jobs:
                   '    static int Main(string[] args)',
                   '    {',
                   '        string joined = string.Join(" ", args);',
+                  '        if (joined.StartsWith("--list-sdks", StringComparison.OrdinalIgnoreCase))',
+                  '        {',
+                  '            if (Environment.GetEnvironmentVariable("WMT_FAKE_DOTNET_NO_SDK") == "1") return 0;',
+                  '            Console.WriteLine("8.0.100 [C:\\fake-sdk]");',
+                  '            return 0;',
+                  '        }',
                   '        if (joined.StartsWith("tool list --global", StringComparison.OrdinalIgnoreCase))',
                   '        {',
                   '            Console.WriteLine("Package Id      Version      Commands");',
@@ -1195,6 +1202,23 @@ jobs:
               }
               $dotnetFailureLogs = @($dotnetOutput | Where-Object { $_ -is [string] -and $_ -match 'timed out|exited with code|failed' })
               Assert-True ($dotnetFailureLogs.Count -eq 0) ('The .NET worker reported failures: ' + ($dotnetFailureLogs -join '; '))
+
+              # A dotnet runtime without any installed SDK must be reported as
+              # unavailable, not as an empty successful global-tool scan.
+              $env:WMT_FAKE_DOTNET_NO_SDK = '1'
+              try {
+                  $noSdkOutput = @(& $dotnetWorker @())
+                  $noSdkStatus = @($noSdkOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['WmtStateType'] -and [string]$_.WmtStateType -eq 'ProviderScanStatus'
+                      })
+                  Assert-True ($noSdkStatus.Count -eq 1) 'The .NET worker did not report one runtime-only scan status.'
+                  Assert-True (-not [bool]$noSdkStatus[0].Success) 'The runtime-only .NET provider was reported as successful.'
+                  Assert-True ([bool]$noSdkStatus[0].Unavailable) 'The runtime-only .NET provider was not marked unavailable.'
+                  Assert-True ([string]$noSdkStatus[0].Message -match '\.NET SDK is not installed') 'The runtime-only .NET provider did not explain that the SDK is missing.'
+              }
+              finally {
+                  Remove-Item Env:WMT_FAKE_DOTNET_NO_SDK -ErrorAction SilentlyContinue
+              }
           }
           finally {
               $env:PATH = $oldPath
@@ -1202,6 +1226,216 @@ jobs:
           }
 
           Write-Host 'PASS: concurrent provider helpers, parallel npm/pnpm startup, bounded .NET searches, and early deferred winget setup.'
+
+      - name: Test provider error and Microsoft Store action fixes
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ('Parse failed: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+
+          function Get-WmtFunctionSource([string]$Name) {
+              $functionAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $Name
+                  }, $true)
+              if (-not $functionAst) { throw "Missing function $Name" }
+              return $functionAst.Extent.Text
+          }
+
+          function Get-WmtWorkerBlock([string]$Marker) {
+              $blocks = @($ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst]
+                      }, $true))
+              $matchedBlocks = @($blocks | Where-Object { $_.Extent.Text.Contains($Marker) } | Sort-Object { $_.Extent.Text.Length })
+              if ($matchedBlocks.Count -eq 0) { throw "Missing worker block $Marker" }
+              $text = $matchedBlocks[0].Extent.Text.Trim()
+              if ($text.StartsWith('{') -and $text.EndsWith('}')) { $text = $text.Substring(1, $text.Length - 2) }
+              return [scriptblock]::Create($text)
+          }
+
+          function Assert-True([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw $Message }
+          }
+
+          foreach ($name in @(
+                  'Get-WmtCanonicalProviderKey',
+                  'Get-WmtProviderDisplayName',
+                  'Get-WmtUpdateScanCompletion',
+                  'Test-WmtNpmMissingGlobalPrefixError',
+                  'New-WmtStoreGuiNoUpdateResult',
+                  'ConvertTo-WmtUpdateAllActionItems',
+                  'New-WmtProviderScanStatus',
+                  'Resolve-WmtProviderCommandPath',
+                  'Start-WmtProviderCommand',
+                  'Start-WmtProviderProcess',
+                  'Complete-WmtProviderProcess',
+                  'Get-WmtProviderProcessFailureDetail'
+              )) {
+              Invoke-Expression (Get-WmtFunctionSource $name)
+          }
+
+          # npm's missing global-prefix ENOENT is an empty global install only
+          # when its lstat path exactly matches the configured prefix and that
+          # prefix does not exist. Other ENOENT failures must remain visible.
+          $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-provider-fixes-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+          try {
+              $missingPrefix = Join-Path $tempRoot 'missing npm prefix'
+              $missingError = [pscustomobject]@{
+                  code    = 'ENOENT'
+                  summary = "lstat '$missingPrefix'"
+              }
+              Assert-True (Test-WmtNpmMissingGlobalPrefixError -ErrorObject $missingError -GlobalPrefix $missingPrefix) 'The matching missing npm prefix was not recognized.'
+              New-Item -ItemType Directory -Path $missingPrefix -Force | Out-Null
+              Assert-True (-not (Test-WmtNpmMissingGlobalPrefixError -ErrorObject $missingError -GlobalPrefix $missingPrefix)) 'An existing npm prefix was treated as missing.'
+              Remove-Item -LiteralPath $missingPrefix -Recurse -Force
+              Assert-True (-not (Test-WmtNpmMissingGlobalPrefixError -ErrorObject $missingError -GlobalPrefix (Join-Path $tempRoot 'different prefix'))) 'An unrelated npm ENOENT was treated as a missing global prefix.'
+              Assert-True (-not (Test-WmtNpmMissingGlobalPrefixError -ErrorObject ([pscustomobject]@{ code = 'EACCES'; summary = "lstat '$missingPrefix'" }) -GlobalPrefix $missingPrefix)) 'A non-ENOENT npm failure was treated as a missing global prefix.'
+
+              # A Store title that never appeared is a failed update, while a
+              # visible title with no Update button can legitimately be current.
+              $missingStoreResult = New-WmtStoreGuiNoUpdateResult -TargetFound $false -DisplayName 'Missing Store App'
+              Assert-True ([int]$missingStoreResult.ExitCode -ne 0) 'A missing Microsoft Store title was reported as success.'
+              Assert-True ([string]$missingStoreResult.Message -match 'Missing Store App') 'The missing Microsoft Store title did not retain the app name.'
+              $currentStoreResult = New-WmtStoreGuiNoUpdateResult -TargetFound $true -DisplayName 'Current Store App'
+              Assert-True ([int]$currentStoreResult.ExitCode -eq 0 -and [bool]$currentStoreResult.AlreadyCurrent) 'A visible current Microsoft Store app was not treated as current.'
+
+              # Update All must retain each Store row so one missing app cannot
+              # be hidden behind a synthetic aggregate action.
+              $storeItems = @(
+                  [pscustomobject]@{ Source = 'msstore'; Name = 'Store App One'; Id = 'one' },
+                  [pscustomobject]@{ Source = 'msstore'; Name = 'Store App Two'; Id = 'two' }
+              )
+              $storeActionItems = @(ConvertTo-WmtUpdateAllActionItems -Items $storeItems)
+              Assert-True ($storeActionItems.Count -eq 2) 'Microsoft Store Update All collapsed the listed apps.'
+              Assert-True ([string]$storeActionItems[0].Name -eq 'Store App One' -and [string]$storeActionItems[1].Name -eq 'Store App Two') 'Microsoft Store Update All changed the listed app identities.'
+              Assert-True (@($storeActionItems | Where-Object { [string]$_.Id -eq '__WMT_STORE_UPDATES_ALL__' }).Count -eq 0) 'Microsoft Store Update All still created the synthetic aggregate action.'
+
+              # Provider failures and runtime-only providers must be named in
+              # the visible scan outcome rather than hidden behind a count.
+              $failureCompletion = Get-WmtUpdateScanCompletion -UpdateCount 2 -ProviderFailures @{ npm = 'failed'; dotnet = 'failed' }
+              Assert-True ([string]$failureCompletion.StatusText -match 'Node \(Npm\)') 'The failed npm provider name is missing from the scan status.'
+              Assert-True ([string]$failureCompletion.StatusText -match '\.NET Tools') 'The failed .NET provider name is missing from the scan status.'
+              Assert-True ([string]$failureCompletion.LogMessage -match 'Node \(Npm\)' -and [string]$failureCompletion.LogMessage -match '\.NET Tools') 'The failed provider names are missing from the scan log.'
+              $unavailableCompletion = Get-WmtUpdateScanCompletion -UnavailableProviders @{ dotnet = 'SDK missing' }
+              Assert-True ([string]$unavailableCompletion.StatusText -match 'not detected: \.NET Tools') 'The runtime-only .NET provider is missing from the not-detected list.'
+
+              # Exercise the real npm worker with a fake npm command. The first
+              # run has the exact missing-prefix ENOENT; the second points at an
+              # unrelated path and must produce a failed-provider status.
+              $fakeNpmPath = Join-Path $tempRoot 'npm.cmd'
+              $fakeNpm = @(
+                  '@echo off',
+                  'echo %* | findstr /C:"config get prefix" >nul',
+                  'if not errorlevel 1 (',
+                  '  echo %WMT_FAKE_NPM_PREFIX%',
+                  '  exit /b 0',
+                  ')',
+                  'echo %* | findstr /C:"outdated -g --json" >nul',
+                  'if not errorlevel 1 (',
+                  '  echo {"error":{"code":"ENOENT","summary":"lstat ''%WMT_FAKE_NPM_MISSING_PATH%''"}}',
+                  '  exit /b 1',
+                  ')',
+                  'echo {}',
+                  'exit /b 0'
+              )
+              [System.IO.File]::WriteAllText($fakeNpmPath, ([string]::Join("`r`n", $fakeNpm)), [System.Text.UTF8Encoding]::new($false))
+              $oldPath = $env:PATH
+              $env:PATH = $tempRoot + ';' + $oldPath
+              $fakeMissingPrefix = $missingPrefix.Replace('\', '/')
+              $env:WMT_FAKE_NPM_PREFIX = $fakeMissingPrefix
+              $env:WMT_FAKE_NPM_MISSING_PATH = $fakeMissingPrefix
+              try {
+                  $npmWorker = Get-WmtWorkerBlock 'Scanning Npm...'
+                  $cleanNpmOutput = @(& $npmWorker @())
+                  $cleanNpmFailures = @($cleanNpmOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['WmtStateType'] -and [string]$_.WmtStateType -eq 'ProviderScanStatus' -and -not [bool]$_.Success
+                      })
+                  Assert-True ($cleanNpmFailures.Count -eq 0) 'The matching missing npm prefix was reported as a provider failure.'
+                  Assert-True (@($cleanNpmOutput | Where-Object { $_ -is [string] -and $_ -match 'prefix does not exist yet' }).Count -eq 1) 'The npm worker did not log the missing global prefix as empty.'
+
+                  $env:WMT_FAKE_NPM_MISSING_PATH = (Join-Path $tempRoot 'unrelated missing path').Replace('\', '/')
+                  $failedNpmOutput = @(& $npmWorker @())
+                  $failedNpmStatuses = @($failedNpmOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['WmtStateType'] -and [string]$_.WmtStateType -eq 'ProviderScanStatus'
+                      })
+                  Assert-True ($failedNpmStatuses.Count -eq 1 -and -not [bool]$failedNpmStatuses[0].Success) 'An unrelated npm ENOENT did not produce one failed-provider status.'
+                  Assert-True (@($failedNpmOutput | Where-Object { $_ -is [string] -and $_ -match 'Npm global scan failed' }).Count -eq 1) 'An unrelated npm ENOENT was silently treated as empty.'
+              }
+              finally {
+                  $env:PATH = $oldPath
+                  Remove-Item Env:WMT_FAKE_NPM_PREFIX -ErrorAction SilentlyContinue
+                  Remove-Item Env:WMT_FAKE_NPM_MISSING_PATH -ErrorAction SilentlyContinue
+              }
+
+              # Exercise the real Store CLI worker with a first and second read.
+              # The first read contains one row plus an unparseable line; the
+              # second contains the same row and one newly populated row.
+              $fakeStorePath = Join-Path $tempRoot 'store.cmd'
+              $fakeStoreCounter = Join-Path $tempRoot 'store-counter.txt'
+              $fakeStore = @(
+                  '@echo off',
+                  'setlocal EnableExtensions EnableDelayedExpansion',
+                  'set "COUNTER=%WMT_FAKE_STORE_COUNTER%"',
+                  'set "COUNT=0"',
+                  'if exist "!COUNTER!" set /p COUNT=<"!COUNTER!"',
+                  'set /a COUNT+=1',
+                  '> "!COUNTER!" echo !COUNT!',
+                  'echo Name              Id                 Available',
+                  'echo First Store App   9ABCDEFGHIJKL     2.0',
+                  'if "!COUNT!"=="1" (',
+                  '  echo transient-store-row',
+                  '  exit /b 0',
+                  ')',
+                  'if "!COUNT!"=="2" if "%WMT_FAKE_STORE_SECOND_MODE%"=="fail" exit /b 7',
+                  'echo Second Store App  9MNOPQRSTUVWX     3.0',
+                  'exit /b 0'
+              )
+              [System.IO.File]::WriteAllText($fakeStorePath, ([string]::Join("`r`n", $fakeStore)), [System.Text.UTF8Encoding]::new($false))
+              $env:WMT_FAKE_STORE_COUNTER = $fakeStoreCounter
+              $env:PATH = $tempRoot + ';' + $oldPath
+              try {
+                  $storeWorker = Get-WmtWorkerBlock 'Scanning Microsoft Store with Store CLI...'
+                  $storeWorkerOutput = @(& $storeWorker @())
+                  $storeWorkerItems = @($storeWorkerOutput | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'msstore' })
+                  $storeWorkerFailures = @($storeWorkerOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['WmtStateType'] -and [string]$_.WmtStateType -eq 'ProviderScanStatus' -and -not [bool]$_.Success
+                      })
+                  Assert-True ($storeWorkerFailures.Count -eq 0) 'The Store CLI worker reported a failure for valid fake output.'
+                  Assert-True ($storeWorkerItems.Count -eq 2) 'The Store CLI worker did not merge the first and second reads.'
+                  Assert-True (@($storeWorkerItems | Where-Object { [string]$_.Name -eq 'First Store App' }).Count -eq 1) 'The Store CLI worker did not deduplicate the first row.'
+                  Assert-True (@($storeWorkerItems | Where-Object { [string]$_.Name -eq 'Second Store App' }).Count -eq 1) 'The Store CLI worker missed the row that appeared on the second read.'
+                  Assert-True (@($storeWorkerOutput | Where-Object { $_ -is [string] -and $_ -match 'not parsed as an update row: transient-store-row' }).Count -eq 1) 'The Store CLI worker did not log the unparsed output line.'
+
+                  Remove-Item -LiteralPath $fakeStoreCounter -Force -ErrorAction SilentlyContinue
+                  $env:WMT_FAKE_STORE_SECOND_MODE = 'fail'
+                  $failedStoreWorkerOutput = @(& $storeWorker @())
+                  $failedStoreStatuses = @($failedStoreWorkerOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['WmtStateType'] -and [string]$_.WmtStateType -eq 'ProviderScanStatus' -and -not [bool]$_.Success
+                      })
+                  Assert-True ($failedStoreStatuses.Count -eq 1) 'The Store CLI worker did not report the failed second read.'
+                  Assert-True ([string]$failedStoreStatuses[0].Message -match 'second read exited with code 7') 'The Store CLI worker did not preserve the second-read failure detail.'
+              }
+              finally {
+                  $env:PATH = $oldPath
+                  Remove-Item Env:WMT_FAKE_STORE_COUNTER -ErrorAction SilentlyContinue
+                  Remove-Item Env:WMT_FAKE_STORE_SECOND_MODE -ErrorAction SilentlyContinue
+              }
+          }
+          finally {
+              try { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
+          Write-Host 'PASS: npm prefix errors, visible provider names, and Microsoft Store Update All failures are handled correctly.'
 
       - name: Test running-application update preflight
         shell: powershell

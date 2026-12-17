@@ -2006,6 +2006,7 @@ jobs:
               'Get-WmtEffectiveProviderAutoUpdate',
               'Test-WmtAnyProviderAutoUpdateEnabled',
               'Get-WmtCanonicalProviderKey',
+              'Get-WmtProviderDisplayName',
               'Get-WmtProviderKeyForPackageSource',
               'Get-WingetListedUpdateItems',
               'ConvertTo-WmtUpdateAllActionItems',

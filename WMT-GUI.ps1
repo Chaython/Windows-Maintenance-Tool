@@ -4130,13 +4130,71 @@ function New-WmtProviderScanStatus {
 param(
     [string]$Provider,
     [bool]$Success,
-    [string]$Message = ""
+    [string]$Message = "",
+    [bool]$Unavailable = $false
 )
 [PSCustomObject]@{
     WmtStateType = "ProviderScanStatus"
     Provider     = ([string]$Provider).Trim()
     Success      = [bool]$Success
+    Unavailable  = [bool]$Unavailable
     Message      = ([string]$Message).Trim()
+}
+}
+
+function Test-WmtNpmMissingGlobalPrefixError {
+param(
+    [object]$ErrorObject,
+    [string]$GlobalPrefix
+)
+
+if ($null -eq $ErrorObject) { return $false }
+try {
+    if (-not $ErrorObject.PSObject.Properties["code"] -or
+        -not [string]::Equals([string]$ErrorObject.code, "ENOENT", [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
+}
+catch { return $false }
+if ([string]::IsNullOrWhiteSpace($GlobalPrefix)) { return $false }
+
+$summary = ""
+try { $summary = [string]$ErrorObject.summary } catch {}
+if ([string]::IsNullOrWhiteSpace($summary)) { return $false }
+
+$errorPath = ""
+if ($summary -match "lstat\s+['""]([^'""]+)['""]") {
+    $errorPath = [string]$matches[1]
+}
+if ([string]::IsNullOrWhiteSpace($errorPath)) { return $false }
+
+$normalizedErrorPath = ""
+$normalizedPrefixPath = ""
+try { $normalizedErrorPath = [System.IO.Path]::GetFullPath($errorPath) } catch { return $false }
+try { $normalizedPrefixPath = [System.IO.Path]::GetFullPath($GlobalPrefix.Trim()) } catch { return $false }
+if ($normalizedErrorPath.Length -gt 3) { $normalizedErrorPath = $normalizedErrorPath.TrimEnd('\') }
+if ($normalizedPrefixPath.Length -gt 3) { $normalizedPrefixPath = $normalizedPrefixPath.TrimEnd('\') }
+if (-not [string]::Equals($normalizedErrorPath, $normalizedPrefixPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $false
+}
+
+try { return -not (Test-Path -LiteralPath $GlobalPrefix) } catch { return $false }
+}
+
+function New-WmtStoreGuiNoUpdateResult {
+param(
+    [bool]$TargetFound,
+    [string]$DisplayName = ""
+)
+
+if ($TargetFound) {
+    return [PSCustomObject]@{ ExitCode = 0; AlreadyCurrent = $true; Completed = $true }
+}
+$appName = ([string]$DisplayName).Trim()
+if ([string]::IsNullOrWhiteSpace($appName)) { $appName = "the requested app" }
+return [PSCustomObject]@{
+    ExitCode = 1
+    Message  = "Microsoft Store did not show $appName."
 }
 }
 
@@ -4969,7 +5027,7 @@ if ($hasProviderFailures -or $hasUnavailableProviders) {
     }
 
     if ($hasProviderFailures) {
-        $providerText = $failedProviders -join ', '
+        $providerText = @($failedProviders | ForEach-Object { & $resolveProviderLabel $_ } | Select-Object -Unique) -join ', '
         $noun = if ($failedProviders.Count -eq 1) { "provider" } else { "providers" }
         [void]$messageParts.Add("$noun failed independently: $providerText.")
     }
@@ -4982,14 +5040,32 @@ if ($hasProviderFailures -or $hasUnavailableProviders) {
         [void]$messageParts.Add("$notDetectedText $notDetectedVerb not detected. Install these tools to include them in scans.")
     }
 
+    $failedLabels = @()
+    if ($hasProviderFailures) {
+        $failedLabels = @($failedProviders | ForEach-Object { & $resolveProviderLabel $_ } | Select-Object -Unique)
+    }
+    $failedStatusLabels = @()
+    if ($failedLabels.Count -gt 0) {
+        if ($failedLabels.Count -le 2) {
+            $failedStatusLabels = $failedLabels
+        }
+        else {
+            $failedStatusLabels = @($failedLabels[0], $failedLabels[1], "+$($failedLabels.Count - 2) more")
+        }
+    }
+    $failedStatusText = $failedStatusLabels -join ', '
+
     $statusText = if ($hasUnavailableProviders -and $hasProviderFailures) {
-        "Scan complete - provider errors; not detected: $($notDetectedLabels -join ', ')"
+        "Scan complete - failed: $failedStatusText; not detected: $($notDetectedLabels -join ', ')"
     }
     elseif ($hasUnavailableProviders) {
         "Scan complete - not detected: $($notDetectedLabels -join ', ')"
     }
+    elseif ($hasProviderFailures) {
+        "Scan complete - failed: $failedStatusText"
+    }
     else {
-        "Scan complete - provider errors"
+        "Scan complete"
     }
 
     return [PSCustomObject]@{
@@ -58768,6 +58844,9 @@ exit $exitCode
         $startedAt = Get-Date
         $invoked = $false
         $checkForUpdatesInvoked = $false
+        $targetWasFound = $false
+        $rootSearchFailureCount = 0
+        $titleSearchFailureCount = 0
         $lastStatus = ""
         $storeWindowMissingSince = $null
         $titleNameCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $displayName)
@@ -58778,10 +58857,23 @@ exit $exitCode
         $root = [System.Windows.Automation.AutomationElement]::RootElement
 
         while ((Get-Date) -lt $deadline) {
-            $storeWindow = @(
-                $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
-                Where-Object { ([string]$_.Current.Name) -eq "Microsoft Store" }
-            ) | Select-Object -First 1
+            try {
+                $storeWindow = @(
+                    $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
+                    Where-Object { ([string]$_.Current.Name) -eq "Microsoft Store" }
+                ) | Select-Object -First 1
+                $rootSearchFailureCount = 0
+            }
+            catch {
+                $rootSearchFailureCount++
+                Write-Output "LOG:[Store GUI] UI Automation could not inspect the Microsoft Store window: $($_.Exception.Message)"
+                if ($rootSearchFailureCount -ge 3) {
+                    $Result.Value = [PSCustomObject]@{ ExitCode = 1; Message = "UI Automation could not inspect the Microsoft Store window." }
+                    return
+                }
+                Start-Sleep -Milliseconds 750
+                continue
+            }
 
             if (-not $storeWindow) {
                 if (-not $storeWindowMissingSince) { $storeWindowMissingSince = Get-Date }
@@ -58796,7 +58888,21 @@ exit $exitCode
             $storeWindowMissingSince = $null
 
             $rows = New-Object System.Collections.Generic.List[object]
-            foreach ($title in @($storeWindow.FindAll([System.Windows.Automation.TreeScope]::Descendants, $titleCondition))) {
+            try {
+                $matchingTitles = @($storeWindow.FindAll([System.Windows.Automation.TreeScope]::Descendants, $titleCondition))
+                $titleSearchFailureCount = 0
+            }
+            catch {
+                $titleSearchFailureCount++
+                Write-Output "LOG:[Store GUI] UI Automation could not search for ${displayName}: $($_.Exception.Message)"
+                if ($titleSearchFailureCount -ge 3) {
+                    $Result.Value = [PSCustomObject]@{ ExitCode = 1; Message = "UI Automation could not search for $displayName in Microsoft Store." }
+                    return
+                }
+                Start-Sleep -Milliseconds 750
+                continue
+            }
+            foreach ($title in $matchingTitles) {
                 try {
                     $row = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($title)
                     if ($row -and $row.Current.ControlType -eq [System.Windows.Automation.ControlType]::Custom) {
@@ -58805,6 +58911,7 @@ exit $exitCode
                 }
                 catch {}
             }
+            if ($rows.Count -gt 0) { $targetWasFound = $true }
 
             $updateRow = @($rows | Where-Object { ([string]$_.Current.Name) -match '(?i),\s*Update available\b' } | Select-Object -First 1)
             $activeRow = @($rows | Where-Object { ([string]$_.Current.Name) -match '(?i),\s*(Downloading|Installing|Pending|Queued|Starting|Acquiring|Processing|Updating|Downloaded)\b' } | Select-Object -First 1)
@@ -58874,8 +58981,14 @@ exit $exitCode
                 $checkForUpdatesInvoked = $true
             }
             elseif ($checkForUpdatesInvoked -and ((Get-Date) - $startedAt).TotalSeconds -ge 15) {
-                Write-Output "LOG:[Store GUI] No available Update button was found for $displayName; it may already be current."
-                $Result.Value = [PSCustomObject]@{ ExitCode = 0; AlreadyCurrent = $true; Completed = $true }
+                $outcome = New-WmtStoreGuiNoUpdateResult -TargetFound $targetWasFound -DisplayName $displayName
+                if ($outcome.AlreadyCurrent) {
+                    Write-Output "LOG:[Store GUI] No available Update button was found for $displayName; it may already be current."
+                }
+                else {
+                    Write-Output "LOG:[Store GUI] Microsoft Store did not show $displayName; the update could not be verified."
+                }
+                $Result.Value = $outcome
                 return
             }
 
@@ -67692,6 +67805,24 @@ $script:WmtScanProviderFailures[$key] = $detail
 try { Write-GuiLog "[$key] Provider scan failed independently: $detail" } catch {}
 }
 
+function Set-WmtProviderUnavailable {
+param(
+    [Parameter(Mandatory = $true)][string]$ProviderKey,
+    [string]$Message = "Provider is unavailable."
+)
+
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
+if ([string]::IsNullOrWhiteSpace($key)) { return }
+$detail = ([string]$Message).Trim()
+if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "Provider is unavailable." }
+$script:WmtScanUnavailableProviders = @(
+    @($script:WmtScanUnavailableProviders) |
+        Where-Object { (Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$_)) -ne $key }
+)
+$script:WmtScanUnavailableProviders += $key
+try { Write-GuiLog "[$key] Provider is unavailable and was skipped: $detail" } catch {}
+}
+
 function Start-WmtActiveScanWorker {
 param(
     [Parameter(Mandatory = $true)][System.Management.Automation.PowerShell]$PowerShell,
@@ -67797,11 +67928,20 @@ foreach ($item in $results) {
             ([string]$item.WmtStateType) -eq "ProviderScanStatus") {
             $statusProvider = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$item.Provider)
             $providerSucceeded = $false
+            $providerUnavailable = $false
             try { $providerSucceeded = [bool]$item.Success } catch {}
+            try { $providerUnavailable = [bool]$item.Unavailable } catch {}
             if (-not [string]::IsNullOrWhiteSpace($statusProvider) -and -not $providerSucceeded) {
                 $providerMessage = ([string]$item.Message).Trim()
-                if ([string]::IsNullOrWhiteSpace($providerMessage)) { $providerMessage = "Provider scan failed." }
-                Set-WmtProviderScanFailure -ProviderKey $statusProvider -Message $providerMessage
+                if ([string]::IsNullOrWhiteSpace($providerMessage)) {
+                    $providerMessage = if ($providerUnavailable) { "Provider is unavailable." } else { "Provider scan failed." }
+                }
+                if ($providerUnavailable) {
+                    Set-WmtProviderUnavailable -ProviderKey $statusProvider -Message $providerMessage
+                }
+                else {
+                    Set-WmtProviderScanFailure -ProviderKey $statusProvider -Message $providerMessage
+                }
             }
         }
         elseif ($item -is [string] -and $item -match "^STATE:WINDOWS_UPDATE_REBOOT_REQUIRED:(\d+)$") {
@@ -68766,7 +68906,10 @@ $btnWingetScan.Add_Click({
                     param([string]$OutputText)
 
                     $items = New-Object System.Collections.Generic.List[object]
-                    if ([string]::IsNullOrWhiteSpace($OutputText)) { return $items.ToArray() }
+                    $skippedLines = New-Object System.Collections.Generic.List[string]
+                    if ([string]::IsNullOrWhiteSpace($OutputText)) {
+                        return [PSCustomObject]@{ Items = @(); SkippedLines = @() }
+                    }
 
                     $cleanText = [regex]::Replace($OutputText, "\x1B\[[0-?]*[ -/]*[@-~]", "")
                     $headers = $null
@@ -68794,7 +68937,10 @@ $btnWingetScan.Add_Click({
                             $cols = @($line -split '\s{2,}' | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne "" })
                         }
 
-                        if ($cols.Count -lt 2) { continue }
+                        if ($cols.Count -lt 2) {
+                            [void]$skippedLines.Add($line)
+                            continue
+                        }
 
                         $lowerCols = @($cols | ForEach-Object { ([string]$_).ToLowerInvariant() })
                         if ($lowerCols -contains "name" -or $lowerCols -contains "app" -or $lowerCols -contains "title") {
@@ -68811,7 +68957,10 @@ $btnWingetScan.Add_Click({
                         if ($availableIndex -eq $versionIndex) { $availableIndex = -1 }
 
                         $n = Get-StoreColumnValue -Columns $cols -Index $nameIndex
-                        if ([string]::IsNullOrWhiteSpace($n) -or $n -match '(?i)^(name|app|title)$') { continue }
+                        if ([string]::IsNullOrWhiteSpace($n) -or $n -match '(?i)^(name|app|title)$') {
+                            [void]$skippedLines.Add($line)
+                            continue
+                        }
 
                         $i = Get-StoreCliProductId (Get-StoreColumnValue -Columns $cols -Index $idIndex -Fallback "")
                         $detectedProductId = $null
@@ -68834,7 +68983,76 @@ $btnWingetScan.Add_Click({
                         [void]$items.Add([PSCustomObject]@{Source = "msstore"; Name = $n; Id = $i; Version = $v; Available = $a })
                     }
 
-                    return $items.ToArray()
+                    return [PSCustomObject]@{ Items = @($items.ToArray()); SkippedLines = @($skippedLines.ToArray()) }
+                }
+
+                function Invoke-StoreCliUpdatesCapture {
+                    param([int]$TimeoutMs = 60000)
+
+                    $storeCommand = Get-Command "store" -ErrorAction Stop
+                    $commandPath = ([string]$storeCommand.Source).Trim()
+                    if ([string]::IsNullOrWhiteSpace($commandPath)) { $commandPath = ([string]$storeCommand.Path).Trim() }
+                    if ([string]::IsNullOrWhiteSpace($commandPath)) { throw "The Store CLI command path could not be resolved." }
+
+                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo
+                    $commandExtension = [System.IO.Path]::GetExtension($commandPath)
+                    if ($commandExtension -match '(?i)^\.(cmd|bat)$') {
+                        $pInfo.FileName = $env:ComSpec
+                        $pInfo.Arguments = '/d /s /c ""{0}" updates"' -f $commandPath
+                    }
+                    else {
+                        $pInfo.FileName = $commandPath
+                        $pInfo.Arguments = "updates"
+                    }
+                    $pInfo.RedirectStandardOutput = $true
+                    $pInfo.RedirectStandardError = $true
+                    $pInfo.RedirectStandardInput = $true
+                    $pInfo.UseShellExecute = $false
+                    $pInfo.CreateNoWindow = $true
+                    $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                    $pInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+                    $p = [System.Diagnostics.Process]::Start($pInfo)
+                    try {
+                        $outTask = $p.StandardOutput.ReadToEndAsync()
+                        $errTask = $p.StandardError.ReadToEndAsync()
+                        try {
+                            $p.StandardInput.WriteLine("n")
+                            $p.StandardInput.Close()
+                        }
+                        catch {}
+
+                        if (-not $p.WaitForExit($TimeoutMs)) {
+                            try { $p.Kill() } catch {}
+                            try { [void]$p.WaitForExit(2000) } catch {}
+                            return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = ""; Error = "" }
+                        }
+
+                        return [PSCustomObject]@{
+                            TimedOut = $false
+                            ExitCode = [int]$p.ExitCode
+                            Output = [string]($outTask.GetAwaiter().GetResult())
+                            Error = [string]($errTask.GetAwaiter().GetResult())
+                        }
+                    }
+                    finally {
+                        try { $p.Dispose() } catch {}
+                    }
+                }
+
+                function Merge-StoreUpdateItems {
+                    param([object[]]$Items)
+
+                    $result = New-Object System.Collections.Generic.List[object]
+                    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                    foreach ($item in @($Items)) {
+                        if ($null -eq $item) { continue }
+                        $key = ([string]$item.Id).Trim()
+                        if ([string]::IsNullOrWhiteSpace($key)) { $key = ([string]$item.Name).Trim() }
+                        if ([string]::IsNullOrWhiteSpace($key)) { $key = "store-item-$($result.Count)" }
+                        if ($seen.Add($key)) { [void]$result.Add($item) }
+                    }
+                    return $result.ToArray()
                 }
 
                 Write-Output "LOG:Scanning Microsoft Store with Store CLI..."
@@ -68845,49 +69063,67 @@ $btnWingetScan.Add_Click({
                         return
                     }
 
-                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo
-                    $pInfo.FileName = "store"
-                    $pInfo.Arguments = "updates"
-                    $pInfo.RedirectStandardOutput = $true
-                    $pInfo.RedirectStandardError = $true
-                    $pInfo.RedirectStandardInput = $true
-                    $pInfo.UseShellExecute = $false
-                    $pInfo.CreateNoWindow = $true
-                    $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                    $pInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
-
-                    $p = [System.Diagnostics.Process]::Start($pInfo)
-                    $outTask = $p.StandardOutput.ReadToEndAsync()
-                    $errTask = $p.StandardError.ReadToEndAsync()
-                    try {
-                        $p.StandardInput.WriteLine("n")
-                        $p.StandardInput.Close()
-                    }
-                    catch {}
-
-                    if (-not $p.WaitForExit(60000)) {
+                    $firstCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 60000
+                    if ($firstCapture.TimedOut) {
                         Write-Output "LOG:Store CLI scan timed out after 60 seconds."
                         Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan timed out.")
-                        try { $p.Kill() } catch {}
-                        try { [void]$p.WaitForExit(2000) } catch {}
                         return
                     }
 
-                    $out = $outTask.GetAwaiter().GetResult()
-                    $err = $errTask.GetAwaiter().GetResult()
-                    $combined = "$out`n$err"
-
-                    if ($p.ExitCode -ne 0) {
-                        Write-Output "LOG:Store CLI scan exited with code $($p.ExitCode)."
-                        Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan exited with code $($p.ExitCode).")
-                        if (-not [string]::IsNullOrWhiteSpace($err)) {
-                            foreach ($errLine in ($err -split "`r?`n")) {
+                    $combined = "$($firstCapture.Output)`n$($firstCapture.Error)"
+                    if ($firstCapture.ExitCode -ne 0) {
+                        Write-Output "LOG:Store CLI scan exited with code $($firstCapture.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan exited with code $($firstCapture.ExitCode).")
+                        if (-not [string]::IsNullOrWhiteSpace($firstCapture.Error)) {
+                            foreach ($errLine in ($firstCapture.Error -split "`r?`n")) {
                                 if (-not [string]::IsNullOrWhiteSpace($errLine)) { Write-Output "LOG:Store CLI: $errLine" }
                             }
                         }
                     }
 
-                    $storeItems = @(ConvertFrom-StoreUpdatesOutput -OutputText $combined)
+                    $firstParse = ConvertFrom-StoreUpdatesOutput -OutputText $combined
+                    foreach ($skippedLine in @($firstParse.SkippedLines)) {
+                        Write-Output "LOG:Store CLI output line was not parsed as an update row: $skippedLine"
+                    }
+                    $storeItems = @($firstParse.Items)
+
+                    # The Store UI can populate asynchronously. If the first read
+                    # already found updates, read it once more and merge any rows
+                    # that appeared while the library was still loading.
+                    if ($storeItems.Count -gt 0) {
+                        Start-Sleep -Seconds 10
+                        $secondCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 60000
+                        $secondReadFailed = $false
+                        if ($secondCapture.TimedOut) {
+                            Write-Output "LOG:Store CLI second read timed out; the Store update scan is incomplete."
+                            Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI second read timed out.")
+                            $secondReadFailed = $true
+                        }
+                        elseif ($secondCapture.ExitCode -ne 0) {
+                            Write-Output "LOG:Store CLI second read exited with code $($secondCapture.ExitCode); the Store update scan is incomplete."
+                            Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI second read exited with code $($secondCapture.ExitCode).")
+                            if (-not [string]::IsNullOrWhiteSpace($secondCapture.Error)) {
+                                foreach ($errLine in ($secondCapture.Error -split "`r?`n")) {
+                                    if (-not [string]::IsNullOrWhiteSpace($errLine)) { Write-Output "LOG:Store CLI: $errLine" }
+                                }
+                            }
+                            $secondReadFailed = $true
+                        }
+                        else {
+                            $secondCombined = "$($secondCapture.Output)`n$($secondCapture.Error)"
+                            $secondParse = ConvertFrom-StoreUpdatesOutput -OutputText $secondCombined
+                            foreach ($skippedLine in @($secondParse.SkippedLines)) {
+                                Write-Output "LOG:Store CLI output line was not parsed as an update row: $skippedLine"
+                            }
+                            $storeItems = @(Merge-StoreUpdateItems -Items (@($storeItems) + @($secondParse.Items)))
+                            $combined = "$combined`n$secondCombined"
+                        }
+                        if ($secondReadFailed) {
+                            foreach ($storeItem in $storeItems) { $storeItem }
+                            return
+                        }
+                    }
+
                     if ($storeItems.Count -eq 0 -and $combined -match '(?i)(no updates|up to date)') {
                         Write-Output "LOG:No Microsoft Store updates found by Store CLI."
                     }
@@ -69196,6 +69432,7 @@ $btnWingetScan.Add_Click({
                 Write-Output "LOG:Scanning Npm..."
                 $localEntry = $null
                 $globalEntry = $null
+                $prefixEntry = $null
                 try {
                     # Local and global checks are independent read-only queries.
                     # Start both before waiting so the global query cannot add its
@@ -69251,9 +69488,30 @@ $btnWingetScan.Add_Click({
                             $pkgsG = $jsonG | ConvertFrom-Json
                             if ($globalResult.ExitCode -ne 0 -and $pkgsG.PSObject.Properties["error"] -and
                                 $pkgsG.error.PSObject.Properties["code"] -and $pkgsG.error.PSObject.Properties["summary"]) {
-                                $detail = Get-WmtProviderProcessFailureDetail -Result $globalResult
-                                Write-Output "LOG:Npm global scan failed: $detail"
-                                Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm global scan failed: $detail")
+                                $isMissingGlobalPrefix = $false
+                                if ([string]::Equals([string]$pkgsG.error.code, "ENOENT", [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    $prefixEntry = Start-WmtProviderCommand -Name "npm" -Arguments "config get prefix" -CaptureError
+                                    $prefixResult = Complete-WmtProviderProcess -Entry $prefixEntry -TimeoutMs 15000 -KillTree
+                                    if (-not $prefixResult.TimedOut -and [int]$prefixResult.ExitCode -eq 0) {
+                                        $globalPrefix = ""
+                                        foreach ($prefixLine in @(([string]$prefixResult.Out) -split "`r?`n")) {
+                                            $candidatePrefix = ([string]$prefixLine).Trim()
+                                            if (-not [string]::IsNullOrWhiteSpace($candidatePrefix)) {
+                                                $globalPrefix = $candidatePrefix
+                                                break
+                                            }
+                                        }
+                                        $isMissingGlobalPrefix = Test-WmtNpmMissingGlobalPrefixError -ErrorObject $pkgsG.error -GlobalPrefix $globalPrefix
+                                    }
+                                }
+                                if ($isMissingGlobalPrefix) {
+                                    Write-Output "LOG:Npm global prefix does not exist yet; treating the global set as empty."
+                                }
+                                else {
+                                    $detail = Get-WmtProviderProcessFailureDetail -Result $globalResult
+                                    Write-Output "LOG:Npm global scan failed: $detail"
+                                    Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm global scan failed: $detail")
+                                }
                             }
                             else {
                                 foreach ($k in $pkgsG.PSObject.Properties.Name) {
@@ -69282,7 +69540,7 @@ $btnWingetScan.Add_Click({
                     # Disposing a Process does not stop it. If a failure skipped
                     # one of the Complete calls, kill the still-running query
                     # before releasing its handle.
-                    foreach ($pendingEntry in @($localEntry, $globalEntry)) {
+                    foreach ($pendingEntry in @($localEntry, $globalEntry, $prefixEntry)) {
                         if (-not $pendingEntry -or -not $pendingEntry.Process) { continue }
                         try {
                             if (-not $pendingEntry.Process.HasExited) {
@@ -69574,7 +69832,19 @@ $btnWingetScan.Add_Click({
                 try {
                     if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
                         Write-Output "LOG:.NET SDK was not found."
-                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET SDK was not found.")
+                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Unavailable $true -Message ".NET SDK was not found.")
+                        return
+                    }
+
+                    $sdkResult = Invoke-DotnetToolCommand -Arguments "--list-sdks" -TimeoutMs 10000
+                    if ($sdkResult.TimedOut) {
+                        Write-Output "LOG:.NET SDK detection timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET SDK detection timed out.")
+                        return
+                    }
+                    if ([int]$sdkResult.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace([string]$sdkResult.Out)) {
+                        Write-Output "LOG:.NET SDK is not installed."
+                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Unavailable $true -Message ".NET SDK is not installed.")
                         return
                     }
 
@@ -73175,30 +73445,10 @@ Show-WmtBackgroundInstallNotification -Status Started -TotalCount $eligibleItems
 function ConvertTo-WmtUpdateAllActionItems {
 param([object[]]$Items)
 
-$storeCount = @($Items | Where-Object { ([string]$_.Source).ToLowerInvariant() -eq "msstore" }).Count
-if ($storeCount -eq 0) { return @($Items) }
-
-$result = New-Object System.Collections.Generic.List[object]
-$storeActionAdded = $false
-foreach ($item in $Items) {
-    if (([string]$item.Source).ToLowerInvariant() -eq "msstore") {
-        if (-not $storeActionAdded) {
-            $storeName = "Microsoft Store Updates"
-            if ($storeCount -gt 1) { $storeName = "Microsoft Store Updates ($storeCount listed)" }
-            [void]$result.Add([PSCustomObject]@{
-                    Source = "msstore"
-                    Name   = $storeName
-                    Id     = "__WMT_STORE_UPDATES_ALL__"
-                })
-            $storeActionAdded = $true
-        }
-        continue
-    }
-
-    [void]$result.Add($item)
-}
-
-return $result.ToArray()
+# Keep every listed package as its own action. Microsoft Store updates are
+# monitored by exact app title; collapsing them into one synthetic row makes
+# one unmatched title look like success for every Store package.
+return @($Items)
 }
 
 if ($btnWingetUpdateAll) {
