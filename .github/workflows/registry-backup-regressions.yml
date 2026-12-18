@@ -323,6 +323,82 @@ jobs:
               Assert-Equal 'HKEY_USERS\S-1-5-21-1-2-3-1001\Software\WMT' (Convert-WmtRegistryPathToRegExePath -Path 'HKEY_USERS\S-1-5-21-1-2-3-1001\Software\WMT') 'A full HKEY_USERS path was not retained for reg.exe.'
           }
 
+          function Test-RegistryAclHandleEnumeration {
+              $grantFunction = $ast.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $candidate.Name -eq 'Grant-WmtRegistryKeyFullControlNative'
+                  }, $true)
+              Assert-True ($null -ne $grantFunction) 'The native registry ACL grant function is missing.'
+              $aclAssignment = $grantFunction.Body.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $candidate.Left.Extent.Text -eq '$aclRights'
+                  }, $true)
+              $enumerationAssignment = $grantFunction.Body.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $candidate.Left.Extent.Text -eq '$enumerationRights'
+                  }, $true)
+              Assert-True ($null -ne $aclAssignment) 'The native registry ACL handle rights assignment is missing.'
+              Assert-True ($null -ne $enumerationAssignment) 'The separate post-grant enumeration rights assignment is missing.'
+              $productionAclRights = Invoke-Expression $aclAssignment.Right.Expression.Extent.Text
+              $productionEnumerationRights = Invoke-Expression $enumerationAssignment.Right.Expression.Extent.Text
+              $readDataRights = [System.Security.AccessControl.RegistryRights]::QueryValues -bor
+                  [System.Security.AccessControl.RegistryRights]::EnumerateSubKeys -bor
+                  [System.Security.AccessControl.RegistryRights]::Notify
+              Assert-True (($productionAclRights -band $readDataRights) -eq 0) 'The ACL-modification handle requests read access before the protected DACL is updated.'
+              Assert-True ($productionEnumerationRights -eq [System.Security.AccessControl.RegistryRights]::ReadKey) 'The post-grant enumeration handle does not have exactly the required read rights.'
+              $enumerationHandleAssignment = $grantFunction.Body.Find({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $candidate.Left.Extent.Text -eq '$enumerationKey' -and
+                      $candidate.Right.Extent.Text -match '\$enumerationRights\b'
+                  }, $true)
+              Assert-True ($null -ne $enumerationHandleAssignment) 'The child-enumeration handle is not opened with the post-grant read rights.'
+              $childEnumerationCalls = @($grantFunction.Body.FindAll({
+                          param($candidate)
+                          $candidate -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                          $candidate.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                          $candidate.Member.Value -eq 'GetSubKeyNames'
+                      }, $true))
+              Assert-True ($childEnumerationCalls.Count -eq 1) 'Could not isolate the native child-key enumeration call.'
+              Assert-True ($childEnumerationCalls[0].Expression.Extent.Text -eq '$enumerationKey') 'Child keys are still enumerated through the restricted ACL-modification handle.'
+
+              $subPath = "Software\WMT_AclHandleRegression_$([guid]::NewGuid().ToString('N'))"
+              $baseKey = $null
+              $createdKey = $null
+              $enumerationKey = $null
+              try {
+                  $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                      [Microsoft.Win32.RegistryHive]::CurrentUser,
+                      [Microsoft.Win32.RegistryView]::Default
+                  )
+                  $createdKey = $baseKey.CreateSubKey($subPath)
+                  $childKey = $createdKey.CreateSubKey('Child')
+                  $childKey.Close()
+                  $createdKey.Close()
+                  $createdKey = $null
+
+                  $enumerationKey = $baseKey.OpenSubKey(
+                      $subPath,
+                      [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                      $productionEnumerationRights
+                  )
+                  Assert-True ($null -ne $enumerationKey) 'The production post-grant rights could not open a writable test key.'
+                  $childNames = @($enumerationKey.GetSubKeyNames())
+                  Assert-True ($childNames -contains 'Child') 'The separate post-grant handle cannot enumerate child keys.'
+              }
+              finally {
+                  if ($enumerationKey) { $enumerationKey.Close() }
+                  if ($createdKey) { $createdKey.Close() }
+                  if ($baseKey) {
+                      try { $baseKey.DeleteSubKeyTree($subPath, $false) }
+                      finally { $baseKey.Close() }
+                  }
+              }
+          }
+
           function Test-ScopedHkcuDeletion {
               $suffix = [guid]::NewGuid().ToString('N')
               $name = "WMT_Scope_$suffix"
@@ -1893,6 +1969,7 @@ jobs:
 
           try {
               Test-HivePathNormalization
+              Test-RegistryAclHandleEnumeration
               Test-ScopedHkcuDeletion
               Test-DefaultValueDeletion
               Test-UpdateBackupOrdering

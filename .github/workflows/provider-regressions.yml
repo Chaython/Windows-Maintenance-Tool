@@ -3291,6 +3291,7 @@ jobs:
               $previousFailureIssues = $script:WingetActionFailureIssues
               $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
               $previousIssueKeys = $script:WingetActionIssueKeys
+              $previousPreflightErrorIssues = $script:WingetActionPreflightErrorIssues
               $previousSkipDetailText = $script:WmtUpdateSkipReasonDetailText
               $previousSkipStatusText = $script:WmtUpdateSkipReasonStatusText
               $previousSkipPackageText = $script:WmtUpdateSkipReasonPackageText
@@ -3345,6 +3346,7 @@ jobs:
                   $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
                   $script:WingetActionIssueKeys = @{}
+                  $script:WingetActionPreflightErrorIssues = [Collections.Generic.List[string]]::new()
                   $script:WmtUpdateSkipReasonDetailText = ''
                   $script:WmtUpdateSkipReasonStatusText = ''
                   $script:WmtUpdateSkipReasonPackageText = ''
@@ -3663,6 +3665,56 @@ jobs:
                   Assert (-not [bool]$retryScanPreserved) 'A later explicit scan consumed a stale failed-preparation preservation request.'
                   Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Collapsed) 'A later explicit scan retained the old pip dependency completion summary.'
 
+                  # A running-application inspection failure is not included in
+                  # WingetProgressFailed. It must nevertheless survive the real
+                  # verification scan when a sibling update succeeds.
+                  $preflightErrorMessage = 'Access is denied while inspecting running applications.'
+                  $preflightBlockedItem = [pscustomobject]@{
+                      Name = 'Blocked App'
+                      Id = 'blocked'
+                      Source = 'winget'
+                      WmtActionIndex = 1
+                  }
+                  $preflightDisplay = Get-WmtUpdatePreflightDisplayIssues `
+                      -BlockedItems @($preflightBlockedItem) `
+                      -Blockers @() `
+                      -ErrorMessage $preflightErrorMessage
+                  $preflightSkipText = [string]$preflightDisplay.SkipIssues[0]
+                  $preflightErrorText = [string]$preflightDisplay.ErrorIssues[0]
+                  $script:WingetActionItems = @(
+                      $preflightBlockedItem,
+                      [pscustomobject]@{ Name = 'Healthy App'; Id = 'healthy'; Source = 'npm'; WmtActionIndex = 2 }
+                  )
+                  $script:WingetActiveAction = 'Update'
+                  $script:WingetActionSkipIssues.Clear()
+                  $script:WingetActionSkipIssueKeys = @{}
+                  $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionIssueKeys = @{}
+                  $script:WingetActionPreflightErrorIssues.Clear()
+                  [void]$script:WingetActionPreflightErrorIssues.Add($preflightErrorText)
+                  Add-WmtUpdateCompletionIssue -IssueKey 'preflight-skip|1' -Message $preflightSkipText
+                  Add-WmtUpdateCompletionIssue -IssueKey "preflight-error|$preflightErrorText" -Message $preflightErrorText -Failure
+                  Clear-WmtUpdateLastResultUi
+                  Set-WmtUpdateErrorText -Text "Error: $preflightErrorText"
+                  $script:WingetActionJobs.Clear()
+                  $script:WingetProgressTotal = 2
+                  $script:WingetProgressDone = 2
+                  $script:WingetProgressSuccess = 1
+                  $script:WingetProgressSkipped = 1
+                  $script:WingetProgressFailed = 0
+                  $script:WingetPreflightSkippedCount = 1
+                  $script:WingetCompletedIndexes = @{ 1 = $true; 2 = $true }
+                  $script:WingetActionFinalized = $false
+                  $script:lblWingetStatus.Text = 'Update 2/2: Healthy App'
+                  & $onTickScriptBlock
+                  Assert ($scanClickState.ClickCount -eq 2) 'The mixed preflight-failure action did not request its automatic verification scan.'
+                  Assert ([bool]$scanClickState.TokenBeforeInitialize) 'The mixed preflight-failure action did not create the verification-scan preservation token.'
+                  Assert ([bool]$scanClickState.Preserved) 'The verification scan did not preserve the running-application inspection failure.'
+                  Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($preflightErrorMessage)) 'The verification scan erased the running-application inspection failure.'
+                  Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($preflightErrorMessage)) 'The preflight inspection failure leaked into the Package Updates progress row.'
+
                   # Complete a real failed action through the same poll callback.
                   # Provider failures are yellow-only and must never be copied
                   # into the neutral progress row as a skipped status.
@@ -3689,7 +3741,7 @@ jobs:
                   & $onTickScriptBlock
                   Assert ($script:lblWingetStatus.Text -notmatch [regex]::Escape($providerFailure)) 'The real action completion callback mixed a provider failure into the Package Updates progress row.'
                   Assert ($script:lblWingetLastResult.Text -match [regex]::Escape($providerFailure)) 'The real action completion callback hid the provider failure from the yellow error row.'
-                  Assert ($scanClickState.ClickCount -eq 1) 'The failed action incorrectly requested a verification scan.'
+                  Assert ($scanClickState.ClickCount -eq 2) 'The failed action incorrectly requested a verification scan.'
               }
               finally {
                   $script:lblWingetStatus = $previousStatusLabel
@@ -3706,6 +3758,7 @@ jobs:
                   $script:WingetActionFailureIssues = $previousFailureIssues
                   $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
                   $script:WingetActionIssueKeys = $previousIssueKeys
+                  $script:WingetActionPreflightErrorIssues = $previousPreflightErrorIssues
                   $script:WmtUpdateSkipReasonDetailText = $previousSkipDetailText
                   $script:WmtUpdateSkipReasonStatusText = $previousSkipStatusText
                   $script:WmtUpdateSkipReasonPackageText = $previousSkipPackageText

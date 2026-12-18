@@ -29644,11 +29644,14 @@ try {
     # Requesting either right together with TakeOwnership makes the open fail
     # before ownership can be taken, so split this into two phases: first open
     # with just WRITE_OWNER + READ_CONTROL, take ownership, then reopen with
-    # WRITE_DAC + READ_CONTROL to grant FullControl.
+    # WRITE_DAC + READ_CONTROL to grant FullControl. Enumerate through a separate
+    # READ_KEY handle after the grant: changing the DACL does not expand an
+    # existing handle, and requesting read access before the grant can fail.
     $ownerRights = [System.Security.AccessControl.RegistryRights]::TakeOwnership -bor `
         [System.Security.AccessControl.RegistryRights]::ReadPermissions
     $aclRights = [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor `
         [System.Security.AccessControl.RegistryRights]::ReadPermissions
+    $enumerationRights = [System.Security.AccessControl.RegistryRights]::ReadKey
 
     $stack = [System.Collections.Generic.Stack[string]]::new()
     $stack.Push(([string]$SubPath).TrimStart('\'))
@@ -29689,14 +29692,21 @@ try {
             }
             catch {}
 
+            $enumerationKey = $null
             try {
-                foreach ($childName in @($key.GetSubKeyNames())) {
-                    if (-not [string]::IsNullOrWhiteSpace($childName)) {
-                        $stack.Push("$current\$childName")
+                $enumerationKey = $root.OpenSubKey($current, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $enumerationRights)
+                if ($enumerationKey) {
+                    foreach ($childName in @($enumerationKey.GetSubKeyNames())) {
+                        if (-not [string]::IsNullOrWhiteSpace($childName)) {
+                            $stack.Push("$current\$childName")
+                        }
                     }
                 }
             }
             catch {}
+            finally {
+                if ($enumerationKey) { $enumerationKey.Close() }
+            }
         }
         catch {}
         finally {
@@ -63305,15 +63315,19 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                         $script:WmtAutoInstallSuppressNextScan = $true
                     }
                     # The verification scan normally clears the top result line.
-                    # Preserve completed failure and dependency-skip summaries so
-                    # the real error or incompatibility remains visible after a
+                    # Preserve completed failure, preflight-error, and dependency-skip
+                    # summaries so the real error or incompatibility remains visible after a
                     # later successful update triggers the verification scan.
                     $hasDependencySkipIssue = (
                         $script:WingetActionSkipIssues -and
                         $script:WingetActionSkipIssues.Count -gt 0
                     )
+                    $hasPreflightErrorIssue = (
+                        $script:WingetActionPreflightErrorIssues -and
+                        $script:WingetActionPreflightErrorIssues.Count -gt 0
+                    )
                     $script:WmtPreserveUpdateResultOnNextScan = (
-                        ([int]$script:WingetProgressFailed -gt 0 -or $hasDependencySkipIssue) -and
+                        ([int]$script:WingetProgressFailed -gt 0 -or $hasDependencySkipIssue -or $hasPreflightErrorIssue) -and
                         $lblWingetLastResult -and
                         -not [string]::IsNullOrWhiteSpace([string]$lblWingetLastResult.Text)
                     )
