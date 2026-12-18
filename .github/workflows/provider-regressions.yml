@@ -4677,6 +4677,32 @@ jobs:
                   }
               } finally { $d.Close() }
           }
+          Test-Case 'Cleanup preview creates typed rows in a compiled batch without losing metadata' {
+              $typeSource = $ast.Find({ param($n)
+                  $n -is [Management.Automation.Language.StringConstantExpressionAst] -and
+                  $n.Value -match 'public class WmtCleanupPreviewRow'
+              }, $true)
+              Assert ($null -ne $typeSource) 'The compiled cleanup preview row type is missing.'
+              Add-Type -TypeDefinition $typeSource.Value
+              $previewFunction = $ast.Find({ param($n)
+                  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                  $n.Name -eq 'Show-WmtCleanupPreviewWpf'
+              }, $true)
+              Assert ($previewFunction.Extent.Text -match '\[WmtCleanupPreviewRow\]::CreateRows\(\$PreviewList\)') 'The preview does not use the compiled batch row factory.'
+              $items = [Collections.Generic.List[pscustomobject]]::new()
+              $items.Add([pscustomobject]@{ RuleName='Temporary files'; EntryType='File'; FilePath='C:\Temp\small.tmp'; RawBytes=512; IsProtected=$false; ProtectionReason='' })
+              $items.Add([pscustomobject]@{ RuleName='Temporary files'; EntryType='File'; FilePath='C:\Temp\locked.tmp'; RawBytes=1024; IsProtected=$true; ProtectionReason='' })
+              $items.Add([pscustomobject]@{ RuleName='External command'; EntryType='action'; FilePath='example.exe /cleanup'; RawBytes=0; IsProtected=$false; ProtectionReason='External command' })
+              for ($i=0; $i -lt 10000; $i++) {
+                  $items.Add([pscustomobject]@{ RuleName='Temporary files'; EntryType='File'; FilePath="C:\Temp\file$i.tmp"; RawBytes=[long]$i*1048576; IsProtected=$false; ProtectionReason='' })
+              }
+              $rows = [WmtCleanupPreviewRow]::CreateRows($items)
+              Assert ($rows.Count -eq 10003 -and $rows[10002].RowId -eq 10002) 'The compiled preview factory dropped rows or changed their stable IDs.'
+              Assert ($rows[0].SizeText -eq '512 B' -and -not $rows[0].IsAction) 'An ordinary file row was not preserved.'
+              Assert ($rows[1].SizeText -eq '1.00 KB' -and $rows[1].Protection -eq 'Protected / in use' -and $rows[1].ProtectionReason -eq 'Protected / in use') 'Protected-file fallback text was not preserved.'
+              Assert ($rows[2].EntryType -eq 'Action' -and $rows[2].IsAction -and $rows[2].Protection -eq 'Not executed') 'An external action was reclassified as a deletable file.'
+              Assert ($rows[3].SizeText -eq '0 B' -and $rows[4].SizeText -eq '1.00 MB') 'Preview byte formatting changed.'
+          }
           Test-Case 'Cleanup preview fills wider and narrower windows while preserving manually resized columns' {
               $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-WmtCleanupPreviewWpf'},$true)
               $assignment=$fn.Body.Find({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '[xml]$cleanupPreviewXaml'},$true)

@@ -25,7 +25,7 @@ param(
 # ==========================================
 # 1. SETUP
 # ==========================================
-$AppVersion = "6.12"
+$AppVersion = "7.0"
 # The WinGet package that installs this EXE. It is used only to recognize
 # WMT's own update row, not as the primary update path.
 $script:WmtWingetPackageId = "Chaython.WindowsMaintenanceTool"
@@ -25746,6 +25746,7 @@ return $selectionState.Result
 # can bind and select without the PowerShell property-access penalty.
 if (-not ([System.Management.Automation.PSTypeName]'WmtCleanupPreviewRow').Type) {
 Add-Type -TypeDefinition @"
+using System;
 public class WmtCleanupPreviewRow
 {
     public int RowId { get; set; }
@@ -25758,6 +25759,73 @@ public class WmtCleanupPreviewRow
     public string SizeText { get; set; }
     public bool IsProtected { get; set; }
     public string ProtectionReason { get; set; }
+
+    public static System.Collections.Generic.List<WmtCleanupPreviewRow> CreateRows(System.Collections.IEnumerable items)
+    {
+        System.Collections.Generic.List<WmtCleanupPreviewRow> rows = new System.Collections.Generic.List<WmtCleanupPreviewRow>();
+        if (items == null) { return rows; }
+
+        int rowId = 0;
+        foreach (object item in items)
+        {
+            if (item == null) { continue; }
+            System.Management.Automation.PSObject ps = System.Management.Automation.PSObject.AsPSObject(item);
+            bool isProtected = GetBoolean(ps, "IsProtected");
+            string protectionReason = GetString(ps, "ProtectionReason");
+            if (isProtected && String.IsNullOrWhiteSpace(protectionReason)) { protectionReason = "Protected / in use"; }
+
+            long bytes = GetInt64(ps, "RawBytes");
+            bool isAction = String.Equals(GetString(ps, "EntryType"), "Action", StringComparison.OrdinalIgnoreCase);
+            rows.Add(new WmtCleanupPreviewRow
+            {
+                RowId = rowId,
+                RuleName = GetString(ps, "RuleName"),
+                EntryType = isAction ? "Action" : "File",
+                IsAction = isAction,
+                Protection = isAction ? "Not executed" : (isProtected ? protectionReason : String.Empty),
+                FilePath = GetString(ps, "FilePath"),
+                Size = bytes,
+                SizeText = FormatBytes(bytes),
+                IsProtected = isProtected,
+                ProtectionReason = protectionReason
+            });
+            rowId++;
+        }
+        return rows;
+    }
+
+    private static object GetValue(System.Management.Automation.PSObject ps, string name)
+    {
+        System.Management.Automation.PSPropertyInfo property = ps.Properties[name];
+        return property == null ? null : property.Value;
+    }
+
+    private static string GetString(System.Management.Automation.PSObject ps, string name)
+    {
+        try { return Convert.ToString(GetValue(ps, name), System.Globalization.CultureInfo.CurrentCulture) ?? String.Empty; }
+        catch { return String.Empty; }
+    }
+
+    private static bool GetBoolean(System.Management.Automation.PSObject ps, string name)
+    {
+        try { return Convert.ToBoolean(GetValue(ps, name), System.Globalization.CultureInfo.InvariantCulture); }
+        catch { return false; }
+    }
+
+    private static long GetInt64(System.Management.Automation.PSObject ps, string name)
+    {
+        try { return Convert.ToInt64(GetValue(ps, name), System.Globalization.CultureInfo.InvariantCulture); }
+        catch { return 0; }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        System.Globalization.CultureInfo culture = System.Globalization.CultureInfo.CurrentCulture;
+        if (bytes >= 1073741824L) { return ((double)bytes / 1073741824L).ToString("N2", culture) + " GB"; }
+        if (bytes >= 1048576L) { return ((double)bytes / 1048576L).ToString("N2", culture) + " MB"; }
+        if (bytes >= 1024L) { return ((double)bytes / 1024L).ToString("N2", culture) + " KB"; }
+        return bytes.ToString(culture) + " B";
+    }
 }
 "@
 }
@@ -25767,14 +25835,6 @@ param(
     [System.Collections.IEnumerable]$PreviewList,
     [string]$FinalTotalFormatted
 )
-
-$formatPreviewBytes = {
-    param([int64]$Bytes)
-    if ($Bytes -ge 1GB) { return "{0:N2} GB" -f ($Bytes / 1GB) }
-    if ($Bytes -ge 1MB) { return "{0:N2} MB" -f ($Bytes / 1MB) }
-    if ($Bytes -ge 1KB) { return "{0:N2} KB" -f ($Bytes / 1KB) }
-    return "$Bytes B"
-}.GetNewClosure()
 
 [xml]$cleanupPreviewXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -25822,33 +25882,10 @@ $btnCleanSelected = $previewWindow.FindName("btnCleanSelected")
 $btnCleanAll = $previewWindow.FindName("btnCleanAll")
 $btnClose = $previewWindow.FindName("btnClose")
 
-$allPreviewRows = [System.Collections.Generic.List[object]]::new()
-$rowId = 0
-foreach ($item in @($PreviewList)) {
-    $isProtected = $false
-    if ($item.PSObject.Properties["IsProtected"]) { $isProtected = [bool]$item.IsProtected }
-    $protectionReason = ""
-    if ($item.PSObject.Properties["ProtectionReason"]) { $protectionReason = [string]$item.ProtectionReason }
-    if ($isProtected -and [string]::IsNullOrWhiteSpace($protectionReason)) { $protectionReason = "Protected / in use" }
-
-    $bytes = [int64]0
-    try { $bytes = [int64]$item.RawBytes } catch {}
-    $entryType = if ([string]$item.EntryType -eq "Action") { "Action" } else { "File" }
-
-    [void]$allPreviewRows.Add([WmtCleanupPreviewRow]@{
-            RowId            = $rowId
-            RuleName         = [string]$item.RuleName
-            EntryType        = $entryType
-            IsAction         = ($entryType -eq "Action")
-            Protection       = if ($entryType -eq "Action") { "Not executed" } elseif ($isProtected) { $protectionReason } else { "" }
-            FilePath         = [string]$item.FilePath
-            Size             = $bytes
-            SizeText         = & $formatPreviewBytes $bytes
-            IsProtected      = $isProtected
-            ProtectionReason = $protectionReason
-        })
-    $rowId++
-}
+# Convert the complete result set in compiled code. The previous PowerShell loop
+# performed repeated PSObject lookups, scriptblock calls, and CLR conversions for
+# every file while the progress window was closed and the UI appeared stuck.
+$allPreviewRows = [WmtCleanupPreviewRow]::CreateRows($PreviewList)
 
 # The grid binds to a fresh ObservableCollection snapshot on every refresh so it
 # performs a single Reset instead of thousands of incremental inserts.
