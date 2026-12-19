@@ -59073,7 +59073,7 @@ exit $exitCode
 
             switch ($provider) {
                 "legendary" {
-                    $releaseApi = "https://api.github.com/repos/legendary-gl/legendary/releases/latest"
+                    $releaseApi = "https://api.github.com/repos/Chaython/legendary-Rust/releases/latest"
                     $preferredAsset = if ($isArm64) { "legendary_windows_arm64.exe" } else { "legendary_windows_x64.exe" }
                     $assetCandidates = @($preferredAsset, "legendary.exe")
                     $displayName = "Legendary"
@@ -65551,11 +65551,11 @@ composer --version
             $legendaryBody = @'
 $legendaryDir = '__WMT_LEGENDARY_DIR__'
 $legendaryExe = '__WMT_LEGENDARY_EXE__'
-$latestApi = "https://api.github.com/repos/legendary-gl/legendary/releases/latest"
+$latestApi = "https://api.github.com/repos/Chaython/legendary-Rust/releases/latest"
 $isArm64 = (($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64"))
 $legendaryAssetName = if ($isArm64) { "legendary_windows_arm64.exe" } else { "legendary_windows_x64.exe" }
 $legendaryAssetCandidates = @($legendaryAssetName, "legendary.exe")
-$fallbackUrl = "https://github.com/legendary-gl/legendary/releases/latest/download/$legendaryAssetName"
+$fallbackUrl = "https://github.com/Chaython/legendary-Rust/releases/latest/download/$legendaryAssetName"
 $headers = @{ "User-Agent" = "Windows-Maintenance-Tool" }
 
 try {
@@ -71366,7 +71366,7 @@ $btnWingetScan.Add_Click({
                 Name           = "Legendary CLI (portable provider)"
                 Id             = "__wmt_provider_legendary__"
                 ExePath        = $legendaryPortablePath
-                ReleaseApi     = "https://api.github.com/repos/legendary-gl/legendary/releases/latest"
+                ReleaseApi     = "https://api.github.com/repos/Chaython/legendary-Rust/releases/latest"
             }
         }
     }
