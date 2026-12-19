@@ -65650,32 +65650,129 @@ Write-Host "Legendary kept at:"
 Write-Host $legendaryExe
 & $legendaryExe --version
 
-if ($firstInstall) {
-Write-Host ""
-Write-Host "Starting Legendary Epic Games authentication..."
-Write-Host "Follow the browser and terminal prompts. You can close or cancel this step if you want to authenticate later."
-try {
-    & $legendaryExe auth
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Legendary auth exited with code $LASTEXITCODE. You can retry later with '$legendaryExe auth'."
+# --- Epic Games login check ------------------------------------------------
+# Legendary needs a saved Epic login (user.json with a refresh token) before
+# it can fetch the owned-game list or check for updates. Inspect the same
+# credential state WMT's GUI checks, then prompt to sign in when auth is
+# missing, expired, or corrupt.
+function Get-WmtProviderLegendaryAuthState([string]$ConfigRoot) {
+    $userPath = if ([string]::IsNullOrWhiteSpace($ConfigRoot)) { "" } else { Join-Path $ConfigRoot "user.json" }
+    if ([string]::IsNullOrWhiteSpace($userPath) -or -not (Test-Path -LiteralPath $userPath -PathType Leaf)) {
+        return [PSCustomObject]@{ State = "Missing"; Account = "" }
     }
-    else {
-        Write-Host ""
-        Write-Host "Enabling Epic Games Launcher sync and importing installed Epic games..."
-        "y" | & $legendaryExe egl-sync --enable-sync
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Legendary egl-sync exited with code $LASTEXITCODE. You can retry later with '$legendaryExe egl-sync --enable-sync'."
+    try {
+        $raw = [System.IO.File]::ReadAllText($userPath).Trim()
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return [PSCustomObject]@{ State = "Missing"; Account = "" }
         }
+        $user = $raw | ConvertFrom-Json -ErrorAction Stop
+        $refreshToken = ""
+        try { $refreshToken = ([string]$user.refresh_token).Trim() } catch {}
+        if ([string]::IsNullOrWhiteSpace($refreshToken)) {
+            return [PSCustomObject]@{ State = "Missing"; Account = "" }
+        }
+        $account = ""
+        try { $account = ([string]$user.displayName).Trim() } catch {}
+        $state = "Present"
+        $expiresAt = ""
+        try { $expiresAt = ([string]$user.expires_at).Trim() } catch {}
+        if (-not [string]::IsNullOrWhiteSpace($expiresAt)) {
+            $expires = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($expiresAt, [ref]$expires) -and $expires.ToUniversalTime() -le [DateTimeOffset]::UtcNow) {
+                $state = "Expired"
+            }
+        }
+        return [PSCustomObject]@{ State = $state; Account = $account }
+    }
+    catch {
+        return [PSCustomObject]@{ State = "Corrupt"; Account = "" }
     }
 }
-catch {
-    Write-Warning "Legendary auth could not be started: $($_.Exception.Message)"
-    Write-Host "You can retry later with '$legendaryExe auth'."
+
+$legendaryConfigRoot = ""
+try {
+    if (-not [string]::IsNullOrWhiteSpace($env:LEGENDARY_CONFIG_PATH)) { $legendaryConfigRoot = [string]$env:LEGENDARY_CONFIG_PATH }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) { $legendaryConfigRoot = Join-Path ([string]$env:XDG_CONFIG_HOME) "legendary" }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $legendaryConfigRoot = Join-Path ([string]$env:USERPROFILE) ".config\legendary" }
 }
+catch {}
+
+$authInfo = Get-WmtProviderLegendaryAuthState -ConfigRoot $legendaryConfigRoot
+if ($authInfo.State -eq "Present") {
+    if (-not [string]::IsNullOrWhiteSpace($authInfo.Account)) { Write-Host "Epic login detected for account '$($authInfo.Account)'." }
+    else { Write-Host "Epic login detected." }
+    Write-Host "Legendary can list your games and check for updates."
 }
 else {
-Write-Host "Legendary is ready. Run '$legendaryExe auth' from a terminal if Epic login has not been configured yet."
+    Write-Host ""
+    if ($authInfo.State -eq "Corrupt") { Write-Warning "Legendary's saved Epic credential file is unreadable or malformed." }
+    elseif ($authInfo.State -eq "Expired") { Write-Warning "Legendary's saved Epic session has expired." }
+    else { Write-Warning "Legendary does not have a saved Epic login yet." }
+    Write-Host "Epic login is required before Legendary can check your games or updates."
+    $authAnswer = Read-Host "Authenticate with Epic Games now? [Y/n]"
+    if ([string]::IsNullOrWhiteSpace($authAnswer) -or $authAnswer -match '^(y|yes)') {
+        try {
+            Write-Host ""
+            Write-Host "Starting Legendary Epic Games authentication..."
+            Write-Host "Follow the browser and terminal prompts. You can close or cancel this step if you want to authenticate later."
+            & $legendaryExe auth
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Legendary auth exited with code $LASTEXITCODE. You can retry later with '$legendaryExe auth'."
+            }
+            else {
+                $authInfo = Get-WmtProviderLegendaryAuthState -ConfigRoot $legendaryConfigRoot
+                if ($authInfo.State -eq "Present") {
+                    Write-Host ""
+                    Write-Host "Enabling Epic Games Launcher sync and importing installed Epic games..."
+                    "y" | & $legendaryExe egl-sync --enable-sync
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "Legendary egl-sync exited with code $LASTEXITCODE. You can retry later with '$legendaryExe egl-sync --enable-sync'."
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Warning "Legendary auth could not be started: $($_.Exception.Message)"
+            Write-Host "You can retry later with '$legendaryExe auth'."
+        }
+    }
+    else {
+        Write-Host "Skipped authentication. Run '$legendaryExe auth' from a terminal before checking games or updates."
+    }
 }
+
+# --- Legendary EOS overlay (in-game overlay for online features) --------------
+# Legendary can install its own EOS overlay (legendary eos-overlay install),
+# which provides Epic's in-game overlay used by some games' online features
+# when launching through Legendary. Declining it never blocks the install.
+Write-Host ""
+Write-Host "Legendary's EOS overlay provides Epic's in-game overlay for online features in games launched through Legendary."
+$overlayAnswer = Read-Host "Install Legendary's EOS overlay now? [y/N]"
+if ($overlayAnswer -match '^(y|yes)') {
+    try {
+        $overlayPath = Read-Host "Overlay install directory (leave blank for Legendary's default)"
+        if ($null -eq $overlayPath) { $overlayPath = "" }
+        $overlayPath = ([string]$overlayPath).Trim().Trim('"')
+        $overlayArgs = @('eos-overlay', 'install')
+        if (-not [string]::IsNullOrWhiteSpace($overlayPath)) {
+            $overlayArgs += @('--path', $overlayPath)
+            Write-Host "Installing the EOS overlay to: $overlayPath"
+        }
+        & $legendaryExe @overlayArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "legendary eos-overlay exited with code $LASTEXITCODE. You can retry later with '$legendaryExe eos-overlay install'."
+        }
+    }
+    catch {
+        Write-Warning "Legendary EOS overlay install failed: $($_.Exception.Message)"
+    }
+}
+else {
+    Write-Host "Skipped the Legendary EOS overlay. Some games' in-game overlay features may not work until it is installed."
+}
+
+Write-Host ""
+Write-Host "Legendary setup complete."
 '@
             $legendaryBody.Replace("__WMT_LEGENDARY_DIR__", $legendaryDirLiteral).Replace("__WMT_LEGENDARY_EXE__", $legendaryExeLiteral)
             break
@@ -66238,7 +66335,6 @@ $startProviderAction = {
                 else {
                     Write-GuiLog "[$($state.ProviderName)] $($state.Action) exited with code $($state.ExitCode)."
                 }
-                $state.CompletionLogged = $true
             }
 
             if (-not $state.RefreshCompleted) {
@@ -69364,6 +69460,13 @@ $btnWingetScan.Add_Click({
                         if ($line -notmatch '[\p{L}\p{Nd}]') { continue }
                         if ($line -match '(?i)^(checking|usage:|commands?:|options?:|examples?:)' -or $line -match '(?i)store cli') { continue }
                         if ($line -match '(?i)^(no updates|all apps are up to date|your apps are up to date)') { continue }
+                        # New Store CLI informational/confirmation lines are not
+                        # update rows; skip them silently instead of logging noise.
+                        if ($line -match '(?i)Updates available \(\d+ found\)') { continue }
+                        if ($line -match '(?i)^Store-managed update available') { continue }
+                        if ($line -match '(?i)^This Store app update can be installed immediately') { continue }
+                        if ($line -match '(?i)^Would you like to install the \d+ Store update') { continue }
+                        if ($line -match '(?i)^Failed to read input in non-interactive mode') { continue }
 
                         $cols = @()
                         if ($line.Contains($vertical)) {
@@ -69428,8 +69531,57 @@ $btnWingetScan.Add_Click({
                     return [PSCustomObject]@{ Items = @($items.ToArray()); SkippedLines = @($skippedLines.ToArray()) }
                 }
 
+                function ConvertFrom-StoreUpdatesJsonl {
+                    param([string]$OutputText)
+
+                    # Parses the new Store CLI's non-interactive JSON Lines output
+                    # ("store updates --format jsonl"). Each line is one JSON object:
+                    # type=item rows carry an update; type=completed rows are the run
+                    # summary. Unparseable lines are reported so genuine format
+                    # changes stay visible in the log.
+                    $items = New-Object System.Collections.Generic.List[object]
+                    $skippedLines = New-Object System.Collections.Generic.List[string]
+                    if ([string]::IsNullOrWhiteSpace($OutputText)) {
+                        return [PSCustomObject]@{ Items = @(); SkippedLines = @() }
+                    }
+
+                    foreach ($rawLine in ($OutputText -split "`r?`n")) {
+                        $line = ([string]$rawLine).Trim()
+                        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                        $obj = $null
+                        try { $obj = $line | ConvertFrom-Json -ErrorAction Stop }
+                        catch { [void]$skippedLines.Add($line); continue }
+                        if ($null -eq $obj) { continue }
+                        $objType = ""
+                        try { $objType = [string]$obj.type } catch {}
+                        if ($objType -ne "item") { continue }
+                        $data = $obj.data
+                        if ($null -eq $data) { continue }
+                        $status = ""
+                        try { $status = [string]$data.status } catch {}
+                        if ($status -and ($status -notmatch '(?i)update')) { continue }
+                        $n = ""
+                        try { $n = ([string]$data.displayName).Trim() } catch {}
+                        if ([string]::IsNullOrWhiteSpace($n)) {
+                            try { $n = ([string]$data.title).Trim() } catch {}
+                        }
+                        if ([string]::IsNullOrWhiteSpace($n)) { [void]$skippedLines.Add($line); continue }
+                        $i = ""
+                        try { $i = ([string]$data.storeId).Trim() } catch {}
+                        if ([string]::IsNullOrWhiteSpace($i)) {
+                            try { $i = ([string]$data.packageId).Trim() } catch {}
+                        }
+                        $v = "?"
+                        try { if (-not [string]::IsNullOrWhiteSpace([string]$data.version)) { $v = ([string]$data.version).Trim() } } catch {}
+                        if (Test-Ignored $n $i) { continue }
+                        [void]$items.Add([PSCustomObject]@{Source = "msstore"; Name = $n; Id = $i; Version = $v; Available = "Update available" })
+                    }
+
+                    return [PSCustomObject]@{ Items = @($items.ToArray()); SkippedLines = @($skippedLines.ToArray()) }
+                }
+
                 function Invoke-StoreCliUpdatesCapture {
-                    param([int]$TimeoutMs = 45000)
+                    param([int]$TimeoutMs = 45000, [string]$ArgumentsText = "updates --format jsonl")
 
                     $storeCommand = Get-Command "store" -ErrorAction Stop
                     $commandPath = ([string]$storeCommand.Source).Trim()
@@ -69440,11 +69592,11 @@ $btnWingetScan.Add_Click({
                     $commandExtension = [System.IO.Path]::GetExtension($commandPath)
                     if ($commandExtension -match '(?i)^\.(cmd|bat)$') {
                         $pInfo.FileName = $env:ComSpec
-                        $pInfo.Arguments = '/d /s /c ""{0}" updates"' -f $commandPath
+                        $pInfo.Arguments = '/d /s /c ""{0}" {1}"' -f $commandPath, $ArgumentsText
                     }
                     else {
                         $pInfo.FileName = $commandPath
-                        $pInfo.Arguments = "updates"
+                        $pInfo.Arguments = $ArgumentsText
                     }
                     $pInfo.RedirectStandardOutput = $true
                     $pInfo.RedirectStandardError = $true
@@ -69517,6 +69669,20 @@ $btnWingetScan.Add_Click({
                     }
 
                     $combined = "$($firstCapture.Output)`n$($firstCapture.Error)"
+                    # The new Store CLI supports non-interactive JSON Lines output,
+                    # which avoids its styled table and install-confirmation prompt.
+                    # Older builds ignore/reject --format jsonl; detect that and
+                    # fall back to the table output plus its parser.
+                    $useJsonl = ($combined -match '"schemaVersion"') -and ($combined -match '(?m)^\s*\{')
+                    if (-not $useJsonl) {
+                        $firstCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 45000 -ArgumentsText "updates"
+                        $combined = "$($firstCapture.Output)`n$($firstCapture.Error)"
+                        if ($firstCapture.TimedOut) {
+                            Write-Output "LOG:Store CLI scan timed out after 45 seconds."
+                            Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan timed out.")
+                            return
+                        }
+                    }
                     if ($firstCapture.ExitCode -ne 0) {
                         Write-Output "LOG:Store CLI scan exited with code $($firstCapture.ExitCode)."
                         Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan exited with code $($firstCapture.ExitCode).")
@@ -69527,7 +69693,7 @@ $btnWingetScan.Add_Click({
                         }
                     }
 
-                    $firstParse = ConvertFrom-StoreUpdatesOutput -OutputText $combined
+                    $firstParse = if ($useJsonl) { ConvertFrom-StoreUpdatesJsonl -OutputText $combined } else { ConvertFrom-StoreUpdatesOutput -OutputText $combined }
                     foreach ($skippedLine in @($firstParse.SkippedLines)) {
                         Write-Output "LOG:Store CLI output line was not parsed as an update row: $skippedLine"
                     }
@@ -69538,7 +69704,8 @@ $btnWingetScan.Add_Click({
                     # that appeared while the library was still loading.
                     if ($storeItems.Count -gt 0) {
                         Start-Sleep -Seconds 5
-                        $secondCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 45000
+                        $secondCaptureArgs = if ($useJsonl) { "updates --format jsonl" } else { "updates" }
+                        $secondCapture = Invoke-StoreCliUpdatesCapture -TimeoutMs 45000 -ArgumentsText $secondCaptureArgs
                         $secondReadFailed = $false
                         if ($secondCapture.TimedOut) {
                             Write-Output "LOG:Store CLI second read timed out; the Store update scan is incomplete."
@@ -69557,7 +69724,7 @@ $btnWingetScan.Add_Click({
                         }
                         else {
                             $secondCombined = "$($secondCapture.Output)`n$($secondCapture.Error)"
-                            $secondParse = ConvertFrom-StoreUpdatesOutput -OutputText $secondCombined
+                            $secondParse = if ($useJsonl) { ConvertFrom-StoreUpdatesJsonl -OutputText $secondCombined } else { ConvertFrom-StoreUpdatesOutput -OutputText $secondCombined }
                             foreach ($skippedLine in @($secondParse.SkippedLines)) {
                                 Write-Output "LOG:Store CLI output line was not parsed as an update row: $skippedLine"
                             }
@@ -69570,7 +69737,7 @@ $btnWingetScan.Add_Click({
                         }
                     }
 
-                    if ($storeItems.Count -eq 0 -and $combined -match '(?i)(no updates|up to date)') {
+                    if ($storeItems.Count -eq 0 -and ($combined -match '(?i)(no updates|up to date)' -or ($useJsonl -and $combined -match '"count":\s*0'))) {
                         Write-Output "LOG:No Microsoft Store updates found by Store CLI."
                     }
                     foreach ($storeItem in $storeItems) { $storeItem }
@@ -71048,12 +71215,25 @@ $btnWingetScan.Add_Click({
                             $epicVersion = Get-WmtLegendaryEgsInstalledVersion -AppName $appName -EglGuid $eglGuid -InstallPath $installPath -AllowDirectoryMatch:$allowDirectoryMatch -State $epicState
                             if ($epicVersion.Found) {
                                 $availableComparison = Compare-WmtEpicVersion -Left $epicVersion.Version -Right $availableVersion
-                                if ($availableComparison -eq 0 -or $availableComparison -eq 1) {
-                                    Write-Output "LOG:'$title' is already at $($epicVersion.Version) in the Epic Games Store; ignoring the stale Legendary update flag."
+                                if ($availableComparison -eq 1) {
+                                    # The Epic Games Store is ahead of the newest build
+                                    # Legendary offers; updating through Legendary would
+                                    # downgrade the game, so keep the stale flag hidden.
+                                    Write-Output "LOG:'$title' is ahead of Legendary's newest build in the Epic Games Store ($($epicVersion.Version)); ignoring the stale Legendary update flag."
                                     continue
                                 }
-                                $installedComparison = Compare-WmtEpicVersion -Left $epicVersion.Version -Right $installedVersion
-                                if ($installedComparison -eq 1) { $installedVersion = $epicVersion.Version }
+                                if ($availableComparison -eq 0) {
+                                    # EGS already installed the exact build Legendary
+                                    # reports as available, so only Legendary's install
+                                    # record is stale. Keep the row so Legendary can
+                                    # verify the install and refresh its record (its
+                                    # updater skips files that are already present).
+                                    Write-Output "LOG:'$title' is already at $($epicVersion.Version) in the Epic Games Store; Legendary's record is stale - keeping the update row so Legendary can verify/refresh it."
+                                }
+                                else {
+                                    $installedComparison = Compare-WmtEpicVersion -Left $epicVersion.Version -Right $installedVersion
+                                    if ($installedComparison -eq 1) { $installedVersion = $epicVersion.Version }
+                                }
                             }
                         }
 
