@@ -77858,7 +77858,7 @@ function Get-WmtCatalogSearchRows {
     param(
         [string]$HardwareId,
         [string]$UserAgent,
-        [int]$TimeoutSec = 45
+        [int]$TimeoutSec = 20
     )
     $url = 'https://www.catalog.update.microsoft.com/Search.aspx?q=' + [uri]::EscapeDataString([string]$HardwareId)
     try {
@@ -77984,38 +77984,86 @@ $devicesBody
 }
 "@
     $workerTemplate = @'
+param($stopFlagPath, $progressPath, $cachePath)
 __WMT_DRIVER_UPDATE_FUNCTIONS__
 $deadline = (Get-Date).AddMinutes(8)
 $userAgent = Get-WmtDriverUpdateScanUserAgent
-$result = [PSCustomObject]@{ Success = $true; Rows = [System.Collections.Generic.List[object]]::new(); DeviceCount = 0; CatalogQueries = 0; Errors = [System.Collections.Generic.List[string]]::new(); WuCount = -1 }
+$done = 0
+$total = 0
+$result = [PSCustomObject]@{ Success = $true; Rows = [System.Collections.Generic.List[object]]::new(); DeviceCount = 0; CatalogQueries = 0; Errors = [System.Collections.Generic.List[string]]::new(); WuCount = -1; Finished = $false; StoppedEarly = $false }
+
+function Write-WmtDriverUpdateScanState {
+    param($ScanResult, [string]$Phase, [string]$Current, [int]$Done, [int]$Total, [string]$StopFlag, [string]$ProgPath, [string]$CachePath)
+    # Rewrites the progress file (the dialog polls it) and the persistent cache
+    # file after every device, so a slow scan stays visible and a crash or
+    # cancellation still leaves partial results on disk.
+    try {
+        $rowsArr = @($ScanResult.Rows)
+        $payload = [PSCustomObject]@{
+            UpdatedAt = (Get-Date).ToString('o')
+            Phase = $Phase
+            Current = $Current
+            Done = $Done
+            Total = $Total
+            Finished = [bool]$ScanResult.Finished
+            StoppedEarly = [bool]$ScanResult.StoppedEarly
+            DeviceCount = [int]$ScanResult.DeviceCount
+            CatalogQueries = [int]$ScanResult.CatalogQueries
+            WuCount = [int]$ScanResult.WuCount
+            Errors = @($ScanResult.Errors)
+            Rows = $rowsArr
+        }
+        $json = $payload | ConvertTo-Json -Depth 5
+        if ($ProgPath) { [System.IO.File]::WriteAllText($ProgPath, $json, (New-Object System.Text.UTF8Encoding $true)) }
+        if ($CachePath) {
+            $cacheObj = [PSCustomObject]@{ Time = (Get-Date).ToString('o'); DeviceCount = [int]$ScanResult.DeviceCount; Rows = $rowsArr }
+            [System.IO.File]::WriteAllText($CachePath, ($cacheObj | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding $true))
+        }
+    } catch {}
+}
+
 try {
+    Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Enumerating' -Current '' -Done 0 -Total 0 -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
     $devices = @(Get-WmtDriverUpdateScanDevices)
     $result.DeviceCount = $devices.Count
-    $hwCache = @{}
+    $total = $devices.Count
+    # Pre-register skeleton rows so the dialog can render live progress.
+    $rowsByDeviceId = @{}
     foreach ($dev in $devices) {
         $row = [PSCustomObject]@{
+            DeviceId = [string]$dev.DeviceId
             Device = [string]$dev.Device
             Provider = [string]$dev.Provider
             CurrentVersion = [string]$dev.CurrentVersion
             CurrentDate = [string]$dev.CurrentDate
             LatestVersion = ''
             LatestDate = ''
-            Status = 'Not checked'
+            Status = 'Checking...'
             Source = 'Microsoft Update Catalog'
             HardwareId = [string]$dev.HardwareId
             UpdateGuid = ''
         }
+        [void]$result.Rows.Add($row)
+        $rowsByDeviceId[[string]$dev.DeviceId] = $row
+    }
+    Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Catalog' -Current '' -Done 0 -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
+    $hwCache = @{}
+    foreach ($dev in $devices) {
+        if ($stopFlagPath -and (Test-Path -LiteralPath $stopFlagPath)) { $result.StoppedEarly = $true; break }
+        $row = $rowsByDeviceId[[string]$dev.DeviceId]
         $hw = [string]$dev.HardwareId
         if ([string]::IsNullOrWhiteSpace($hw)) {
             $row.Status = 'No hardware ID'
-            [void]$result.Rows.Add($row)
+            $done = $done + 1
+            Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Catalog' -Current ([string]$dev.Device) -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
             continue
         }
         if ($hw -match '^(?i)(ROOT|SWD)\\') {
             # Root-enumerated virtual devices have no stable vendor hardware ID;
             # catalog searches for them match unrelated entries.
             $row.Status = 'Skipped (virtual device)'
-            [void]$result.Rows.Add($row)
+            $done = $done + 1
+            Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Catalog' -Current ([string]$dev.Device) -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
             continue
         }
         if (-not $hwCache.ContainsKey($hw)) {
@@ -78027,7 +78075,8 @@ try {
                 $fetched = $null
                 $fetchError = $null
                 $throttled = $false
-                foreach ($attempt in 1..3) {
+                foreach ($attempt in 1..2) {
+                    if ($stopFlagPath -and (Test-Path -LiteralPath $stopFlagPath)) { break }
                     try {
                         $response = Get-WmtCatalogSearchRows -HardwareId $hw -UserAgent $userAgent
                         $fetchError = $null
@@ -78039,13 +78088,20 @@ try {
                         # No results table means a throttle or interstitial page.
                         $throttled = $true
                         $fetched = $null
-                        if ($attempt -lt 3) { Start-Sleep -Milliseconds (1500 * $attempt) }
+                        if ($attempt -eq 1) { Start-Sleep -Milliseconds 1000 }
                     }
                     catch {
                         $fetchError = $_.Exception.Message
                         $fetched = $null
-                        if ($attempt -lt 3) { Start-Sleep -Milliseconds (2000 * $attempt) }
+                        if ($attempt -eq 1) { Start-Sleep -Milliseconds 1500 }
                     }
+                }
+                if ($stopFlagPath -and (Test-Path -LiteralPath $stopFlagPath)) {
+                    $result.StoppedEarly = $true
+                    $row.Status = 'Not checked (cancelled)'
+                    $done = $done + 1
+                    Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Catalog' -Current ([string]$dev.Device) -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
+                    break
                 }
                 if ($null -ne $fetchError -and $null -eq $fetched) {
                     $hwCache[$hw] = [PSCustomObject]@{ Error = [string]$fetchError }
@@ -78056,7 +78112,7 @@ try {
                 else {
                     $hwCache[$hw] = $fetched
                 }
-                Start-Sleep -Milliseconds 1500
+                Start-Sleep -Milliseconds 1200
             }
         }
         $cached = $hwCache[$hw]
@@ -78093,43 +78149,52 @@ try {
                 $row.Status = 'Not in catalog'
             }
         }
-        [void]$result.Rows.Add($row)
+        $done = $done + 1
+        Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Catalog' -Current ([string]$dev.Device) -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
     }
     # Secondary source: driver updates Windows Update itself offers.
-    try {
-        $session = New-Object -ComObject Microsoft.Update.Session
-        $searcher = $session.CreateUpdateSearcher()
-        try { $searcher.Online = $true } catch {}
-        $wu = $searcher.Search("IsInstalled=0 and Type='Driver'")
-        $wuCount = 0
-        foreach ($u in @($wu.Updates)) {
-            $wuCount = $wuCount + 1
-            $wuTitle = ''
-            try { $wuTitle = [string]$u.Title } catch {}
-            $wuMfg = ''
-            try { $wuMfg = [string]$u.DriverManufacturer } catch {}
-            [void]$result.Rows.Add([PSCustomObject]@{
-                Device = $wuTitle
-                Provider = $wuMfg
-                CurrentVersion = ''
-                CurrentDate = ''
-                LatestVersion = ''
-                LatestDate = ''
-                Status = 'Update available'
-                Source = 'Windows Update'
-                HardwareId = ''
-                UpdateGuid = ''
-            })
+    if (-not $result.StoppedEarly -and (Get-Date) -le $deadline) {
+        Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'WindowsUpdate' -Current '' -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
+        try {
+            $session = New-Object -ComObject Microsoft.Update.Session
+            $searcher = $session.CreateUpdateSearcher()
+            try { $searcher.Online = $true } catch {}
+            $wu = $searcher.Search("IsInstalled=0 and Type='Driver'")
+            $wuCount = 0
+            foreach ($u in @($wu.Updates)) {
+                $wuCount = $wuCount + 1
+                $wuTitle = ''
+                try { $wuTitle = [string]$u.Title } catch {}
+                $wuMfg = ''
+                try { $wuMfg = [string]$u.DriverManufacturer } catch {}
+                [void]$result.Rows.Add([PSCustomObject]@{
+                    DeviceId = ''
+                    Device = $wuTitle
+                    Provider = $wuMfg
+                    CurrentVersion = ''
+                    CurrentDate = ''
+                    LatestVersion = ''
+                    LatestDate = ''
+                    Status = 'Update available'
+                    Source = 'Windows Update'
+                    HardwareId = ''
+                    UpdateGuid = ''
+                })
+            }
+            $result.WuCount = $wuCount
         }
-        $result.WuCount = $wuCount
-    }
-    catch {
-        [void]$result.Errors.Add('Windows Update driver search failed: ' + $_.Exception.Message)
+        catch {
+            [void]$result.Errors.Add('Windows Update driver search failed: ' + $_.Exception.Message)
+        }
     }
 }
 catch {
     $result.Success = $false
     [void]$result.Errors.Add($_.Exception.Message)
+}
+finally {
+    $result.Finished = $true
+    Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Done' -Current '' -Done $result.DeviceCount -Total $result.DeviceCount -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
 }
 $result.Rows = @($result.Rows)
 $result.Errors = @($result.Errors)
@@ -78139,10 +78204,42 @@ $result
 }
 
 function Start-DriverUpdateScan {
-    param([scriptblock]$OnComplete, [scriptblock]$OnError)
+    param(
+        [scriptblock]$OnComplete,
+        [scriptblock]$OnError,
+        [string]$ProgressPath,
+        [string]$StopFlagPath,
+        [string]$CachePath
+    )
     $workerText = Get-WmtDriverUpdateScanWorkerScript
     $workerScript = [scriptblock]::Create($workerText)
-    return Invoke-WmtUiBackgroundCommand -Name "DriverUpdateScan" -Msg "Scanning installed drivers against the Microsoft Update Catalog..." -Sb $workerScript -OnComplete $OnComplete -OnError $OnError -SuppressResultLog -Quiet -TimeoutMs 900000
+    return Invoke-WmtUiBackgroundCommand -Name "DriverUpdateScan" -Msg "Scanning installed drivers against the Microsoft Update Catalog..." -Sb $workerScript -ArgumentList $StopFlagPath, $ProgressPath, $CachePath -OnComplete $OnComplete -OnError $OnError -SuppressResultLog -Quiet -TimeoutMs 780000
+}
+
+function Get-WmtDriverUpdateScanCachePath {
+    $dataPath = ""
+    try { $dataPath = [string](Get-DataPath) } catch { $dataPath = "" }
+    if ([string]::IsNullOrWhiteSpace($dataPath)) {
+        $dataPath = Join-Path $env:LOCALAPPDATA "WindowsMaintenanceTool"
+    }
+    try { if (-not (Test-Path -LiteralPath $dataPath)) { New-Item -ItemType Directory -Path $dataPath -Force | Out-Null } } catch {}
+    return (Join-Path $dataPath "driver-update-scan.json")
+}
+
+function Get-WmtDriverUpdateScanDiskCache {
+    # Loads the scan saved by this or a previous WMT session. Unresolved
+    # 'Checking...' rows are dropped so a stale cache never shows phantom work.
+    try {
+        $path = Get-WmtDriverUpdateScanCachePath
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+        $obj = ([System.IO.File]::ReadAllText($path)) | ConvertFrom-Json
+        if (-not $obj -or -not $obj.Rows) { return $null }
+        $rows = @($obj.Rows | Where-Object { $_ -and ([string]$_.Status -ne "Checking...") -and ([string]$_.Status -ne "Not checked") })
+        if ($rows.Count -eq 0) { return $null }
+        $time = $null
+        try { $time = [datetime]$obj.Time } catch { $time = $null }
+        return [PSCustomObject]@{ Time = $time; Rows = $rows; DeviceCount = [int]$obj.DeviceCount }
+    } catch { return $null }
 }
 
 function Show-DriverUpdateScannerDialog {
@@ -78174,10 +78271,12 @@ $content = @'
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <TextBlock Name="lblDrvUpdStatus" Grid.Column="0" Text="Ready" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource Accent}" Margin="0,0,16,0"/>
-            <Button Name="btnDrvUpdOpen" Grid.Column="1" Content="Open Catalog Page" MinWidth="150" Margin="0,0,8,0" IsEnabled="False" ToolTip="Open the Microsoft Update Catalog page for the selected driver's hardware ID"/>
-            <Button Name="btnDrvUpdClose" Grid.Column="2" Content="Close" Width="90" IsCancel="True"/>
+            <Button Name="btnDrvUpdCancel" Grid.Column="1" Content="Cancel" MinWidth="90" Margin="0,0,8,0" Visibility="Collapsed" ToolTip="Stop the scan after the current driver check; partial results are kept"/>
+            <Button Name="btnDrvUpdOpen" Grid.Column="2" Content="Open Catalog Page" MinWidth="150" Margin="0,0,8,0" IsEnabled="False" ToolTip="Open the Microsoft Update Catalog page for the selected driver's hardware ID"/>
+            <Button Name="btnDrvUpdClose" Grid.Column="3" Content="Close" Width="90" IsCancel="True"/>
         </Grid>
     </Border>
 </Grid>
@@ -78188,6 +78287,7 @@ $txtSearch = $dialog.FindName("txtDrvUpdSearch")
 $chkOutdated = $dialog.FindName("chkDrvUpdOutdatedOnly")
 $btnRescan = $dialog.FindName("btnDrvUpdRescan")
 $btnOpen = $dialog.FindName("btnDrvUpdOpen")
+$btnCancel = $dialog.FindName("btnDrvUpdCancel")
 $btnClose = $dialog.FindName("btnDrvUpdClose")
 $dg = $dialog.FindName("dgDrvUpd")
 $lblStatus = $dialog.FindName("lblDrvUpdStatus")
@@ -78252,22 +78352,79 @@ $startScan = {
     $dialogRef = $dialog
     $lblStatusRef = $lblStatus
     $btnRescanRef = $btnRescan
+    $btnCancelRef = $btnCancel
     $refreshRef = $refresh
     $stateRef = $state
     $itemsRef = $items
     $setMainButtonRef = $setMainButtonLabel
+
+    # Stop any progress timer left over from a previous scan.
+    if ($script:DriverUpdateScanTimer) { try { $script:DriverUpdateScanTimer.Stop() } catch {} $script:DriverUpdateScanTimer = $null }
+    $script:DriverUpdateScanLastStamp = ""
+
+    $scanId = [guid]::NewGuid().ToString("N")
+    $script:DriverUpdateScanProgressPath = Join-Path $env:TEMP ("WMT_DrvUpdScan_" + $scanId + ".json")
+    $script:DriverUpdateScanStopFlagPath = Join-Path $env:TEMP ("WMT_DrvUpdScan_" + $scanId + "_stop")
+    try { if (Test-Path -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath)) { Remove-Item -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath) -Force } } catch {}
+    $cachePath = ""
+    try { $cachePath = [string](Get-WmtDriverUpdateScanCachePath) } catch { $cachePath = "" }
+
     $state.Rows = @()
     $itemsRef.Clear()
-    $lblStatusRef.Text = "Scanning installed drivers against the Microsoft Update Catalog..."
+    $lblStatusRef.Text = "Starting scan..."
     $btnRescanRef.IsEnabled = $false
+    if ($btnCancelRef) { $btnCancelRef.Visibility = "Visible"; $btnCancelRef.IsEnabled = $true }
 
-    $complete = {
-        param($results)
+    # Live progress: the worker rewrites the progress file after every device and
+    # this timer repolls it, so the dialog never looks frozen during a slow scan.
+    $progressPathRef = [string]$script:DriverUpdateScanProgressPath
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(500)
+    $timer.Add_Tick({
+        try {
+            if (-not $dialogRef.IsLoaded) {
+                try { $timer.Stop() } catch {}
+                if ($script:DriverUpdateScanTimer -eq $timer) { $script:DriverUpdateScanTimer = $null }
+                return
+            }
+            if (-not $progressPathRef -or -not (Test-Path -LiteralPath $progressPathRef)) { return }
+            $json = [System.IO.File]::ReadAllText($progressPathRef)
+            if ([string]::IsNullOrWhiteSpace($json)) { return }
+            $payload = $json | ConvertFrom-Json
+            if (-not $payload) { return }
+            $stamp = [string]$payload.UpdatedAt
+            if ($stamp -and $stamp -eq [string]$script:DriverUpdateScanLastStamp) { return }
+            $script:DriverUpdateScanLastStamp = $stamp
+            if (@($payload.Rows).Count -gt 0) {
+                $stateRef.Rows = @($payload.Rows)
+                & $refreshRef
+            }
+            $phase = [string]$payload.Phase
+            if ($phase -eq "Enumerating") { $lblStatusRef.Text = "Enumerating installed drivers..." }
+            elseif ($phase -eq "WindowsUpdate") { $lblStatusRef.Text = "Checking Windows Update for driver updates..." }
+            elseif ($phase -eq "Done") { }
+            else { $lblStatusRef.Text = "Checking $([int]$payload.Done)/$([int]$payload.Total) devices - $([string]$payload.Current)" }
+        } catch {}
+    }.GetNewClosure())
+    $timer.Start()
+    $script:DriverUpdateScanTimer = $timer
+
+    $finishScan = {
+        param($payload, $errorMsg)
+        try { if ($script:DriverUpdateScanTimer) { $script:DriverUpdateScanTimer.Stop() } } catch {}
+        $script:DriverUpdateScanTimer = $null
+        $script:DriverUpdateScanLastStamp = ""
+        try { if ($script:DriverUpdateScanProgressPath -and (Test-Path -LiteralPath ([string]$script:DriverUpdateScanProgressPath))) { Remove-Item -LiteralPath ([string]$script:DriverUpdateScanProgressPath) -Force } } catch {}
+        try { if ($script:DriverUpdateScanStopFlagPath -and (Test-Path -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath))) { Remove-Item -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath) -Force } } catch {}
+        $script:DriverUpdateScanProgressPath = $null
+        $script:DriverUpdateScanStopFlagPath = $null
         $btnRescanRef.IsEnabled = $true
+        if ($btnCancelRef) { $btnCancelRef.Visibility = "Collapsed" }
         if (-not $dialogRef.IsLoaded) { return }
-        $payload = $null
-        foreach ($r in @($results)) {
-            if ($r -and $r.PSObject.Properties["Rows"]) { $payload = $r; break }
+        if ($errorMsg) {
+            $lblStatusRef.Text = "Scan failed: $errorMsg"
+            Write-GuiLog "[DriverUpdates] Scan failed: $errorMsg"
+            return
         }
         if (-not $payload -or -not $payload.Success) {
             $errText = "Unknown error"
@@ -78281,32 +78438,49 @@ $startScan = {
         & $refreshRef
         $outdated = @($payload.Rows | Where-Object { $_ -and [string]$_.Status -eq "Update available" }).Count
         $when = (Get-Date).ToString("HH:mm")
-        $suffix = " - scanned at $when"
-        if (@($payload.Errors).Count -gt 0) { $suffix += " ($(@($payload.Errors).Count) warning(s))" }
-        $lblStatusRef.Text = $lblStatusRef.Text + $suffix
+        if ([bool]$payload.StoppedEarly) {
+            $lblStatusRef.Text = $lblStatusRef.Text + " - cancelled at $when (partial results kept)"
+        }
+        else {
+            $suffix = " - scanned at $when"
+            if (@($payload.Errors).Count -gt 0) { $suffix += " ($(@($payload.Errors).Count) warning(s))" }
+            $lblStatusRef.Text = $lblStatusRef.Text + $suffix
+        }
         & $setMainButtonRef @($payload.Rows)
-        Write-GuiLog "[DriverUpdates] Scan complete: $($payload.DeviceCount) device(s), $($payload.CatalogQueries) catalog queries, $outdated outdated, Windows Update driver offers: $($payload.WuCount)"
+        Write-GuiLog "[DriverUpdates] Scan complete: $($payload.DeviceCount) device(s), $($payload.CatalogQueries) catalog queries, $outdated outdated, Windows Update driver offers: $($payload.WuCount), stoppedEarly=$([bool]$payload.StoppedEarly)"
+    }.GetNewClosure()
+
+    $complete = {
+        param($results)
+        $payload = $null
+        foreach ($r in @($results)) {
+            if ($r -and $r.PSObject.Properties["Rows"]) { $payload = $r; break }
+        }
+        & $finishScan $payload $null
     }.GetNewClosure()
 
     $failed = {
         param($errorRecord)
-        $btnRescanRef.IsEnabled = $true
-        if (-not $dialogRef.IsLoaded) { return }
         $msg = if ($errorRecord -and $errorRecord.Exception) { [string]$errorRecord.Exception.Message } else { [string]$errorRecord }
-        $lblStatusRef.Text = "Scan failed: $msg"
-        Write-GuiLog "[DriverUpdates] Scan failed: $msg"
+        & $finishScan $null $msg
     }.GetNewClosure()
 
     try {
-        $handle = Start-DriverUpdateScan -OnComplete $complete -OnError $failed
+        $handle = Start-DriverUpdateScan -OnComplete $complete -OnError $failed -ProgressPath ([string]$script:DriverUpdateScanProgressPath) -StopFlagPath ([string]$script:DriverUpdateScanStopFlagPath) -CachePath ([string]$cachePath)
         if (-not $handle) {
+            try { if ($script:DriverUpdateScanTimer) { $script:DriverUpdateScanTimer.Stop() } } catch {}
+            $script:DriverUpdateScanTimer = $null
             $lblStatusRef.Text = "A driver update scan is already running."
             $btnRescanRef.IsEnabled = $true
+            if ($btnCancelRef) { $btnCancelRef.Visibility = "Collapsed" }
         }
     }
     catch {
+        try { if ($script:DriverUpdateScanTimer) { $script:DriverUpdateScanTimer.Stop() } } catch {}
+        $script:DriverUpdateScanTimer = $null
         $lblStatusRef.Text = "Scan could not start: $($_.Exception.Message)"
         $btnRescanRef.IsEnabled = $true
+        if ($btnCancelRef) { $btnCancelRef.Visibility = "Collapsed" }
     }
 }.GetNewClosure()
 
@@ -78327,13 +78501,36 @@ if ($btnOpen) {
         catch { Show-WmtMessageBox -Owner $dialog -Message "Could not open the browser: $($_.Exception.Message)" -Title "Driver Update Scanner" -Image Error | Out-Null }
     }.GetNewClosure())
 }
+if ($btnCancel) {
+    $btnCancel.Add_Click({
+        try {
+            $flag = [string]$script:DriverUpdateScanStopFlagPath
+            if ($flag) { [System.IO.File]::WriteAllText($flag, "stop") }
+            $btnCancel.IsEnabled = $false
+            $lblStatus.Text = "Cancelling after the current driver check..."
+        } catch {}
+    }.GetNewClosure())
+}
 
 $cache = $null
 try { $cache = $script:DriverUpdateScanCache } catch {}
 $showCache = $false
+$cacheSource = "cached scan"
 if (-not $ForceRescan -and $cache -and @($cache.Rows).Count -gt 0) {
     try {
         if ($cache.Time -and (((Get-Date) - [datetime]$cache.Time).TotalHours -lt $script:DriverUpdateScanCacheTtlHours)) { $showCache = $true }
+    } catch {}
+}
+if (-not $showCache -and -not $ForceRescan) {
+    # No fresh in-memory scan: fall back to the results saved on disk by this
+    # or a previous WMT session, so reopening the dialog is never empty-handed.
+    try {
+        $diskCache = Get-WmtDriverUpdateScanDiskCache
+        if ($diskCache -and @($diskCache.Rows).Count -gt 0) {
+            $cache = $diskCache
+            $showCache = $true
+            $cacheSource = "saved scan"
+        }
     } catch {}
 }
 if ($showCache) {
@@ -78342,7 +78539,7 @@ if ($showCache) {
     & $setMainButtonLabel @($cache.Rows)
     $cachedWhen = ""
     try { $cachedWhen = ([datetime]$cache.Time).ToString("yyyy-MM-dd HH:mm") } catch {}
-    $lblStatus.Text = $lblStatus.Text + " - cached scan from $cachedWhen (click Rescan to refresh)"
+    $lblStatus.Text = $lblStatus.Text + " - $cacheSource from $cachedWhen (click Rescan to refresh)"
 }
 else {
     & $startScan
