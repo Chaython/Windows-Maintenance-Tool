@@ -47850,6 +47850,7 @@ catch { & $failed $_ }
                 <Border Grid.Row="2" Style="{StaticResource CardStyle}" Margin="0,12,0,0">
                     <WrapPanel HorizontalAlignment="Left">
                         <Button Name="btnDrvReload" Content="Reload" Style="{StaticResource AccentBtn}"/>
+                        <Button Name="btnDrvUpdateCheck" Content="Check Updates" Style="{StaticResource AccentBtn}" ToolTip="Driver Booster-style scan: compares installed third-party drivers against the Microsoft Update Catalog and Windows Update and flags outdated ones."/>
                         <Button Name="btnDrvReport" Content="Generate Report" Style="{StaticResource ActionBtn}" ToolTip="Create detailed driver list"/>
                         <Button Name="btnDrvBackup" Content="Export Drivers" Style="{StaticResource ActionBtn}" ToolTip="Backup all drivers to folder"/>
                         <Button Name="btnDrvGhost" Content="Remove Ghosts" Style="{StaticResource WarningBtn}" ToolTip="Remove disconnected devices"/>
@@ -54050,6 +54051,7 @@ $searchIndexDeferTimer.Add_Tick({
 
     # 5. Drivers
     Add-SearchIndexEntry "btnDrvReload"         "Reload Driver List"              "btnTabDrivers"
+    Add-SearchIndexEntry "btnDrvUpdateCheck"   "Check Driver Updates (Catalog Scan)"   "btnTabDrivers"
     Add-SearchIndexEntry "btnDrvReport"         "Generate Driver Report"          "btnTabDrivers"
     Add-SearchIndexEntry "btnDrvBackup"         "Export Drivers"                  "btnTabDrivers"
     Add-SearchIndexEntry "btnDrvGhost"          "Remove Ghost Devices"            "btnTabDrivers"
@@ -77812,6 +77814,545 @@ $btnDrvClearSearch.Add_Click({
 }
 
 if ($btnDrvReload) { $btnDrvReload.Add_Click({ Start-DriverListLoad -Force }) }
+
+# ====================================================================================
+# DRIVER UPDATE SCANNER - Driver Booster-style database check
+# Compares every installed third-party (oem*.inf) driver binding against the
+# Microsoft Update Catalog (hardware-ID search) and asks Windows Update for any
+# driver updates it offers, then flags drivers whose newest published version is
+# newer than the installed one. Results are cached for
+# DriverUpdateScanCacheTtlHours hours; the dialog's Rescan button forces a fresh
+# scan. Detection only - installation stays with the vendor installer, Windows
+# Update, or Device Manager.
+# ====================================================================================
+$script:DriverUpdateScanCache = $null
+$script:DriverUpdateScanCacheTtlHours = 12
+
+function Get-WmtDriverUpdateScanUserAgent {
+    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'
+}
+
+function Get-WmtNormalizedDriverHardwareId {
+    param([string]$DeviceId)
+    if ([string]::IsNullOrWhiteSpace($DeviceId)) { return '' }
+    $hw = [string]$DeviceId
+    $idx = $hw.LastIndexOf('\')
+    if ($idx -gt 0) { $hw = $hw.Substring(0, $idx) }
+    $hw = $hw -replace '(?i)&SUBSYS_[0-9A-F]+', ''
+    $hw = $hw -replace '(?i)&REV_[0-9A-F]+', ''
+    $hw = $hw -replace '(?i)&MI_\d+', ''
+    return $hw.TrimEnd('&').Trim()
+}
+
+function Get-WmtDriverVersionObject {
+    param([string]$VersionText)
+    if ([string]::IsNullOrWhiteSpace($VersionText)) { return $null }
+    $t = ([string]$VersionText).Trim()
+    if ($t -match '^(?<v>\d+(?:\.\d+){1,3})') { $t = $matches['v'] }
+    $v = $null
+    if ([version]::TryParse($t, [ref]$v)) { return $v }
+    return $null
+}
+
+function Get-WmtCatalogSearchRows {
+    param(
+        [string]$HardwareId,
+        [string]$UserAgent,
+        [int]$TimeoutSec = 45
+    )
+    $url = 'https://www.catalog.update.microsoft.com/Search.aspx?q=' + [uri]::EscapeDataString([string]$HardwareId)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec $TimeoutSec -UserAgent $UserAgent -ErrorAction Stop
+    $html = [string]$resp.Content
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($rm in [regex]::Matches($html, '(?s)<tr id="([0-9a-fA-F-]+)_R\d+"[^>]*>(.*?)</tr>')) {
+        $guid = $rm.Groups[1].Value
+        $cells = @{}
+        foreach ($cm in [regex]::Matches($rm.Groups[2].Value, '(?s)_C(\d+)_R\d+">(.*?)</td>')) {
+            $cells[[int]$cm.Groups[1].Value] = ([regex]::Replace($cm.Groups[2].Value, '<[^>]+>', ' ') -replace '\s+', ' ').Trim()
+        }
+        if ($cells.Count -lt 6) { continue }
+        $title = [string]$cells[1]
+        $versionText = [string]$cells[5]
+        if ([string]::IsNullOrWhiteSpace($versionText) -or $versionText -ieq 'n/a') {
+            if ($title -match '(?<v>\d+(?:\.\d+){1,3})') { $versionText = $matches['v'] }
+        }
+        [void]$rows.Add([PSCustomObject]@{
+            Guid     = $guid
+            Title    = $title
+            Products = [string]$cells[2]
+            Class    = [string]$cells[3]
+            DateText = [string]$cells[4]
+            Version  = $versionText
+            Size     = if ($cells.Count -ge 7) { [string]$cells[6] } else { '' }
+        })
+    }
+    # Every genuine catalog search page carries the results table, even with
+    # zero matches; its absence means the site served a throttle or
+    # interstitial page instead of search results.
+    $hasTable = $html.Contains('ctl00_catalogBody_updateMatches')
+    return [PSCustomObject]@{ Rows = $rows.ToArray(); HasResultsTable = $hasTable }
+}
+
+function Get-WmtCatalogBestMatch {
+    param([object[]]$Rows)
+    $best = $null
+    $bestVersion = $null
+    $bestDate = [DateTime]::MinValue
+    foreach ($r in @($Rows)) {
+        if (-not $r) { continue }
+        $v = Get-WmtDriverVersionObject -VersionText ([string]$r.Version)
+        $d = [DateTime]::MinValue
+        $parsed = $false
+        try {
+            $parsed = [datetime]::TryParseExact([string]$r.DateText, 'M/d/yyyy', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$d)
+        } catch { $parsed = $false }
+        if (-not $parsed) {
+            try { $parsed = [datetime]::TryParse([string]$r.DateText, [ref]$d) } catch { $parsed = $false }
+            if (-not $parsed) { $d = [DateTime]::MinValue }
+        }
+        $better = $false
+        if ($null -eq $best) { $better = $true }
+        elseif ($null -ne $v -and ($null -eq $bestVersion -or $v -gt $bestVersion)) { $better = $true }
+        elseif ($null -eq $v -and $null -eq $bestVersion -and $d -gt $bestDate) { $better = $true }
+        if ($better) { $best = $r; $bestVersion = $v; $bestDate = $d }
+    }
+    return [PSCustomObject]@{ Row = $best; Version = $bestVersion; Date = $bestDate }
+}
+
+function Get-WmtDriverUpdateScanDevices {
+    # Present devices bound to third-party (oem*.inf) drivers, one row per device instance.
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $seenDeviceIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop)) {
+        $inf = [string]$d.InfName
+        if ($inf -notmatch '^oem\d+\.inf$') { continue }
+        $devId = [string]$d.DeviceID
+        if ([string]::IsNullOrWhiteSpace($devId)) { continue }
+        if (-not $seenDeviceIds.Add($devId)) { continue }
+        $hwQuery = Get-WmtNormalizedDriverHardwareId -DeviceId $devId
+        if ([string]::IsNullOrWhiteSpace($hwQuery)) {
+            try {
+                $hwids = @(Get-PnpDeviceProperty -InstanceId $devId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction Stop |
+                    Select-Object -ExpandProperty Data | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                if ($hwids.Count -gt 0) { $hwQuery = Get-WmtNormalizedDriverHardwareId -DeviceId ([string]$hwids[0]) }
+            } catch { $hwQuery = '' }
+        }
+        $dateText = ''
+        try { if ($d.DriverDate) { $dateText = ([datetime]$d.DriverDate).ToString('yyyy-MM-dd') } } catch {}
+        [void]$rows.Add([PSCustomObject]@{
+            DeviceId       = $devId
+            Device         = if ([string]::IsNullOrWhiteSpace([string]$d.DeviceName)) { $devId } else { [string]$d.DeviceName }
+            Provider       = [string]$d.Manufacturer
+            CurrentVersion = [string]$d.DriverVersion
+            CurrentDate    = $dateText
+            InfName        = $inf
+            HardwareId     = $hwQuery
+        })
+    }
+    return $rows.ToArray()
+}
+
+function Get-WmtDriverUpdateScanWorkerScript {
+    # Builds the self-contained worker script sent to the background runspace pool.
+    $normalizeBody = ${function:Get-WmtNormalizedDriverHardwareId}.ToString()
+    $uaBody = ${function:Get-WmtDriverUpdateScanUserAgent}.ToString()
+    $versionBody = ${function:Get-WmtDriverVersionObject}.ToString()
+    $searchBody = ${function:Get-WmtCatalogSearchRows}.ToString()
+    $bestBody = ${function:Get-WmtCatalogBestMatch}.ToString()
+    $devicesBody = ${function:Get-WmtDriverUpdateScanDevices}.ToString()
+    $functionsText = @"
+function Get-WmtNormalizedDriverHardwareId {
+$normalizeBody
+}
+function Get-WmtDriverUpdateScanUserAgent {
+$uaBody
+}
+function Get-WmtDriverVersionObject {
+$versionBody
+}
+function Get-WmtCatalogSearchRows {
+$searchBody
+}
+function Get-WmtCatalogBestMatch {
+$bestBody
+}
+function Get-WmtDriverUpdateScanDevices {
+$devicesBody
+}
+"@
+    $workerTemplate = @'
+__WMT_DRIVER_UPDATE_FUNCTIONS__
+$deadline = (Get-Date).AddMinutes(8)
+$userAgent = Get-WmtDriverUpdateScanUserAgent
+$result = [PSCustomObject]@{ Success = $true; Rows = [System.Collections.Generic.List[object]]::new(); DeviceCount = 0; CatalogQueries = 0; Errors = [System.Collections.Generic.List[string]]::new(); WuCount = -1 }
+try {
+    $devices = @(Get-WmtDriverUpdateScanDevices)
+    $result.DeviceCount = $devices.Count
+    $hwCache = @{}
+    foreach ($dev in $devices) {
+        $row = [PSCustomObject]@{
+            Device = [string]$dev.Device
+            Provider = [string]$dev.Provider
+            CurrentVersion = [string]$dev.CurrentVersion
+            CurrentDate = [string]$dev.CurrentDate
+            LatestVersion = ''
+            LatestDate = ''
+            Status = 'Not checked'
+            Source = 'Microsoft Update Catalog'
+            HardwareId = [string]$dev.HardwareId
+            UpdateGuid = ''
+        }
+        $hw = [string]$dev.HardwareId
+        if ([string]::IsNullOrWhiteSpace($hw)) {
+            $row.Status = 'No hardware ID'
+            [void]$result.Rows.Add($row)
+            continue
+        }
+        if ($hw -match '^(?i)(ROOT|SWD)\\') {
+            # Root-enumerated virtual devices have no stable vendor hardware ID;
+            # catalog searches for them match unrelated entries.
+            $row.Status = 'Skipped (virtual device)'
+            [void]$result.Rows.Add($row)
+            continue
+        }
+        if (-not $hwCache.ContainsKey($hw)) {
+            if ((Get-Date) -gt $deadline) {
+                $hwCache[$hw] = $null
+            }
+            else {
+                $result.CatalogQueries = $result.CatalogQueries + 1
+                $fetched = $null
+                $fetchError = $null
+                $throttled = $false
+                foreach ($attempt in 1..3) {
+                    try {
+                        $response = Get-WmtCatalogSearchRows -HardwareId $hw -UserAgent $userAgent
+                        $fetchError = $null
+                        if ($response.HasResultsTable) {
+                            # The real search page: rows, or a genuine no-match.
+                            $fetched = @($response.Rows)
+                            break
+                        }
+                        # No results table means a throttle or interstitial page.
+                        $throttled = $true
+                        $fetched = $null
+                        if ($attempt -lt 3) { Start-Sleep -Milliseconds (1500 * $attempt) }
+                    }
+                    catch {
+                        $fetchError = $_.Exception.Message
+                        $fetched = $null
+                        if ($attempt -lt 3) { Start-Sleep -Milliseconds (2000 * $attempt) }
+                    }
+                }
+                if ($null -ne $fetchError -and $null -eq $fetched) {
+                    $hwCache[$hw] = [PSCustomObject]@{ Error = [string]$fetchError }
+                }
+                elseif ($null -eq $fetched -and $throttled) {
+                    $hwCache[$hw] = [PSCustomObject]@{ Error = 'Catalog served no results page after retries (throttled)' }
+                }
+                else {
+                    $hwCache[$hw] = $fetched
+                }
+                Start-Sleep -Milliseconds 1500
+            }
+        }
+        $cached = $hwCache[$hw]
+        if ($null -eq $cached) {
+            $row.Status = 'Not checked (deadline)'
+        }
+        elseif (($cached -is [PSCustomObject]) -and $cached.PSObject.Properties['Error']) {
+            $row.Status = 'Query failed'
+            [void]$result.Errors.Add($hw + ': ' + [string]$cached.Error)
+        }
+        elseif (@($cached).Count -eq 0) {
+            $row.Status = 'Not in catalog'
+        }
+        else {
+            $best = Get-WmtCatalogBestMatch -Rows $cached
+            $bestRow = $best.Row
+            if ($bestRow) {
+                $row.LatestVersion = [string]$bestRow.Version
+                $row.LatestDate = [string]$bestRow.DateText
+                $row.UpdateGuid = [string]$bestRow.Guid
+                $installed = Get-WmtDriverVersionObject -VersionText ([string]$dev.CurrentVersion)
+                if ($null -ne $installed -and $null -ne $best.Version) {
+                    if ($best.Version -gt $installed) { $row.Status = 'Update available' }
+                    else { $row.Status = 'Up to date' }
+                }
+                elseif ($null -ne $best.Version) {
+                    $row.Status = 'Unknown (installed version unparseable)'
+                }
+                else {
+                    $row.Status = 'Unknown (catalog version unavailable)'
+                }
+            }
+            else {
+                $row.Status = 'Not in catalog'
+            }
+        }
+        [void]$result.Rows.Add($row)
+    }
+    # Secondary source: driver updates Windows Update itself offers.
+    try {
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $searcher = $session.CreateUpdateSearcher()
+        try { $searcher.Online = $true } catch {}
+        $wu = $searcher.Search("IsInstalled=0 and Type='Driver'")
+        $wuCount = 0
+        foreach ($u in @($wu.Updates)) {
+            $wuCount = $wuCount + 1
+            $wuTitle = ''
+            try { $wuTitle = [string]$u.Title } catch {}
+            $wuMfg = ''
+            try { $wuMfg = [string]$u.DriverManufacturer } catch {}
+            [void]$result.Rows.Add([PSCustomObject]@{
+                Device = $wuTitle
+                Provider = $wuMfg
+                CurrentVersion = ''
+                CurrentDate = ''
+                LatestVersion = ''
+                LatestDate = ''
+                Status = 'Update available'
+                Source = 'Windows Update'
+                HardwareId = ''
+                UpdateGuid = ''
+            })
+        }
+        $result.WuCount = $wuCount
+    }
+    catch {
+        [void]$result.Errors.Add('Windows Update driver search failed: ' + $_.Exception.Message)
+    }
+}
+catch {
+    $result.Success = $false
+    [void]$result.Errors.Add($_.Exception.Message)
+}
+$result.Rows = @($result.Rows)
+$result.Errors = @($result.Errors)
+$result
+'@
+    return $workerTemplate.Replace('__WMT_DRIVER_UPDATE_FUNCTIONS__', $functionsText)
+}
+
+function Start-DriverUpdateScan {
+    param([scriptblock]$OnComplete, [scriptblock]$OnError)
+    $workerText = Get-WmtDriverUpdateScanWorkerScript
+    $workerScript = [scriptblock]::Create($workerText)
+    return Invoke-WmtUiBackgroundCommand -Name "DriverUpdateScan" -Msg "Scanning installed drivers against the Microsoft Update Catalog..." -Sb $workerScript -OnComplete $OnComplete -OnError $OnError -SuppressResultLog -Quiet -TimeoutMs 900000
+}
+
+function Show-DriverUpdateScannerDialog {
+param([switch]$ForceRescan)
+
+$content = @'
+<Grid>
+    <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="16,12">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox Name="txtDrvUpdSearch" Grid.Column="0" Height="34" VerticalContentAlignment="Center" ToolTip="Filter by device, provider, version, status, or hardware ID"/>
+            <CheckBox Name="chkDrvUpdOutdatedOnly" Grid.Column="1" Content="Outdated only" IsChecked="True" VerticalAlignment="Center" Margin="12,0" Foreground="{DynamicResource TextPrimary}"/>
+            <Button Name="btnDrvUpdRescan" Grid.Column="2" Content="Rescan" MinWidth="96"/>
+        </Grid>
+    </Border>
+    <DataGrid Name="dgDrvUpd" Grid.Row="1" BorderThickness="0" IsReadOnly="True" SelectionMode="Extended" CanUserAddRows="False" CanUserDeleteRows="False" AlternationCount="2" AutoGenerateColumns="False" HeadersVisibility="Column"/>
+    <Border Grid.Row="2" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="16,10">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Name="lblDrvUpdStatus" Grid.Column="0" Text="Ready" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource Accent}" Margin="0,0,16,0"/>
+            <Button Name="btnDrvUpdOpen" Grid.Column="1" Content="Open Catalog Page" MinWidth="150" Margin="0,0,8,0" IsEnabled="False" ToolTip="Open the Microsoft Update Catalog page for the selected driver's hardware ID"/>
+            <Button Name="btnDrvUpdClose" Grid.Column="2" Content="Close" Width="90" IsCancel="True"/>
+        </Grid>
+    </Border>
+</Grid>
+'@
+
+$dialog = New-WmtWindowFromXaml -Title "Driver Update Scanner" -ContentXaml $content -Width 1080 -Height 640 -MinWidth 880 -MinHeight 480
+$txtSearch = $dialog.FindName("txtDrvUpdSearch")
+$chkOutdated = $dialog.FindName("chkDrvUpdOutdatedOnly")
+$btnRescan = $dialog.FindName("btnDrvUpdRescan")
+$btnOpen = $dialog.FindName("btnDrvUpdOpen")
+$btnClose = $dialog.FindName("btnDrvUpdClose")
+$dg = $dialog.FindName("dgDrvUpd")
+$lblStatus = $dialog.FindName("lblDrvUpdStatus")
+
+Set-WmtDataGridColumns -DataGrid $dg -Columns @("Device", "Provider", "CurrentVersion", "CurrentDate", "LatestVersion", "LatestDate", "Status", "Source", "HardwareId") -Widths @{ Device = "2*"; Provider = "1.2*"; CurrentVersion = 110; CurrentDate = 90; LatestVersion = 110; LatestDate = 90; Status = 160; Source = 140; HardwareId = 180 } -Hidden @("HardwareId")
+
+# Highlight outdated rows inside the shared status-column style.
+$statusColumn = @($dg.Columns | Where-Object { $_.Header -eq "Status" }) | Select-Object -First 1
+if ($statusColumn -and $statusColumn.ElementStyle) {
+    foreach ($val in @("Update available")) {
+        $trigger = [System.Windows.DataTrigger]::new()
+        $trigger.Binding = [System.Windows.Data.Binding]::new("Status")
+        $trigger.Value = $val
+        [void]$trigger.Setters.Add([System.Windows.Setter]::new([System.Windows.Controls.TextBlock]::ForegroundProperty, (New-WmtBrush "WarningHover")))
+        [void]$trigger.Setters.Add([System.Windows.Setter]::new([System.Windows.Controls.TextBlock]::FontWeightProperty, [System.Windows.FontWeights]::SemiBold))
+        [void]$statusColumn.ElementStyle.Triggers.Add($trigger)
+    }
+}
+
+$items = [System.Collections.ObjectModel.ObservableCollection[object]]::new()
+$dg.ItemsSource = $items
+$state = [PSCustomObject]@{ Rows = @() }
+
+$refresh = {
+    $items.Clear()
+    $search = ([string]$txtSearch.Text).Trim().ToLowerInvariant()
+    $outdatedOnly = [bool]$chkOutdated.IsChecked
+    $outdatedCount = 0
+    foreach ($r in @($state.Rows)) {
+        if (-not $r) { continue }
+        if ([string]$r.Status -eq "Update available") { $outdatedCount++ }
+        if ($outdatedOnly -and [string]$r.Status -ne "Update available") { continue }
+        if ($search) {
+            $hay = "$($r.Device) $($r.Provider) $($r.CurrentVersion) $($r.LatestVersion) $($r.Status) $($r.Source) $($r.HardwareId)".ToLowerInvariant()
+            if (-not $hay.Contains($search)) { continue }
+        }
+        [void]$items.Add($r)
+    }
+    $lblStatus.Text = "$outdatedCount outdated of $(@($state.Rows).Count) drivers"
+}.GetNewClosure()
+
+$updateSelectionState = {
+    $canOpen = $false
+    foreach ($s in @(Get-WmtDataGridSelectedRows -DataGrid $dg)) {
+        if ($s -and -not [string]::IsNullOrWhiteSpace([string]$s.HardwareId)) { $canOpen = $true; break }
+    }
+    $btnOpen.IsEnabled = $canOpen
+}.GetNewClosure()
+
+$setMainButtonLabel = {
+    param($Rows)
+    try {
+        $mainBtn = Get-Ctrl "btnDrvUpdateCheck"
+        if (-not $mainBtn) { return }
+        $outdated = @($Rows | Where-Object { $_ -and [string]$_.Status -eq "Update available" }).Count
+        if ($outdated -gt 0) { $mainBtn.Content = "Check Updates ($outdated outdated)" }
+        else { $mainBtn.Content = "Check Updates" }
+    } catch {}
+}.GetNewClosure()
+
+$startScan = {
+    $dialogRef = $dialog
+    $lblStatusRef = $lblStatus
+    $btnRescanRef = $btnRescan
+    $refreshRef = $refresh
+    $stateRef = $state
+    $itemsRef = $items
+    $setMainButtonRef = $setMainButtonLabel
+    $state.Rows = @()
+    $itemsRef.Clear()
+    $lblStatusRef.Text = "Scanning installed drivers against the Microsoft Update Catalog..."
+    $btnRescanRef.IsEnabled = $false
+
+    $complete = {
+        param($results)
+        $btnRescanRef.IsEnabled = $true
+        if (-not $dialogRef.IsLoaded) { return }
+        $payload = $null
+        foreach ($r in @($results)) {
+            if ($r -and $r.PSObject.Properties["Rows"]) { $payload = $r; break }
+        }
+        if (-not $payload -or -not $payload.Success) {
+            $errText = "Unknown error"
+            if ($payload -and @($payload.Errors).Count -gt 0) { $errText = [string]$payload.Errors[0] }
+            $lblStatusRef.Text = "Scan failed: $errText"
+            Write-GuiLog "[DriverUpdates] Scan failed: $errText"
+            return
+        }
+        $stateRef.Rows = @($payload.Rows)
+        try { $script:DriverUpdateScanCache = @{ Time = (Get-Date); Rows = @($payload.Rows); DeviceCount = [int]$payload.DeviceCount } } catch {}
+        & $refreshRef
+        $outdated = @($payload.Rows | Where-Object { $_ -and [string]$_.Status -eq "Update available" }).Count
+        $when = (Get-Date).ToString("HH:mm")
+        $suffix = " - scanned at $when"
+        if (@($payload.Errors).Count -gt 0) { $suffix += " ($(@($payload.Errors).Count) warning(s))" }
+        $lblStatusRef.Text = $lblStatusRef.Text + $suffix
+        & $setMainButtonRef @($payload.Rows)
+        Write-GuiLog "[DriverUpdates] Scan complete: $($payload.DeviceCount) device(s), $($payload.CatalogQueries) catalog queries, $outdated outdated, Windows Update driver offers: $($payload.WuCount)"
+    }.GetNewClosure()
+
+    $failed = {
+        param($errorRecord)
+        $btnRescanRef.IsEnabled = $true
+        if (-not $dialogRef.IsLoaded) { return }
+        $msg = if ($errorRecord -and $errorRecord.Exception) { [string]$errorRecord.Exception.Message } else { [string]$errorRecord }
+        $lblStatusRef.Text = "Scan failed: $msg"
+        Write-GuiLog "[DriverUpdates] Scan failed: $msg"
+    }.GetNewClosure()
+
+    try {
+        $handle = Start-DriverUpdateScan -OnComplete $complete -OnError $failed
+        if (-not $handle) {
+            $lblStatusRef.Text = "A driver update scan is already running."
+            $btnRescanRef.IsEnabled = $true
+        }
+    }
+    catch {
+        $lblStatusRef.Text = "Scan could not start: $($_.Exception.Message)"
+        $btnRescanRef.IsEnabled = $true
+    }
+}.GetNewClosure()
+
+if ($btnRescan) { $btnRescan.Add_Click({ & $startScan }.GetNewClosure()) }
+if ($txtSearch) { $txtSearch.Add_TextChanged({ & $refresh }.GetNewClosure()) }
+if ($chkOutdated) { $chkOutdated.Add_Click({ & $refresh }.GetNewClosure()) }
+if ($dg) { $dg.Add_SelectionChanged({ & $updateSelectionState }.GetNewClosure()) }
+if ($btnClose) { $btnClose.Add_Click({ $dialog.Close() }.GetNewClosure()) }
+if ($btnOpen) {
+    $btnOpen.Add_Click({
+        $sel = @(Get-WmtDataGridSelectedRows -DataGrid $dg) | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.HardwareId) } | Select-Object -First 1
+        if (-not $sel) {
+            Show-WmtMessageBox -Owner $dialog -Message "Select a driver that has a Microsoft Update Catalog page first." -Title "Driver Update Scanner" -Image Information | Out-Null
+            return
+        }
+        $url = "https://www.catalog.update.microsoft.com/Search.aspx?q=" + [uri]::EscapeDataString([string]$sel.HardwareId)
+        try { Start-Process $url }
+        catch { Show-WmtMessageBox -Owner $dialog -Message "Could not open the browser: $($_.Exception.Message)" -Title "Driver Update Scanner" -Image Error | Out-Null }
+    }.GetNewClosure())
+}
+
+$cache = $null
+try { $cache = $script:DriverUpdateScanCache } catch {}
+$showCache = $false
+if (-not $ForceRescan -and $cache -and @($cache.Rows).Count -gt 0) {
+    try {
+        if ($cache.Time -and (((Get-Date) - [datetime]$cache.Time).TotalHours -lt $script:DriverUpdateScanCacheTtlHours)) { $showCache = $true }
+    } catch {}
+}
+if ($showCache) {
+    $state.Rows = @($cache.Rows)
+    & $refresh
+    & $setMainButtonLabel @($cache.Rows)
+    $cachedWhen = ""
+    try { $cachedWhen = ([datetime]$cache.Time).ToString("yyyy-MM-dd HH:mm") } catch {}
+    $lblStatus.Text = $lblStatus.Text + " - cached scan from $cachedWhen (click Rescan to refresh)"
+}
+else {
+    & $startScan
+}
+
+$dialog.ShowDialog() | Out-Null
+}
+
+$btnDrvUpdateCheck = Get-Ctrl "btnDrvUpdateCheck"
+if ($btnDrvUpdateCheck) { $btnDrvUpdateCheck.Add_Click({ Show-DriverUpdateScannerDialog }) }
 
 # --- Cleanup ---
 if ($btnCleanDisk) { $btnCleanDisk.Add_Click({ Start-Process cleanmgr }) }
