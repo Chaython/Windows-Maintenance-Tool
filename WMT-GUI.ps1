@@ -54967,6 +54967,135 @@ if (-not [string]::IsNullOrWhiteSpace($name)) { return "$source|$name" }
 return $source
 }
 
+function Get-WmtUpdateSourceKey {
+param($Item)
+if ($null -eq $Item) { return "" }
+$source = ""
+try {
+    if ($Item.PSObject.Properties["Source"]) {
+        $source = ([string]$Item.Source).Trim().ToLowerInvariant()
+    }
+}
+catch {}
+if ($source -eq "msstore" -or $source -eq "winget") { return $source }
+if ($source -eq "store" -or $source -eq "microsoft store") { return "msstore" }
+return $source
+}
+
+function Test-WmtUpdateCrossProviderDuplicate {
+param(
+    $LeftItem,
+    $RightItem
+)
+if ($null -eq $LeftItem -or $null -eq $RightItem) { return $false }
+
+$leftSource = Get-WmtUpdateSourceKey -Item $LeftItem
+$rightSource = Get-WmtUpdateSourceKey -Item $RightItem
+# WinGet and Microsoft Store are two catalogs for the same Windows package
+# ecosystem. Other providers can legitimately share a display name (and even
+# an id or version) without being the same installed package, so never
+# collapse those cross-provider rows.
+$isWingetStorePair = (
+    ($leftSource -eq "winget" -and $rightSource -eq "msstore") -or
+    ($leftSource -eq "msstore" -and $rightSource -eq "winget")
+)
+if (-not $isWingetStorePair) { return $false }
+
+$leftId = ""
+$rightId = ""
+try { if ($LeftItem.PSObject.Properties["Id"]) { $leftId = ([string]$LeftItem.Id).Trim() } } catch {}
+try { if ($RightItem.PSObject.Properties["Id"]) { $rightId = ([string]$RightItem.Id).Trim() } } catch {}
+if (-not [string]::IsNullOrWhiteSpace($leftId) -and
+    -not [string]::IsNullOrWhiteSpace($rightId) -and
+    $leftId.Equals($rightId, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $true
+}
+
+$leftName = ""
+$rightName = ""
+try {
+    if ($LeftItem.PSObject.Properties["Name"]) {
+        $leftName = ([string]$LeftItem.Name).Trim().ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', ''
+    }
+}
+catch {}
+try {
+    if ($RightItem.PSObject.Properties["Name"]) {
+        $rightName = ([string]$RightItem.Name).Trim().ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', ''
+    }
+}
+catch {}
+if ([string]::IsNullOrWhiteSpace($leftName) -or
+    [string]::IsNullOrWhiteSpace($rightName) -or
+    $leftName -ne $rightName) {
+    return $false
+}
+
+$leftVersion = ""
+$rightVersion = ""
+try { if ($LeftItem.PSObject.Properties["Version"]) { $leftVersion = ([string]$LeftItem.Version).Trim().ToLowerInvariant() } } catch {}
+try { if ($RightItem.PSObject.Properties["Version"]) { $rightVersion = ([string]$RightItem.Version).Trim().ToLowerInvariant() } } catch {}
+if ([string]::IsNullOrWhiteSpace($leftVersion) -or [string]::IsNullOrWhiteSpace($rightVersion)) { return $false }
+if ($leftVersion -match '^(?:\?|unknown|inconnu|n/a|none|update available)$' -or
+    $rightVersion -match '^(?:\?|unknown|inconnu|n/a|none|update available)$') {
+    return $false
+}
+return $leftVersion -eq $rightVersion
+}
+
+function Remove-WmtUpdateCrossProviderDuplicates {
+param(
+    [Parameter(Mandatory = $true)]$Items,
+    $WingetFocus = $null
+)
+if ($null -eq $Items) { return 0 }
+if ($null -ne $WingetFocus -and (Get-WmtUpdateSourceKey -Item $WingetFocus) -ne "winget") {
+    return 0
+}
+
+$removedCount = 0
+# Keep the WinGet row when it represents the same installed package as a
+# Microsoft Store row: it carries the exact package id and available version,
+# so the action can select the precise package instead of a title lookup.
+for ($index = $Items.Count - 1; $index -ge 0; $index--) {
+    $candidate = $Items[$index]
+    if ($null -eq $candidate) { continue }
+    if ((Get-WmtUpdateSourceKey -Item $candidate) -ne "msstore") { continue }
+    if ($null -ne $WingetFocus -and
+        -not (Test-WmtUpdateCrossProviderDuplicate -LeftItem $candidate -RightItem $WingetFocus)) {
+        continue
+    }
+
+    $matchingWingetCount = 0
+    for ($otherIndex = 0; $otherIndex -lt $Items.Count; $otherIndex++) {
+        if ($otherIndex -eq $index) { continue }
+        $other = $Items[$otherIndex]
+        if ((Get-WmtUpdateSourceKey -Item $other) -ne "winget") { continue }
+        if (Test-WmtUpdateCrossProviderDuplicate -LeftItem $candidate -RightItem $other) {
+            $matchingWingetCount++
+        }
+    }
+    if ($matchingWingetCount -eq 0) { continue }
+
+    $removedName = ""
+    $removedVersion = ""
+    try { if ($candidate.PSObject.Properties["Name"]) { $removedName = ([string]$candidate.Name).Trim() } } catch {}
+    try { if ($candidate.PSObject.Properties["Version"]) { $removedVersion = ([string]$candidate.Version).Trim() } } catch {}
+    if ([string]::IsNullOrWhiteSpace($removedName)) { $removedName = "unnamed Store app" }
+    $removedDetail = if ([string]::IsNullOrWhiteSpace($removedVersion)) { $removedName } else { "$removedName (installed version $removedVersion)" }
+    if ($matchingWingetCount -gt 1) {
+        # Ambiguous name/version identity: fail open and keep both routes visible
+        # instead of hiding a row that could be a different package.
+        try { Write-GuiLog "[Update] Kept Microsoft Store row $removedDetail visible because multiple WinGet rows matched its identity." } catch {}
+        continue
+    }
+    try { Write-GuiLog "[Update] Deduplicated Microsoft Store row $removedDetail already listed by WinGet." } catch {}
+    $Items.RemoveAt($index)
+    $removedCount++
+}
+return $removedCount
+}
+
 function Test-WmtUpdateStandardWingetItem {
 param($Item)
 if ($null -eq $Item) { return $false }
@@ -55427,6 +55556,7 @@ if (($source.ToLowerInvariant() -ne 'winget') -or [string]::IsNullOrWhiteSpace($
         ExecutablePaths  = @()
         MappingVerified  = $false
         MappingError     = ''
+        MappingWarning   = ''
     }
 }
 
@@ -55598,8 +55728,19 @@ if ($detailsInstallerCategory -eq 'msi') {
 }
 
 $mappingError = ''
+$mappingWarning = ''
 if (-not [string]::IsNullOrWhiteSpace($msiMappingError)) {
-    $mappingError = $msiMappingError
+    # A damaged or inaccessible MSI registration must not make an installed
+    # package permanently un-updatable when exact registry metadata already
+    # resolved its installed directory or executable icon. Keep the MSI error
+    # as a diagnostic warning in that case and fail closed only when no exact
+    # path mapping exists at all.
+    if ($directories.Count -gt 0 -or $executables.Count -gt 0) {
+        $mappingWarning = $msiMappingError
+    }
+    else {
+        $mappingError = $msiMappingError
+    }
 }
 elseif ($directories.Count -eq 0 -and $executables.Count -eq 0) {
     if ($detailsRecords.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($WingetDetailsError)) {
@@ -55624,6 +55765,7 @@ return [PSCustomObject]@{
     ExecutablePaths   = @($executables.ToArray())
     MappingVerified   = ([string]::IsNullOrWhiteSpace($mappingError) -and ($directories.Count -gt 0 -or $executables.Count -gt 0))
     MappingError      = $mappingError
+    MappingWarning    = $mappingWarning
 }
 }
 
@@ -56492,6 +56634,81 @@ return [PSCustomObject]@{
 }
 }
 
+function Get-WmtUpdatePreflightFailureMessage {
+param(
+    [object[]]$BlockedItems = @(),
+    [object[]]$Blockers = @(),
+    [string]$ErrorMessage = "",
+    [bool]$HasRemainingItems = $false
+)
+
+$errorText = ([string]$ErrorMessage).Trim()
+$blockedCount = 0
+$blockedNames = New-Object System.Collections.Generic.List[string]
+$seenNames = @{}
+foreach ($blockedItem in @($BlockedItems)) {
+    if ($null -eq $blockedItem) { continue }
+    $blockedCount++
+    $blockedItemName = ""
+    try {
+        if ($blockedItem.PSObject.Properties["Name"]) {
+            $blockedItemName = ([string]$blockedItem.Name).Trim()
+        }
+    }
+    catch {}
+    if ([string]::IsNullOrWhiteSpace($blockedItemName)) {
+        try {
+            if ($blockedItem.PSObject.Properties["Id"]) {
+                $blockedItemName = ([string]$blockedItem.Id).Trim()
+            }
+        }
+        catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($blockedItemName)) { $blockedItemName = "unnamed package" }
+    $nameKey = $blockedItemName.ToLowerInvariant()
+    if (-not $seenNames.ContainsKey($nameKey)) {
+        $seenNames[$nameKey] = $true
+        [void]$blockedNames.Add($blockedItemName)
+    }
+}
+$sortedNames = @($blockedNames.ToArray() | Sort-Object)
+$nameList = $sortedNames -join ", "
+
+if ($blockedCount -eq 0) {
+    $targetText = "the selected standard WinGet updates"
+    $outcomeText = if ($HasRemainingItems) {
+        "Those WinGet updates were skipped; other selected updates can continue."
+    }
+    else {
+        "No updates were started."
+    }
+}
+elseif ($blockedCount -eq 1) {
+    $targetText = "the selected standard WinGet update '$nameList'"
+    $outcomeText = if ($HasRemainingItems) {
+        "That update was skipped; other selected updates can continue."
+    }
+    else {
+        "That update was skipped and no updates were started."
+    }
+}
+else {
+    $targetText = "$blockedCount selected standard WinGet updates ($nameList)"
+    $outcomeText = if ($HasRemainingItems) {
+        "Those updates were skipped; other selected updates can continue."
+    }
+    else {
+        "Those updates were skipped and no updates were started."
+    }
+}
+
+$message = "WMT could not verify whether running applications would block $targetText. $outcomeText"
+if (-not [string]::IsNullOrWhiteSpace($errorText)) {
+    $message = "$message`n`n$errorText"
+}
+return $message
+}
+
 function Set-WmtUpdateSkipReasonUi {
 param(
     [int]$ActionIndex = 0,
@@ -57162,12 +57379,20 @@ foreach ($preflightItem in @($preflightItems)) {
             ExecutablePaths = @()
             MappingVerified = $false
             MappingError    = $_.Exception.Message
+            MappingWarning  = ''
         }
     }
     [void]$packageMetadata.Add($metadata)
 
     $mappingVerified = $false
     try { $mappingVerified = [bool]$metadata.MappingVerified } catch {}
+    $mappingWarning = ""
+    try {
+        if ($metadata.PSObject.Properties["MappingWarning"]) {
+            $mappingWarning = ([string]$metadata.MappingWarning).Trim()
+        }
+    }
+    catch {}
     if (-not $mappingVerified) {
         [void]$failedMappingKeys.Add([string]$preflightItemKey)
         $mappingError = ([string]$metadata.MappingError).Trim()
@@ -57176,6 +57401,9 @@ foreach ($preflightItem in @($preflightItems)) {
         }
         [void]$mappingErrors.Add("$($preflightItemKey): $mappingError")
         Write-GuiLog "[Update] Running-application preflight could not verify $($preflightItemKey); its update will be skipped: $mappingError"
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($mappingWarning)) {
+        Write-GuiLog "[Update] Running-application preflight could not read the precise MSI executable mapping for $($preflightItemKey); using the exact registry install location/executable fallback: $mappingWarning"
     }
 }
 
@@ -57765,12 +57993,11 @@ if ($ActionName -eq "Update") {
 
     if (-not [string]::IsNullOrWhiteSpace($preflightErrorMessage) -and -not $NonInteractive) {
         try {
-            $preflightMessage = if ($uniqueItems.Count -gt 0) {
-                "WMT could not verify whether running applications would block the selected standard WinGet updates. Those WinGet updates were skipped; other selected updates can continue.`n`n$preflightErrorMessage"
-            }
-            else {
-                "WMT could not verify whether running applications would block the selected standard WinGet updates. No updates were started.`n`n$preflightErrorMessage"
-            }
+            $preflightMessage = Get-WmtUpdatePreflightFailureMessage `
+                -BlockedItems @($preflightBlockedItems) `
+                -Blockers @($preflightBlockers) `
+                -ErrorMessage $preflightErrorMessage `
+                -HasRemainingItems ($uniqueItems.Count -gt 0)
             Show-WmtMessageBox `
                 -Message $preflightMessage `
                 -Title 'Running Application Check Failed' `
@@ -68512,9 +68739,39 @@ foreach ($item in $results) {
             if ($item.Name -eq "Source" -and $item.Id -eq "Name") { continue }
             if ($item.Version -eq "Version" -or $item.Available -eq "Available") { continue }
 
+            $addedSourceKey = Get-WmtUpdateSourceKey -Item $item
+            if ($addedSourceKey -eq "msstore") {
+                # Compare a new Store row only with existing WinGet rows. An
+                # ambiguous name/version identity stays visible (fail open).
+                $matchingWingetRows = @($lstWinget.Items | Where-Object {
+                        (Get-WmtUpdateSourceKey -Item $_) -eq "winget" -and
+                        (Test-WmtUpdateCrossProviderDuplicate -LeftItem $item -RightItem $_)
+                    })
+                $storeRowName = ""
+                $storeRowVersion = ""
+                try { if ($item.PSObject.Properties["Name"]) { $storeRowName = ([string]$item.Name).Trim() } } catch {}
+                try { if ($item.PSObject.Properties["Version"]) { $storeRowVersion = ([string]$item.Version).Trim() } } catch {}
+                if ([string]::IsNullOrWhiteSpace($storeRowName)) { $storeRowName = "unnamed Store app" }
+                $storeRowDetail = if ([string]::IsNullOrWhiteSpace($storeRowVersion)) { $storeRowName } else { "$storeRowName (installed version $storeRowVersion)" }
+                if ($matchingWingetRows.Count -gt 1) {
+                    Write-GuiLog "[Update] Kept Microsoft Store row $storeRowDetail visible because multiple WinGet rows matched its identity."
+                }
+                elseif ($matchingWingetRows.Count -eq 1) {
+                    # Prefer the precise WinGet row and keep the visible count
+                    # equal to the distinct installed packages.
+                    Write-GuiLog "[Update] Deduplicated Microsoft Store row $storeRowDetail already listed by WinGet."
+                    continue
+                }
+            }
+
             # Add to UI
             [void](Set-WmtUpdateListItemCheckState -Item $item -DefaultChecked:$false)
             [void]$lstWinget.Items.Add($item)
+            if ($addedSourceKey -eq "winget") {
+                # Collapse any Store row already listed for this exact WinGet
+                # package, keeping the precise WinGet row.
+                [void](Remove-WmtUpdateCrossProviderDuplicates -Items $lstWinget.Items -WingetFocus $item)
+            }
         }
     }
     catch {
@@ -68627,6 +68884,12 @@ if ($hideCrossProviderDuplicates -and $script:WmtProviderOwnershipIndex -and $sc
 if ($providerOwnedWingetRowsSuppressed -gt 0) {
     Write-GuiLog "[Winget] Suppressed $providerOwnedWingetRowsSuppressed cross-provider unknown-version duplicate row(s)."
 }
+
+# Final safety sweep for any duplicate WinGet/Microsoft Store rows restored or
+# inserted outside the live provider receiver. The status count below is based
+# on this deduplicated list, so it counts distinct installed packages.
+try { [void](Remove-WmtUpdateCrossProviderDuplicates -Items $lstWinget.Items) }
+catch { Write-GuiLog "[Update] Cross-provider duplicate cleanup failed: $($_.Exception.Message)" }
 
 $lstWinget.Items.Refresh()
 $lstWinget.UpdateLayout()

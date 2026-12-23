@@ -2738,6 +2738,10 @@ jobs:
           foreach ($name in @(
               'Get-WmtCanonicalProviderKey',
               'Get-WmtCustomCommandSourceKey',
+              'Get-WmtUpdateItemKey',
+              'Get-WmtUpdateSourceKey',
+              'Test-WmtUpdateCrossProviderDuplicate',
+              'Remove-WmtUpdateCrossProviderDuplicates',
               'Get-WmtCustomCommandEntrySourceKey',
               'Get-WmtCustomCommandManagerEntries',
               'Get-WmtCustomUpdateCommands',
@@ -2850,6 +2854,100 @@ jobs:
           }
           if ($script:WmtScanProviderFailures.ContainsKey('good')) {
               throw 'The successful provider was incorrectly marked as failed.'
+          }
+
+          # Cross-provider WinGet/Microsoft Store duplicates collapse to one
+          # visible row, preferring the exact WinGet package row.
+          $storeDuplicatePs = [System.Management.Automation.PowerShell]::Create()
+          [void]$storeDuplicatePs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'msstore'
+                      Name = 'Windows Terminal'
+                      Id = '9N0DX20HK701'
+                      Version = '1.25.3131.0'
+                      Available = 'Update available'
+                  }
+              })
+          $storeDuplicateAsync = $storeDuplicatePs.BeginInvoke()
+          $storeDuplicateDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $storeDuplicateAsync.IsCompleted -and [DateTime]::UtcNow -lt $storeDuplicateDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $storeDuplicatePs
+                  AsyncResult = $storeDuplicateAsync
+                  Name = 'msstore'
+              })
+          $wingetDuplicatePs = [System.Management.Automation.PowerShell]::Create()
+          [void]$wingetDuplicatePs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'winget'
+                      Name = 'Windows Terminal'
+                      Id = 'Microsoft.WindowsTerminal'
+                      Version = '1.25.3131.0'
+                      Available = '1.25.3521.0'
+                  }
+              })
+          $wingetDuplicateAsync = $wingetDuplicatePs.BeginInvoke()
+          $wingetDuplicateDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $wingetDuplicateAsync.IsCompleted -and [DateTime]::UtcNow -lt $wingetDuplicateDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $wingetDuplicatePs
+                  AsyncResult = $wingetDuplicateAsync
+                  Name = 'winget'
+              })
+          $terminalRows = @($lstWinget.Items | Where-Object { [string]$_.Name -eq 'Windows Terminal' })
+          if ($terminalRows.Count -ne 1 -or [string]$terminalRows[0].Source -ne 'winget' -or
+              [string]$terminalRows[0].Id -ne 'Microsoft.WindowsTerminal') {
+              throw 'A cross-provider WinGet/Microsoft Store duplicate was not collapsed to the WinGet row.'
+          }
+
+          # Reverse arrival order must produce the same single WinGet row.
+          $wingetFirstPs = [System.Management.Automation.PowerShell]::Create()
+          [void]$wingetFirstPs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'winget'
+                      Name = 'Reverse Terminal'
+                      Id = 'Microsoft.ReverseTerminal'
+                      Version = '2.0.0'
+                      Available = '2.1.0'
+                  }
+              })
+          $wingetFirstAsync = $wingetFirstPs.BeginInvoke()
+          $wingetFirstDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $wingetFirstAsync.IsCompleted -and [DateTime]::UtcNow -lt $wingetFirstDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $wingetFirstPs
+                  AsyncResult = $wingetFirstAsync
+                  Name = 'winget'
+              })
+          $storeSecondPs = [System.Management.Automation.PowerShell]::Create()
+          [void]$storeSecondPs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'msstore'
+                      Name = 'Reverse Terminal'
+                      Id = ''
+                      Version = '2.0.0'
+                      Available = 'Update available'
+                  }
+              })
+          $storeSecondAsync = $storeSecondPs.BeginInvoke()
+          $storeSecondDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $storeSecondAsync.IsCompleted -and [DateTime]::UtcNow -lt $storeSecondDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $storeSecondPs
+                  AsyncResult = $storeSecondAsync
+                  Name = 'msstore'
+              })
+          $reverseRows = @($lstWinget.Items | Where-Object { [string]$_.Name -eq 'Reverse Terminal' })
+          if ($reverseRows.Count -ne 1 -or [string]$reverseRows[0].Source -ne 'winget') {
+              throw 'A Store row arriving after its WinGet duplicate was not collapsed.'
           }
 
           # Canonical provider identity must not overwrite an operational source

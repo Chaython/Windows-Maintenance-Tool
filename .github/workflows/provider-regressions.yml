@@ -1269,6 +1269,10 @@ jobs:
           foreach ($name in @(
                   'Get-WmtCanonicalProviderKey',
                   'Get-WmtProviderDisplayName',
+                  'Get-WmtUpdateItemKey',
+                  'Get-WmtUpdateSourceKey',
+                  'Test-WmtUpdateCrossProviderDuplicate',
+                  'Remove-WmtUpdateCrossProviderDuplicates',
                   'Get-WmtUpdateScanCompletion',
                   'Test-WmtNpmMissingGlobalPrefixError',
                   'New-WmtStoreGuiNoUpdateResult',
@@ -1398,6 +1402,11 @@ jobs:
               $fakeStore = @(
                   '@echo off',
                   'setlocal EnableExtensions EnableDelayedExpansion',
+                  'echo %* | findstr /C:"--format jsonl" >nul',
+                  'if not errorlevel 1 (',
+                  '  echo --format jsonl is not supported',
+                  '  exit /b 0',
+                  ')',
                   'set "COUNTER=%WMT_FAKE_STORE_COUNTER%"',
                   'set "COUNT=0"',
                   'if exist "!COUNTER!" set /p COUNT=<"!COUNTER!"',
@@ -1449,12 +1458,100 @@ jobs:
                   Remove-Item Env:WMT_FAKE_STORE_COUNTER -ErrorAction SilentlyContinue
                   Remove-Item Env:WMT_FAKE_STORE_SECOND_MODE -ErrorAction SilentlyContinue
               }
+
+              # Cross-provider deduplication is limited to WinGet/Microsoft
+              # Store (the overlapping Windows catalogs), prefers the exact
+              # WinGet row, and fails open to visible when the installed
+              # version is missing or ambiguous.
+              $script:crossProviderLog = [System.Collections.Generic.List[string]]::new()
+              function Write-GuiLog { param([string]$Message) [void]$script:crossProviderLog.Add([string]$Message) }
+              $storeTerminalRow = [pscustomobject]@{
+                  Source = 'msstore'; Name = 'Windows Terminal'; Id = ''; Version = '1.25.3131.0'; Available = 'Update available'
+              }
+              $wingetTerminalRow = [pscustomobject]@{
+                  Source = 'winget'; Name = 'Windows Terminal'; Id = 'Microsoft.WindowsTerminal'; Version = '1.25.3131.0'; Available = '1.25.3521.0'
+              }
+              $storeFirstDuplicates = [System.Collections.Generic.List[object]]::new()
+              $storeFirstDuplicates.Add($storeTerminalRow)
+              $storeFirstDuplicates.Add($wingetTerminalRow)
+              $removedStoreFirst = Remove-WmtUpdateCrossProviderDuplicates -Items $storeFirstDuplicates
+              Assert-True ($removedStoreFirst -eq 1 -and $storeFirstDuplicates.Count -eq 1 -and
+                  [string]$storeFirstDuplicates[0].Source -eq 'winget') 'A Store-first duplicate was not collapsed to the WinGet row.'
+              $wingetFirstDuplicates = [System.Collections.Generic.List[object]]::new()
+              $wingetFirstDuplicates.Add($wingetTerminalRow)
+              $wingetFirstDuplicates.Add($storeTerminalRow)
+              $removedWingetFirst = Remove-WmtUpdateCrossProviderDuplicates -Items $wingetFirstDuplicates
+              Assert-True ($removedWingetFirst -eq 1 -and $wingetFirstDuplicates.Count -eq 1 -and
+                  [string]$wingetFirstDuplicates[0].Source -eq 'winget') 'A WinGet-first Store duplicate was not collapsed.'
+              $differentVersionDuplicates = [System.Collections.Generic.List[object]]::new()
+              $differentVersionDuplicates.Add($wingetTerminalRow)
+              $differentVersionDuplicates.Add([pscustomobject]@{
+                      Source = 'msstore'; Name = 'Windows Terminal'; Id = ''; Version = '1.25.3000.0'; Available = 'Update available'
+                  })
+              $removedDifferentVersion = Remove-WmtUpdateCrossProviderDuplicates -Items $differentVersionDuplicates
+              Assert-True ($removedDifferentVersion -eq 0 -and $differentVersionDuplicates.Count -eq 2) 'A Store row with a different installed version was incorrectly collapsed.'
+              $unknownVersionDuplicates = [System.Collections.Generic.List[object]]::new()
+              $unknownVersionDuplicates.Add($wingetTerminalRow)
+              $unknownVersionDuplicates.Add([pscustomobject]@{
+                      Source = 'msstore'; Name = 'Windows Terminal'; Id = ''; Version = '?'; Available = 'Update available'
+                  })
+              $removedUnknownVersion = Remove-WmtUpdateCrossProviderDuplicates -Items $unknownVersionDuplicates
+              Assert-True ($removedUnknownVersion -eq 0 -and $unknownVersionDuplicates.Count -eq 2) 'An unknown Store installed version was incorrectly collapsed.'
+              $unknownWingetVersionDuplicates = [System.Collections.Generic.List[object]]::new()
+              $unknownWingetVersionDuplicates.Add([pscustomobject]@{
+                      Source = 'winget'; Name = 'Windows Terminal'; Id = 'Microsoft.WindowsTerminal'; Version = 'Unknown'; Available = '1.25.3521.0'
+                  })
+              $unknownWingetVersionDuplicates.Add($storeTerminalRow)
+              $removedUnknownWingetVersion = Remove-WmtUpdateCrossProviderDuplicates -Items $unknownWingetVersionDuplicates
+              Assert-True ($removedUnknownWingetVersion -eq 0 -and $unknownWingetVersionDuplicates.Count -eq 2) 'An unknown WinGet installed version was incorrectly collapsed.'
+              $sameIdDuplicates = [System.Collections.Generic.List[object]]::new()
+              $sameIdDuplicates.Add([pscustomobject]@{
+                      Source = 'winget'; Name = 'WinGet Display Name'; Id = 'Shared.Package.Id'; Version = '1.0'; Available = '2.0'
+                  })
+              $sameIdDuplicates.Add([pscustomobject]@{
+                      Source = 'msstore'; Name = 'Store Display Name'; Id = 'shared.package.id'; Version = '9.9'; Available = 'Update available'
+                  })
+              $removedSameId = Remove-WmtUpdateCrossProviderDuplicates -Items $sameIdDuplicates
+              Assert-True ($removedSameId -eq 1 -and [string]$sameIdDuplicates[0].Source -eq 'winget') 'An exact cross-provider package id match was not collapsed.'
+              # The Store JSONL parser reports a Store product id (for example
+              # 9N0DX20HK701) while WinGet reports the manifest id; the
+              # normalized name + installed version fallback must still collapse
+              # that duplicate.
+              $jsonlStoreIdDuplicates = [System.Collections.Generic.List[object]]::new()
+              $jsonlStoreIdDuplicates.Add($wingetTerminalRow)
+              $jsonlStoreIdDuplicates.Add([pscustomobject]@{
+                      Source = 'msstore'; Name = 'Windows Terminal'; Id = '9N0DX20HK701'; Version = '1.25.3131.0'; Available = 'Update available'
+                  })
+              $removedJsonlStoreId = Remove-WmtUpdateCrossProviderDuplicates -Items $jsonlStoreIdDuplicates
+              Assert-True ($removedJsonlStoreId -eq 1 -and $jsonlStoreIdDuplicates.Count -eq 1 -and
+                  [string]$jsonlStoreIdDuplicates[0].Source -eq 'winget') 'A Store JSONL row with its own product id and matching name/installed version was not collapsed.'
+              # Ambiguous identity (two WinGet rows share the same normalized
+              # name and installed version) fails open and keeps both visible.
+              $ambiguousDuplicates = [System.Collections.Generic.List[object]]::new()
+              $ambiguousDuplicates.Add($wingetTerminalRow)
+              $ambiguousDuplicates.Add([pscustomobject]@{
+                      Source = 'winget'; Name = 'windows-terminal'; Id = 'Microsoft.WindowsTerminal.Canary'; Version = '1.25.3131.0'; Available = '1.25.3521.0'
+                  })
+              $ambiguousDuplicates.Add($storeTerminalRow)
+              $removedAmbiguous = Remove-WmtUpdateCrossProviderDuplicates -Items $ambiguousDuplicates
+              Assert-True ($removedAmbiguous -eq 0 -and $ambiguousDuplicates.Count -eq 3) 'An ambiguous WinGet/Store identity was collapsed instead of remaining visible.'
+              $nonStoreDuplicates = [System.Collections.Generic.List[object]]::new()
+              $nonStoreDuplicates.Add($wingetTerminalRow)
+              $nonStoreDuplicates.Add([pscustomobject]@{
+                      Source = 'npm (global)'; Name = 'Windows Terminal'; Id = 'Windows Terminal'; Version = '1.25.3131.0'; Available = '2.0'
+                  })
+              $removedNonStore = Remove-WmtUpdateCrossProviderDuplicates -Items $nonStoreDuplicates
+              Assert-True ($removedNonStore -eq 0 -and $nonStoreDuplicates.Count -eq 2) 'A non-Windows provider row was incorrectly collapsed with WinGet.'
+              Assert-True ([bool](Test-WmtUpdateCrossProviderDuplicate -LeftItem $storeTerminalRow -RightItem $wingetTerminalRow)) 'The WinGet/Microsoft Store duplicate identity was not recognized.'
+              Assert-True (-not (Test-WmtUpdateCrossProviderDuplicate -LeftItem $storeTerminalRow -RightItem ([pscustomobject]@{
+                              Source = 'winget'; Name = 'Windows Terminal'; Id = 'Microsoft.WindowsTerminal'; Version = '1.0'; Available = '2.0'
+                          }))) 'Two different installed versions were treated as one package.'
           }
           finally {
               try { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
           }
 
-          Write-Host 'PASS: npm prefix errors, visible provider names, and Microsoft Store Update All failures are handled correctly.'
+          Write-Host 'PASS: npm prefix errors, visible provider names, Microsoft Store Update All failures, and cross-provider duplicate rows are handled correctly.'
 
       - name: Test running-application update preflight
         shell: powershell
@@ -1510,6 +1607,8 @@ jobs:
                   'Test-WmtUpdateBlockerTreeTerminationSafety',
                   'Get-WmtRunningUpdateBlockers',
                   'Get-WmtUpdateBlockerMessage',
+                  'Get-WmtUpdatePreflightDisplayIssues',
+                  'Get-WmtUpdatePreflightFailureMessage',
                   'New-WmtRunningApplicationDialog',
                   'Show-WmtRunningApplicationDialog',
                   'Add-WmtUpdateCompletionIssue',
@@ -1605,12 +1704,47 @@ jobs:
                   Assert-True ([bool]$msiMetadata.MappingVerified) 'The exact MSI product-code mapping was not verified.'
                   Assert-True (@($msiMetadata.ExecutablePaths) -contains $msiFixtureExecutable) 'The exact MSI executable path was not retained.'
 
+                  $msiFallbackDirectory = Join-Path $msiFixtureDirectory 'Fallback'
+                  $msiFallbackExecutable = Join-Path $msiFallbackDirectory 'launcher.exe'
+                  [void][System.IO.Directory]::CreateDirectory($msiFallbackDirectory)
+                  [System.IO.File]::WriteAllText($msiFallbackExecutable, 'fixture', [System.Text.UTF8Encoding]::new($false))
                   $unmatchedMsiMetadata = Get-WmtUpdatePackageMetadata `
                       -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Unrelated Display Name'; Id = 'Acme.NotMapped' }) `
                       -InstalledEntries @() `
                       -WingetDetails @($msiDetailsFixture)
                   Assert-True (-not [bool]$unmatchedMsiMetadata.MappingVerified) 'A display-name-only MSI registration was treated as an exact package mapping.'
                   Assert-True (@($unmatchedMsiMetadata.ExecutablePaths).Count -eq 0) 'A display-name-only MSI registration exposed an executable path.'
+
+                  # A damaged MSI executable mapping must still fail closed when
+                  # no exact installed path exists, but an exact registry
+                  # install location/icon already resolved for the package id is
+                  # a safe fallback instead of permanently skipping that update.
+                  function Get-WmtUpdateMsiExecutablePaths {
+                      param([string]$ProductCode)
+                      throw "The MSI executable mapping could not be read for $ProductCode`: ProductInfo,Product,Attribute"
+                  }
+                  $msiFallbackWithoutPath = Get-WmtUpdatePackageMetadata `
+                      -Item ([pscustomobject]@{ Source = 'winget'; Name = 'MSI Fallback'; Id = 'Acme.Msi' }) `
+                      -InstalledEntries @() `
+                      -WingetDetails @($msiDetailsFixture)
+                  Assert-True (-not [bool]$msiFallbackWithoutPath.MappingVerified) 'An unreadable MSI mapping without any exact installed path was treated as verified.'
+                  Assert-True ([string]$msiFallbackWithoutPath.MappingError -match 'MSI executable mapping could not be read') 'The unreadable MSI mapping failure was not exposed when no fallback existed.'
+                  $msiInstalledEntry = [pscustomobject]@{
+                      DisplayName = 'MSI Fallback'
+                      ProductCode = $msiFixtureProductCode
+                      InstallLocation = $msiFallbackDirectory
+                      DisplayIcon = (Join-Path $msiFallbackDirectory 'launcher.exe,0')
+                      UninstallString = ('MsiExec.exe /x ' + $msiFixtureProductCode)
+                  }
+                  $msiFallbackMetadata = Get-WmtUpdatePackageMetadata `
+                      -Item ([pscustomobject]@{ Source = 'winget'; Name = 'MSI Fallback'; Id = 'Acme.Msi' }) `
+                      -InstalledEntries @($msiInstalledEntry) `
+                      -WingetDetails @($msiDetailsFixture)
+                  Assert-True ([bool]$msiFallbackMetadata.MappingVerified) 'An unreadable MSI mapping discarded an exact registry install-location/icon fallback.'
+                  Assert-True ([string]::IsNullOrWhiteSpace([string]$msiFallbackMetadata.MappingError)) 'An unreadable MSI mapping still produced a blocking error despite an exact fallback.'
+                  Assert-True ([string]$msiFallbackMetadata.MappingWarning -match 'MSI executable mapping could not be read') 'The unreadable MSI mapping was not retained as a diagnostic warning.'
+                  Assert-True (@($msiFallbackMetadata.Directories) -contains $msiFallbackDirectory) 'The exact registry install location was lost when the MSI mapping failed.'
+                  Assert-True (@($msiFallbackMetadata.ExecutablePaths) -contains (Join-Path $msiFallbackDirectory 'launcher.exe')) 'The exact registry icon executable was lost when the MSI mapping failed.'
               }
               finally {
                   Remove-Item -LiteralPath 'Function:\Get-WmtUpdateMsiExecutablePaths' -Force -ErrorAction SilentlyContinue
@@ -2153,6 +2287,7 @@ jobs:
               $script:testPreflightLog = [System.Collections.Generic.List[string]]::new()
               function Get-WmtUpdateInstalledApplicationEntries { return @() }
               $script:testMetadataFailureIds = @()
+              $script:testMetadataWarningIds = @()
               function Get-WmtUpdateWingetPackageDetails {
                   param([string[]]$PackageIds = @())
                   return @()
@@ -2166,6 +2301,7 @@ jobs:
                       [string]$WingetDetailsError = ''
                   )
                   $mappingFailed = @($script:testMetadataFailureIds) -contains [string]$Item.Id
+                  $mappingWarned = @($script:testMetadataWarningIds) -contains [string]$Item.Id
                   return [pscustomobject]@{
                       PackageKey = Get-WmtUpdateItemKey -Item $Item
                       Source = [string]$Item.Source
@@ -2175,6 +2311,7 @@ jobs:
                       ExecutablePaths = @()
                       MappingVerified = -not $mappingFailed
                       MappingError = if ($mappingFailed) { 'simulated package mapping failure' } else { '' }
+                      MappingWarning = if ($mappingWarned) { 'simulated unreadable MSI executable mapping' } else { '' }
                   }
               }
               function Get-WmtUpdateProcessSnapshot { return @([pscustomobject]@{ ProcessId = 1; ParentProcessId = 0; Name = 'fixture.exe'; ExecutablePath = 'C:\fixture.exe'; CreationDate = [datetime]::UtcNow }) }
@@ -2245,7 +2382,44 @@ jobs:
               Assert-True (@($mappingFailureResult.BlockedItems).Count -eq 1 -and [string]$mappingFailureResult.BlockedItems[0].Id -eq 'Acme.MappingFailure') 'A package mapping failure did not block only the affected standard WinGet update.'
               Assert-True (@($mappingFailureResult.AllowedItems).Count -eq 2) 'A package mapping failure blocked unaffected updates.'
               Assert-True ([string]$mappingFailureResult.ErrorMessage -match 'mapping failure') 'A package mapping failure was not reported.'
+
+              # The modal must name the actual skipped package and count rather
+              # than claiming the whole WinGet update group was skipped.
+              $singleSkipMessage = Get-WmtUpdatePreflightFailureMessage `
+                  -BlockedItems @($mappingFailedUpdate) `
+                  -Blockers @() `
+                  -ErrorMessage ([string]$mappingFailureResult.ErrorMessage) `
+                  -HasRemainingItems $true
+              Assert-True ($singleSkipMessage -match 'Mapping Failed App' -and
+                  $singleSkipMessage -match "That update was skipped; other selected updates can continue\." -and
+                  $singleSkipMessage -notmatch 'selected standard WinGet updates') 'The running-application failure dialog overstated a single skipped package.'
+              $noRemainingMessage = Get-WmtUpdatePreflightFailureMessage `
+                  -BlockedItems @($mappingFailedUpdate) `
+                  -Blockers @() `
+                  -ErrorMessage 'simulated failure' `
+                  -HasRemainingItems $false
+              Assert-True ($noRemainingMessage -match 'Mapping Failed App' -and
+                  $noRemainingMessage -match 'no updates were started') 'The running-application failure dialog omitted the single-package no-work outcome.'
+              $groupSkipMessage = Get-WmtUpdatePreflightFailureMessage `
+                  -BlockedItems @($mappingFailedUpdate, $mappingUnaffectedUpdate) `
+                  -Blockers @() `
+                  -ErrorMessage 'simulated failure' `
+                  -HasRemainingItems $false
+              Assert-True ($groupSkipMessage -match '2 selected standard WinGet updates' -and
+                  $groupSkipMessage -match 'Mapping Failed App' -and
+                  $groupSkipMessage -match 'Mapping Unaffected App' -and
+                  $groupSkipMessage -match 'no updates were started') 'The running-application failure dialog did not name and count all skipped packages.'
+
+              # An unreadable MSI mapping with an exact registry fallback remains
+              # eligible and logs a warning instead of skipping the package.
               $script:testMetadataFailureIds = @()
+              $script:testMetadataWarningIds = @('Acme.MappingWarning')
+              $script:testPreflightLog.Clear()
+              $mappingWarningUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Mapping Warning App'; Id = 'Acme.MappingWarning' }
+              $mappingWarningResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($mappingWarningUpdate)
+              Assert-True (@($mappingWarningResult.BlockedItems).Count -eq 0 -and @($mappingWarningResult.AllowedItems).Count -eq 1) 'An MSI mapping warning with an exact fallback still blocked the update.'
+              Assert-True (@($script:testPreflightLog | Where-Object { $_ -match 'using the exact registry install location/executable fallback' -and $_ -match 'simulated unreadable MSI executable mapping' }).Count -eq 1) 'The MSI mapping fallback warning was not logged.'
+              $script:testMetadataWarningIds = @()
 
               $blockedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Blocked App'; Id = 'Acme.Blocked' }
               $unaffectedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Unaffected App'; Id = 'Acme.Unaffected' }
@@ -2371,6 +2545,10 @@ jobs:
               Assert-True ($launcherText -match '\$uniqueItems\s*=\s*@\(\$processPreflight\.AllowedItems\)') 'The update launcher does not remove blocked items after preflight filtering.'
               Assert-True ($launcherText -match 'WmtActionIndex[^\r\n]+\$actionIndex\s*\+\s*1') 'The update launcher does not reindex action items after preflight filtering.'
               Assert-True ($launcherText -match 'Group-WmtUpdateActionItemsByProvider -Items \$uniqueItems') 'The update launcher does not regroup items after preflight filtering.'
+              Assert-True ($launcherText -match 'Get-WmtUpdatePreflightFailureMessage' -and
+                  $launcherText -match '-BlockedItems\s+@\(\$preflightBlockedItems\)' -and
+                  $launcherText -match '-HasRemainingItems') 'The update launcher dialog does not use the actual skipped-package details.'
+              Assert-True ($launcherText -notmatch 'Those WinGet updates were skipped') 'The update launcher dialog still uses the group-wide skip wording.'
               $rootScriptBlock = $ast.EndBlock
               $topLevelReturns = @($ast.FindAll({
                       param($node)
@@ -3463,6 +3641,11 @@ jobs:
                           $candidate -is [Management.Automation.Language.CommandAst]
                       }, $true) | ForEach-Object { $_.GetCommandName() })
                   Assert ($scanFinalizerCommandNames -contains 'Set-WmtUpdateScanCompletionStatusUi') 'The production Package Updates scan finalizer does not use the retained-result status boundary.'
+                  $scanFinalizerText = $scanFinalizerAst.Extent.Text
+                  $crossProviderSweepIndex = $scanFinalizerText.IndexOf('Remove-WmtUpdateCrossProviderDuplicates')
+                  $scanCompletionIndex = $scanFinalizerText.IndexOf('Get-WmtUpdateScanCompletion')
+                  Assert ($crossProviderSweepIndex -ge 0 -and $scanCompletionIndex -gt $crossProviderSweepIndex) 'The production Package Updates scan finalizer counts rows before removing cross-provider duplicates.'
+                  Assert ($scanFinalizerText -match 'Get-WmtUpdateScanCompletion[\s\S]*?-UpdateCount\s+\$lstWinget\.Items\.Count') 'The production Package Updates scan finalizer does not count the deduplicated visible rows.'
 
                   # Keep the reason longer than the legacy 700-character detail
                   # cap so the yellow error row must retain it exactly.
