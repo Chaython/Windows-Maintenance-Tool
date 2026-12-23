@@ -66562,6 +66562,7 @@ $startProviderAction = {
                 else {
                     Write-GuiLog "[$($state.ProviderName)] $($state.Action) exited with code $($state.ExitCode)."
                 }
+                $state.CompletionLogged = $true
             }
 
             if (-not $state.RefreshCompleted) {

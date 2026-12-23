@@ -2632,9 +2632,10 @@ jobs:
         run: |
           # Legendary never refreshes its own install record when the Epic Games
           # Store updates a game, so `list-installed --check-updates` keeps
-          # reporting a pending update for a build that the Epic launcher has
-          # already installed. WMT must reconcile the launcher's install state
-          # before it reports a pending Epic update.
+          # reporting a pending update after the Epic launcher has installed that
+          # exact build. WMT keeps the row in that case so Legendary can verify
+          # the install and refresh its stale record, while still suppressing an
+          # update when EGS is ahead of the newest build Legendary offers.
           $ErrorActionPreference = 'Stop'
           $repoRoot = (Get-Location).Path
           $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
@@ -2847,7 +2848,8 @@ jobs:
                   })
 
               $updatedRows = @($workerRows | Where-Object { [string]$_.Id -eq 'EpicUpdatedGame' })
-              Assert-True ($updatedRows.Count -eq 0) 'The Epic-updated game was still reported as a pending update.'
+              Assert-True ($updatedRows.Count -eq 1) 'The Epic-updated game row was not kept for Legendary to verify and refresh its stale install record.'
+              Assert-True ([string]$updatedRows[0].Version -eq '1.00 (CL 100)' -and [string]$updatedRows[0].Available -eq '2.00 (CL 200)') 'The Epic-updated game row did not retain the stale-record update details.'
               $pendingRows = @($workerRows | Where-Object { [string]$_.Id -eq 'EpicPendingGame' })
               Assert-True ($pendingRows.Count -eq 1) 'The game with a real pending update was dropped.'
               # A game that shares the updated game's install folder cannot be
@@ -3212,7 +3214,8 @@ jobs:
           $script:WmtTestRunspacePool.ApartmentState = 'STA'
           $script:WmtTestRunspacePool.Open()
           function Get-WmtReadyRunspacePool { param([string]$PoolKind = 'Background') return $script:WmtTestRunspacePool }
-          function Write-GuiLog { param($Message) }
+          $script:WptTestLog = [Collections.Generic.List[string]]::new()
+          function Write-GuiLog { param($Message) [void]$script:WptTestLog.Add([string]$Message) }
           $failures = [Collections.Generic.List[string]]::new()
           function Assert([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
           function Test-Case([string]$Name, [scriptblock]$Body) {
@@ -5624,6 +5627,7 @@ jobs:
                   $monitorState = $monitor
                   $callback = Invoke-Expression $tickRegistration.Arguments[0].Extent.Text
                   $monitors[$monitor.Key] = $monitor
+                  $script:WptTestLog.Clear()
                   $timer.Start()
                   try {
                       & $callback $timer ([EventArgs]::Empty)
@@ -5650,6 +5654,9 @@ jobs:
                       Assert ($status.Refreshed) 'Provider status was not refreshed after completion.'
                       Assert ($statusCache.ProviderTest.Installed) 'Provider installed-state cache was not updated after exit.'
                       Assert ($statusCache.ProviderTest.ExitCode -eq $exitCode) 'Provider exit code was not preserved.'
+                      $expectedCompletionLog = if ($exitCode -eq 0) { '[Test provider] Install completed.' } else { '[Test provider] Install exited with code 1.' }
+                      Assert ([bool]$monitor.CompletionLogged) 'Provider completion state was not marked as logged.'
+                      Assert (@($script:WptTestLog | Where-Object { $_ -eq $expectedCompletionLog }).Count -eq 1) 'Provider completion was not logged exactly once while installed-state detection completed.'
                   }
                   finally {
                       $timer.Stop()
