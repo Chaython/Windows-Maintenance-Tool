@@ -78597,6 +78597,9 @@ try {
         Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Catalog' -Current ([string]$dev.Device) -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
     }
     # Secondary source: driver updates Windows Update itself offers.
+    if (-not $result.StoppedEarly -and $stopFlagPath -and (Test-Path -LiteralPath $stopFlagPath)) {
+        $result.StoppedEarly = $true
+    }
     if (-not $result.StoppedEarly -and (Get-Date) -le $deadline) {
         Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'WindowsUpdate' -Current '' -Done $done -Total $total -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
         try {
@@ -78606,6 +78609,10 @@ try {
             $wu = $searcher.Search("IsInstalled=0 and Type='Driver'")
             $wuCount = 0
             foreach ($u in @($wu.Updates)) {
+                if ($stopFlagPath -and (Test-Path -LiteralPath $stopFlagPath)) {
+                    $result.StoppedEarly = $true
+                    break
+                }
                 $wuCount = $wuCount + 1
                 $wuTitle = ''
                 try { $wuTitle = [string]$u.Title } catch {}
@@ -78625,6 +78632,9 @@ try {
                     UpdateGuid = ''
                 })
             }
+            if (-not $result.StoppedEarly -and $stopFlagPath -and (Test-Path -LiteralPath $stopFlagPath)) {
+                $result.StoppedEarly = $true
+            }
             $result.WuCount = $wuCount
         }
         catch {
@@ -78637,6 +78647,13 @@ catch {
     [void]$result.Errors.Add($_.Exception.Message)
 }
 finally {
+    if ($result.StoppedEarly) {
+        # Devices the worker never reached are still in their skeleton state;
+        # mark them cancelled so a partial result never shows phantom work.
+        foreach ($r in $result.Rows) {
+            if ([string]$r.Status -eq 'Checking...') { $r.Status = 'Not checked (cancelled)' }
+        }
+    }
     $result.Finished = $true
     Write-WmtDriverUpdateScanState -ScanResult $result -Phase 'Done' -Current '' -Done $result.DeviceCount -Total $result.DeviceCount -StopFlag $stopFlagPath -ProgPath $progressPath -CachePath $cachePath
 }

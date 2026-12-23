@@ -6497,6 +6497,88 @@ jobs:
               try { Remove-Item -LiteralPath $tempInf -Force -ErrorAction SilentlyContinue } catch {}
           }
           Write-Host 'OK: native driver installer source compiles and reports Win32 failure details without modifying devices.'
+      - name: Smoke test driver update scanner cancellation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [System.IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+          $tokens = $null; $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) { throw 'WMT-GUI.ps1 failed to parse.' }
+          $fn = $ast.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $n.Name -eq 'Get-WmtDriverUpdateScanWorkerScript'
+              }, $true)
+          if (-not $fn) { throw 'Get-WmtDriverUpdateScanWorkerScript is missing.' }
+          $assign = $fn.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $n.Left.Extent.Text -eq '$workerTemplate'
+              }, $true)
+          if (-not $assign) { throw 'Driver update scan worker template is missing.' }
+          $template = [string]$assign.Right.Expression.Value
+          $injected = @'
+          function Get-WmtNormalizedDriverHardwareId { param([string]$DeviceId) return $DeviceId }
+          function Get-WmtDriverUpdateScanUserAgent { return 'WMT-Test' }
+          function Get-WmtDriverVersionObject {
+              param([string]$VersionText)
+              if ([string]::IsNullOrWhiteSpace($VersionText)) { return $null }
+              $v = $null
+              if ([version]::TryParse($VersionText.Trim(), [ref]$v)) { return $v }
+              return $null
+          }
+          function Get-WmtCatalogBestMatch {
+              param([object[]]$Rows)
+              $r = @($Rows)[0]
+              return [pscustomobject]@{ Row = $r; Version = [version]'2.0'; Date = [datetime]'2024-01-02' }
+          }
+          function Get-WmtDriverUpdateScanDevices {
+              return @(
+                  [pscustomobject]@{ DeviceId='A'; Device='Dev A'; Provider='P'; CurrentVersion='1.0'; CurrentDate='2020-01-01'; InfName='oem1.inf'; HardwareId='PCI\VEN_1' },
+                  [pscustomobject]@{ DeviceId='B'; Device='Dev B'; Provider='P'; CurrentVersion='1.0'; CurrentDate='2020-01-01'; InfName='oem2.inf'; HardwareId='PCI\VEN_2' },
+                  [pscustomobject]@{ DeviceId='C'; Device='Dev C'; Provider='P'; CurrentVersion='1.0'; CurrentDate='2020-01-01'; InfName='oem3.inf'; HardwareId='PCI\VEN_3' }
+              )
+          }
+          function Get-WmtCatalogSearchRows {
+              param([string]$HardwareId, [string]$UserAgent, [int]$TimeoutSec = 20)
+              if ($HardwareId -eq 'PCI\VEN_1') {
+                  $row = [pscustomobject]@{ Guid='g1'; Title='Dev A'; Products='P'; Class='Display'; DateText='1/2/2024'; Version='2.0'; Size='1 MB' }
+                  return [pscustomobject]@{ HasResultsTable = $true; Rows = @($row) }
+              }
+              if ($HardwareId -eq 'PCI\VEN_2') {
+                  [System.IO.File]::WriteAllText($global:WmtDriverCancelStopFlag, 'stop')
+                  return [pscustomobject]@{ HasResultsTable = $true; Rows = @() }
+              }
+              throw 'The worker queried a device after cancellation.'
+          }
+          '@
+          $workerScript = $template.Replace('__WMT_DRIVER_UPDATE_FUNCTIONS__', $injected)
+          $sb = [scriptblock]::Create($workerScript)
+          $tmp = Join-Path $env:TEMP ('wmt-driver-scan-cancel-' + [guid]::NewGuid().ToString('N'))
+          [void](New-Item -ItemType Directory -Path $tmp -Force)
+          $stopPath = Join-Path $tmp 'stop.flag'
+          $progressPath = Join-Path $tmp 'progress.json'
+          $cachePath = Join-Path $tmp 'cache.json'
+          $global:WmtDriverCancelStopFlag = $stopPath
+          try {
+              $result = & $sb $stopPath $progressPath $cachePath
+              $rows = @($result.Rows)
+              $rowA = @($rows | Where-Object { [string]$_.DeviceId -eq 'A' }) | Select-Object -First 1
+              $rowB = @($rows | Where-Object { [string]$_.DeviceId -eq 'B' }) | Select-Object -First 1
+              $rowC = @($rows | Where-Object { [string]$_.DeviceId -eq 'C' }) | Select-Object -First 1
+              if (-not $rowA -or [string]$rowA.Status -ne 'Update available') { throw 'The resolved device before cancellation lost its update status.' }
+              if (-not $rowB -or [string]$rowB.Status -ne 'Not checked (cancelled)') { throw "The device being checked at cancellation had status '$($rowB.Status)'." }
+              if (-not $rowC -or [string]$rowC.Status -ne 'Not checked (cancelled)') { throw "An unreached device kept phantom status '$($rowC.Status)' after cancellation." }
+              if (-not [bool]$result.StoppedEarly) { throw 'The cancelled scan did not report StoppedEarly.' }
+              $cached = Get-Content -Raw -LiteralPath $cachePath | ConvertFrom-Json
+              if (@($cached.Rows | Where-Object { [string]$_.Status -eq 'Checking...' }).Count -ne 0) { throw 'The saved partial cache still contains Checking... rows.' }
+          }
+          finally {
+              Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-Variable -Name WmtDriverCancelStopFlag -Scope Global -ErrorAction SilentlyContinue
+          }
+          Write-Host 'OK: driver update scanner cancellation marks unreached devices cancelled and keeps resolved rows.'
       - name: Smoke test Disk Usage Analyzer scanner, navigation and handler safety
         shell: powershell
         run: |
