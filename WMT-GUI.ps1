@@ -185,10 +185,272 @@ if ([string]::IsNullOrWhiteSpace($script:WmtRootPath)) {
 $script:WmtRootPath = (Get-Location).Path
 }
 
+# Compiled C# snippets are cached under data\c so startup only pays the
+# CodeDom/csc compile cost on the first run (or after the source/runtime
+# changes). Loading the compiled assembly from disk is a few milliseconds.
+$script:WmtCompiledTypeCacheDirectory = $null
+
+function Get-WmtCompiledTypeCacheDirectory {
+if (-not [string]::IsNullOrWhiteSpace([string]$script:WmtCompiledTypeCacheDirectory)) {
+    return [string]$script:WmtCompiledTypeCacheDirectory
+}
+$dataPath = $null
+try {
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:DataDir) -and
+        [System.IO.Directory]::Exists([string]$script:DataDir)) {
+        $dataPath = [string]$script:DataDir
+    }
+}
+catch {}
+if ([string]::IsNullOrWhiteSpace($dataPath)) {
+    $getDataCommand = Get-Command -Name Get-DataPath -CommandType Function -ErrorAction SilentlyContinue
+    if ($getDataCommand) {
+        try { $dataPath = [string](Get-DataPath) } catch {}
+    }
+}
+if ([string]::IsNullOrWhiteSpace($dataPath)) {
+    $root = [string]$script:WmtRootPath
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        foreach ($candidate in @($script:WmtLaunchPath, $script:WmtScriptPath, $PSCommandPath)) {
+            if ([string]::IsNullOrWhiteSpace([string]$candidate)) { continue }
+            try {
+                $root = Split-Path -Parent ([string]$candidate)
+                if (-not [string]::IsNullOrWhiteSpace($root)) { break }
+            }
+            catch {}
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        # Worker runspaces do not inherit the main script's variables; reuse
+        # the cache directory the main session already resolved in this process.
+        try {
+            $sharedCachePath = [string][System.AppDomain]::CurrentDomain.GetData("Wmt.CompiledTypeCacheDirectory")
+            if (-not [string]::IsNullOrWhiteSpace($sharedCachePath)) {
+                $script:WmtCompiledTypeCacheDirectory = $sharedCachePath
+                return $sharedCachePath
+            }
+        }
+        catch {}
+        $root = (Get-Location).Path
+    }
+    $dataPath = Join-Path $root "data"
+}
+try {
+    $cachePath = Join-Path $dataPath "c"
+    try { [System.AppDomain]::CurrentDomain.SetData("Wmt.CompiledTypeCacheDirectory", $cachePath) } catch {}
+    if (-not [System.IO.Directory]::Exists($cachePath)) {
+        [void][System.IO.Directory]::CreateDirectory($cachePath)
+    }
+    $script:WmtCompiledTypeCacheDirectory = $cachePath
+    return $cachePath
+}
+catch {
+    return ""
+}
+}
+
+function Add-WmtCachedType {
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$TypeDefinition,
+    [string[]]$ReferencedAssemblies = @(),
+    [string]$Language = "CSharp",
+    [string]$CompilerOptions = "",
+    [string]$CacheTag = "type",
+    [string]$CacheDirectory = "",
+    [switch]$PassThru
+)
+
+$cacheResult = [PSCustomObject]@{
+    CacheHit  = $false
+    CachePath = ""
+    Status    = "fallback"
+}
+
+$safeTag = ([string]$CacheTag -replace '[^A-Za-z0-9_.-]', '_')
+if ([string]::IsNullOrWhiteSpace($safeTag)) { $safeTag = "type" }
+
+try {
+    if (-not $PSBoundParameters.ContainsKey("CacheDirectory")) {
+        $cacheDirectoryCommand = Get-Command -Name Get-WmtCompiledTypeCacheDirectory -CommandType Function -ErrorAction SilentlyContinue
+        if ($cacheDirectoryCommand) {
+            $CacheDirectory = [string](Get-WmtCompiledTypeCacheDirectory)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$CacheDirectory) -and
+        -not [string]::IsNullOrWhiteSpace($TypeDefinition)) {
+        if (-not [System.IO.Directory]::Exists($CacheDirectory)) {
+            [void][System.IO.Directory]::CreateDirectory($CacheDirectory)
+        }
+
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $keyBuilder = [System.Text.StringBuilder]::new()
+            [void]$keyBuilder.Append("wmt-type-cache-v1`n")
+            [void]$keyBuilder.Append("language=").Append([string]$Language).Append("`n")
+            [void]$keyBuilder.Append("compiler=").Append([string]$CompilerOptions).Append("`n")
+            [void]$keyBuilder.Append("runtime=").Append([Environment]::Version.ToString()).Append("`n")
+            [void]$keyBuilder.Append("bits=").Append([IntPtr]::Size).Append("`n")
+            try { [void]$keyBuilder.Append("ps=").Append([string]$PSVersionTable.PSVersion).Append("`n") } catch {}
+            try { [void]$keyBuilder.Append("edition=").Append([string]$PSVersionTable.PSEdition).Append("`n") } catch {}
+            try {
+                [void]$keyBuilder.Append("runtimeDir=").Append([System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()).Append("`n")
+            }
+            catch {}
+            try {
+                $coreAssembly = [object].Assembly
+                if ($coreAssembly -and -not [string]::IsNullOrWhiteSpace($coreAssembly.Location) -and
+                    [System.IO.File]::Exists($coreAssembly.Location)) {
+                    $coreInfo = [System.IO.FileInfo]::new($coreAssembly.Location)
+                    [void]$keyBuilder.Append("core=").Append($coreAssembly.FullName).Append("|").Append($coreInfo.Length).Append("|").Append($coreInfo.LastWriteTimeUtc.Ticks).Append("`n")
+                }
+            }
+            catch {}
+            foreach ($reference in @($ReferencedAssemblies)) {
+                if ([string]::IsNullOrWhiteSpace([string]$reference)) { continue }
+                $referenceText = [string]$reference
+                [void]$keyBuilder.Append("ref=").Append($referenceText)
+                try {
+                    if ([System.IO.File]::Exists($referenceText)) {
+                        $referenceInfo = [System.IO.FileInfo]::new($referenceText)
+                        [void]$keyBuilder.Append("|").Append($referenceInfo.Length).Append("|").Append($referenceInfo.LastWriteTimeUtc.Ticks)
+                    }
+                }
+                catch {}
+                [void]$keyBuilder.Append("`n")
+            }
+            [void]$keyBuilder.Append("sourceLength=").Append($TypeDefinition.Length).Append("`n")
+            [void]$keyBuilder.Append($TypeDefinition)
+            $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($keyBuilder.ToString()))
+            $hash = ([BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+        }
+        finally {
+            $sha.Dispose()
+        }
+
+        $cachePath = Join-Path $CacheDirectory ("{0}-{1}.dll" -f $safeTag, $hash.Substring(0, 32))
+        $cacheResult.CachePath = $cachePath
+
+        $cacheUsable = $false
+        try {
+            $cacheFileExists = [System.IO.File]::Exists($cachePath)
+            $cacheUsable = $cacheFileExists -and
+                ([System.IO.FileInfo]::new($cachePath).Length -gt 0)
+            if (-not $cacheUsable -and $cacheFileExists) {
+                try {
+                    [System.IO.File]::SetAttributes($cachePath, [System.IO.FileAttributes]::Normal)
+                    [System.IO.File]::Delete($cachePath)
+                }
+                catch {}
+            }
+        }
+        catch {}
+        if ($cacheUsable) {
+            try {
+                [void][System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($cachePath))
+                $cacheResult.CacheHit = $true
+                $cacheResult.Status = "hit"
+            }
+            catch {
+                try {
+                    [System.IO.File]::SetAttributes($cachePath, [System.IO.FileAttributes]::Normal)
+                    [System.IO.File]::Delete($cachePath)
+                }
+                catch {}
+            }
+        }
+
+        if (-not $cacheResult.CacheHit) {
+            $tempPath = Join-Path $CacheDirectory ("{0}-tmp-{1}-{2}.dll" -f $safeTag, $PID, [Guid]::NewGuid().ToString("N").Substring(0, 12))
+            $compiled = $false
+            try {
+                $compileParams = @{
+                    TypeDefinition  = $TypeDefinition
+                    OutputAssembly  = $tempPath
+                    OutputType      = "Library"
+                    ErrorAction     = "Stop"
+                }
+                if (-not [string]::IsNullOrWhiteSpace([string]$Language)) {
+                    $compileParams["Language"] = $Language
+                }
+                if ($ReferencedAssemblies -and @($ReferencedAssemblies).Count -gt 0) {
+                    $compileParams["ReferencedAssemblies"] = [string[]]$ReferencedAssemblies
+                }
+                if (-not [string]::IsNullOrWhiteSpace([string]$CompilerOptions)) {
+                    $compileParams["CompilerOptions"] = $CompilerOptions
+                }
+                Add-Type @compileParams
+                $compiled = $true
+            }
+            catch {
+                $compiled = $false
+            }
+            if ($compiled) {
+                try {
+                    if (-not [System.IO.File]::Exists($cachePath)) {
+                        [System.IO.File]::Move($tempPath, $cachePath)
+                    }
+                }
+                catch {
+                    # Another process may have populated the same hash first.
+                    try { if (-not [System.IO.File]::Exists($cachePath)) { $compiled = $false } } catch { $compiled = $false }
+                }
+            }
+            try {
+                if ([System.IO.File]::Exists($tempPath)) { [System.IO.File]::Delete($tempPath) }
+            }
+            catch {}
+            if ($compiled) {
+                try {
+                    [void][System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($cachePath))
+                    $cacheResult.Status = "compiled"
+                }
+                catch {
+                    try {
+                        [System.IO.File]::SetAttributes($cachePath, [System.IO.FileAttributes]::Normal)
+                        [System.IO.File]::Delete($cachePath)
+                    }
+                    catch {}
+                }
+            }
+        }
+
+        if ($cacheResult.CacheHit -or $cacheResult.Status -eq "compiled") {
+            # Keep one compiled file per tag; stale versions are best-effort.
+            try {
+                $expectedPattern = "^" + [regex]::Escape($safeTag) + "-[0-9a-f]{32}\.dll$"
+                foreach ($existing in [System.IO.Directory]::GetFiles($CacheDirectory, "$safeTag-*.dll")) {
+                    if ([string]::Equals($existing, $cachePath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                    if ([System.IO.Path]::GetFileName($existing) -notmatch $expectedPattern) { continue }
+                    try { [System.IO.File]::Delete($existing) } catch {}
+                }
+            }
+            catch {}
+            if ($PassThru) { return $cacheResult }
+            return
+        }
+    }
+}
+catch {}
+
+$fallbackParams = @{ TypeDefinition = $TypeDefinition }
+if ($ReferencedAssemblies -and @($ReferencedAssemblies).Count -gt 0) {
+    $fallbackParams["ReferencedAssemblies"] = [string[]]$ReferencedAssemblies
+}
+if (-not [string]::IsNullOrWhiteSpace([string]$Language)) {
+    $fallbackParams["Language"] = $Language
+}
+if (-not [string]::IsNullOrWhiteSpace([string]$CompilerOptions)) {
+    $fallbackParams["CompilerOptions"] = $CompilerOptions
+}
+Add-Type @fallbackParams
+if ($PassThru) { return $cacheResult }
+}
+
 # HIDE CONSOLE + DPI + TOKEN MANIPULATOR (consolidated into one Add-Type call)
 # This prevents crashes if you run the script twice in the same session
 if (-not ([System.Management.Automation.PSTypeName]'WmtNativeStartup.Native').Type) {
-Add-Type -TypeDefinition @'
+Add-WmtCachedType -CacheTag "startup-native" -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace WmtNativeStartup {
@@ -241,7 +503,7 @@ public class TokenManipulator {
 $script:WmtAppUserModelId = "ios12checker.WindowsMaintenanceTool"
 $script:WmtTaskbarAppUserModelId = $script:WmtAppUserModelId
 if (-not ([System.Management.Automation.PSTypeName]'WmtTaskbarAppId.Native').Type) {
-    Add-Type -TypeDefinition @'
+    Add-WmtCachedType -CacheTag "taskbar-appid" -TypeDefinition @'
 using System.Runtime.InteropServices;
 namespace WmtTaskbarAppId {
     public static class Native {
@@ -253,7 +515,7 @@ namespace WmtTaskbarAppId {
 }
 try { [void][WmtTaskbarAppId.Native]::SetCurrentProcessExplicitAppUserModelID($script:WmtTaskbarAppUserModelId) } catch {}
 if (-not ([System.Management.Automation.PSTypeName]'WmtTaskbarWindowAppId.Native').Type) {
-    Add-Type -TypeDefinition @'
+    Add-WmtCachedType -CacheTag "taskbar-window-appid" -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace WmtTaskbarWindowAppId {
@@ -340,7 +602,7 @@ namespace WmtTaskbarWindowAppId {
 # compile cost on the UI thread.
 try {
     if (-not ("WmtMemoryNative" -as [type])) {
-        Add-Type -TypeDefinition @'
+        Add-WmtCachedType -CacheTag "memory-native" -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class WmtMemoryNative {
@@ -378,7 +640,7 @@ if (-not (([System.Management.Automation.PSTypeName]'WmtJsonCharScanner').Type -
             ([System.Management.Automation.PSTypeName]'WmtSteamAppList').Type -and
             ([System.Management.Automation.PSTypeName]'WmtPypiIndex').Type)) {
 try {
-Add-Type -TypeDefinition @'
+Add-WmtCachedType -CacheTag "json-readers" -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -982,7 +1244,7 @@ catch { try { Write-Verbose "JSON readers unavailable: $($_.Exception.Message)" 
 # display text) while doing the lookups through hash tables.
 if (-not ([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type) {
 try {
-Add-Type -TypeDefinition @'
+Add-WmtCachedType -CacheTag "ignored-names" -TypeDefinition @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -4596,7 +4858,7 @@ if ('Wmt.Providers.Detector' -as [type]) {
     return $true
 }
 try {
-    Add-Type -TypeDefinition $script:WmtProviderDetectorSource -Language CSharp -ErrorAction Stop
+    Add-WmtCachedType -TypeDefinition $script:WmtProviderDetectorSource -Language CSharp -CacheTag "provider-detector" -ErrorAction Stop
     $script:WmtProviderDetectorReady = $true
     return $true
 }
@@ -5171,7 +5433,7 @@ try {
     [System.Threading.Monitor]::Enter($typeLock)
     try {
         if (-not ([System.Management.Automation.PSTypeName]'WmtProcessCapture.BoundedStreamReader').Type) {
-            Add-Type -TypeDefinition @'
+            $captureSource = @'
 using System;
 using System.IO;
 using System.Text;
@@ -5228,6 +5490,12 @@ namespace WmtProcessCapture {
     }
 }
 '@
+            if (Get-Command -Name Add-WmtCachedType -CommandType Function -ErrorAction SilentlyContinue) {
+                Add-WmtCachedType -CacheTag "process-capture" -TypeDefinition $captureSource -ErrorAction Stop
+            }
+            else {
+                Add-Type -TypeDefinition $captureSource -ErrorAction Stop
+            }
         }
     }
     finally { [System.Threading.Monitor]::Exit($typeLock) }
@@ -8134,7 +8402,13 @@ namespace WmtDriverInstall
     }
     if ($PSVersionTable.PSVersion.Major -ge 6) { $addTypeArgs['CompilerOptions'] = @('/langversion:5') }
     try {
-        Add-Type @addTypeArgs
+        $cachedTypeCommand = Get-Command -Name Add-WmtCachedType -CommandType Function -ErrorAction SilentlyContinue
+        if ($cachedTypeCommand) {
+            Add-WmtCachedType -CacheTag 'driver-install' @addTypeArgs
+        }
+        else {
+            Add-Type @addTypeArgs
+        }
     }
     catch {
         $compileError = $_.Exception.Message
@@ -8223,7 +8497,8 @@ $script:WmtRunspaceSharedHelperNames = @(
     "Get-WmtPythonExecutablePath", "ConvertTo-WmtPipPackageKey",
     "ConvertFrom-WmtPipCheckText", "Get-WmtPipDependencyState",
     "Compare-WmtPipDependencyState", "Get-WmtPipCandidateConstraintConflicts",
-    "Get-WmtPipUpdateItemsSortedByDependency"
+    "Get-WmtPipUpdateItemsSortedByDependency",
+    "Get-WmtCompiledTypeCacheDirectory", "Add-WmtCachedType"
 )
 # Other feature tests create runspaces before the pagefile helpers are loaded.
 # Register only functions present in the calling session.
@@ -11227,7 +11502,7 @@ param(
 
 try {
     if (-not ("Wmt.Native.ModernFolderPicker" -as [type])) {
-        Add-Type -TypeDefinition @'
+        Add-WmtCachedType -CacheTag "folder-picker" -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -11433,7 +11708,7 @@ if ($themeDebug) {
 }
 try {
     if (-not ("Wmt.Native.DwmTheme" -as [type])) {
-        Add-Type -TypeDefinition @'
+        Add-WmtCachedType -CacheTag "dwm-theme" -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -16626,7 +16901,7 @@ catch {
 
 try {
     if (-not ("WmtMemoryNative" -as [type])) {
-        Add-Type -TypeDefinition @"
+        Add-WmtCachedType -CacheTag "memory-native" -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class WmtMemoryNative {
@@ -16766,7 +17041,7 @@ try {
 
     try {
         if (-not ("WmtMemoryNative" -as [type])) {
-            Add-Type -TypeDefinition @"
+            Add-WmtCachedType -CacheTag "memory-native" -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class WmtMemoryNative {
@@ -16794,7 +17069,7 @@ function Initialize-WmtShellIconSupport {
 if ($script:WmtShellIconSupportReady) { return $true }
 try {
     if (-not ([System.Management.Automation.PSTypeName]'WmtIconProbe').Type) {
-        Add-Type -TypeDefinition @"
+        Add-WmtCachedType -CacheTag "icon-probe" -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 
@@ -17046,7 +17321,7 @@ if ($toastApiAvailable) {
 
 try {
     if (-not ([System.Management.Automation.PSTypeName]'WmtNotifications.DesktopToastShortcut').Type) {
-        Add-Type -TypeDefinition @"
+        Add-WmtCachedType -CacheTag "toast-shortcut" -TypeDefinition @"
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -23401,6 +23676,8 @@ $script:WmtCleanerAcceleratorState = @{
     PowerShell    = $null
     Invocation    = $null
     CompileMs     = 0
+    CacheHit      = $false
+    CacheStatus   = ""
     LastError     = ""
 }
 
@@ -23456,6 +23733,15 @@ function Close-WmtCleanerAcceleratorTask {
         if ($state.PowerShell -and $state.Invocation) {
             $output = @($state.PowerShell.EndInvoke($state.Invocation))
             if ($output.Count -gt 0) {
+                foreach ($line in $output) {
+                    $text = [string]$line
+                    if ($text -eq "cache-hit") {
+                        $state.CacheHit = $true
+                        $state.CacheStatus = "hit"
+                    }
+                    elseif ($text -eq "compiled") { $state.CacheStatus = "compiled" }
+                    elseif ($text -eq "fallback") { $state.CacheStatus = "fallback" }
+                }
                 $compileMs = 0
                 if ([int]::TryParse([string]$output[-1], [ref]$compileMs)) { $state.CompileMs = $compileMs }
             }
@@ -23476,14 +23762,27 @@ function Start-WmtCleanerAcceleratorCompile {
     $state.Started = $true
     try {
         $references = Get-WmtCleanerAcceleratorReferences
-        $ps = [System.Management.Automation.PowerShell]::Create()
-        [void]$ps.AddScript(@'
-param($Source, [string[]]$References)
+        $cacheDirectory = ""
+        try { $cacheDirectory = [string](Get-WmtCompiledTypeCacheDirectory) } catch {}
+        $cacheHelpers = @(
+            "function Get-WmtCompiledTypeCacheDirectory {`n$(${function:Get-WmtCompiledTypeCacheDirectory}.ToString())`n}"
+            "function Add-WmtCachedType {`n$(${function:Add-WmtCachedType}.ToString())`n}"
+        ) -join "`n"
+        $backgroundScript = @(
+            'param($Source, [string[]]$References, [string]$CacheDirectory)'
+            $cacheHelpers
+            @'
 $compileTimer = [System.Diagnostics.Stopwatch]::StartNew()
-Add-Type -TypeDefinition $Source -ReferencedAssemblies $References -ErrorAction Stop
+$cacheResult = Add-WmtCachedType -TypeDefinition $Source -ReferencedAssemblies $References -CacheTag "cleaner-scanner" -CacheDirectory $CacheDirectory -ErrorAction Stop -PassThru
 $compileTimer.Stop()
+if ($cacheResult -and $cacheResult.CacheHit) { "cache-hit" }
+elseif ($cacheResult -and [string]$cacheResult.Status -eq "compiled") { "compiled" }
+else { "fallback" }
 [int]$compileTimer.Elapsed.TotalMilliseconds
-'@).AddArgument($script:WmtCleanerAcceleratorSource).AddArgument($references)
+'@
+        ) -join "`n"
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        [void]$ps.AddScript($backgroundScript).AddArgument($script:WmtCleanerAcceleratorSource).AddArgument($references).AddArgument($cacheDirectory)
         $state.PowerShell = $ps
         $state.Invocation = $ps.BeginInvoke()
     }
@@ -23536,9 +23835,13 @@ function Initialize-WmtCleanerAccelerator {
     try {
         $references = Get-WmtCleanerAcceleratorReferences
         $syncTimer = [System.Diagnostics.Stopwatch]::StartNew()
-        Add-Type -TypeDefinition $script:WmtCleanerAcceleratorSource -ReferencedAssemblies $references -ErrorAction Stop
+        $syncResult = Add-WmtCachedType -TypeDefinition $script:WmtCleanerAcceleratorSource -ReferencedAssemblies $references -CacheTag "cleaner-scanner" -ErrorAction Stop -PassThru
         $syncTimer.Stop()
         $state.CompileMs = [int]$syncTimer.Elapsed.TotalMilliseconds
+        if ($syncResult) {
+            $state.CacheHit = [bool]$syncResult.CacheHit
+            $state.CacheStatus = [string]$syncResult.Status
+        }
         if (Test-WmtCleanerAcceleratorReady) { return $true }
         $state.Failed = $true
         return $false
@@ -26963,7 +27266,7 @@ return $selectionState.Result
 # PSCustomObject versus ~0.7s with this typed row. Use a real class so the grid
 # can bind and select without the PowerShell property-access penalty.
 if (-not ([System.Management.Automation.PSTypeName]'WmtCleanupPreviewRow').Type) {
-Add-Type -TypeDefinition @"
+Add-WmtCachedType -CacheTag "cleanup-preview-row" -TypeDefinition @"
 using System;
 public class WmtCleanupPreviewRow
 {
@@ -31413,7 +31716,7 @@ return $targets
 }
 
 if (-not ([System.Management.Automation.PSTypeName]'WmtRegistryNative.PendingRenameMultiSz').Type) {
-Add-Type -TypeDefinition @"
+Add-WmtCachedType -CacheTag "registry-pending-rename" -TypeDefinition @"
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -46741,7 +47044,7 @@ Restart-WmtExplorer
 # Native Win32 mouse parameter functions — writes directly to the live system
 # state AND updates the registry in one atomic call (no need for manual refresh).
 if (-not ([System.Management.Automation.PSTypeName]'WmtNativeMouse.Params').Type) {
-Add-Type -TypeDefinition @'
+Add-WmtCachedType -CacheTag "mouse-params" -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -62454,7 +62757,7 @@ exit /b %WMT_EXIT%
             if (-not $Process) { return }
             try {
                 if (-not ('WmtStoreCliWindow' -as [type])) {
-                    Add-Type -TypeDefinition @"
+                    $storeWindowSource = @"
 using System;
 using System.Runtime.InteropServices;
 
@@ -62466,6 +62769,13 @@ public static extern bool SetForegroundWindow(IntPtr hWnd);
 public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 }
 "@
+                    $cachedTypeCommand = Get-Command -Name Add-WmtCachedType -CommandType Function -ErrorAction SilentlyContinue
+                    if ($cachedTypeCommand) {
+                        Add-WmtCachedType -CacheTag 'store-cli-window' -TypeDefinition $storeWindowSource -ErrorAction Stop
+                    }
+                    else {
+                        Add-Type -TypeDefinition $storeWindowSource -ErrorAction Stop
+                    }
                 }
 
                 $handle = [IntPtr]::Zero
@@ -70648,7 +70958,13 @@ $btnWingetScan.Add_Click({
                 if (-not ('Wmt.Providers.Detector' -as [type]) -and
                     -not [string]::IsNullOrWhiteSpace($ProviderDetectorSource)) {
                     try {
-                        Add-Type -TypeDefinition $ProviderDetectorSource -Language CSharp -ErrorAction Stop
+                        $cachedTypeCommand = Get-Command -Name Add-WmtCachedType -CommandType Function -ErrorAction SilentlyContinue
+                        if ($cachedTypeCommand) {
+                            Add-WmtCachedType -CacheTag 'provider-detector' -TypeDefinition $ProviderDetectorSource -Language CSharp -ErrorAction Stop
+                        }
+                        else {
+                            Add-Type -TypeDefinition $ProviderDetectorSource -Language CSharp -ErrorAction Stop
+                        }
                     }
                     catch {
                         # A concurrent runspace may have compiled it first, or
@@ -85048,7 +85364,13 @@ function Show-WmtDiskUsageAnalyzer {
             Invoke-WmtUiBackgroundCommand -Name 'WmtDiskUsageScannerWarmup' -Msg 'Preparing the disk usage scanner...' -Quiet -SuppressResultLog -Sb {
                 param($Source)
                 if (-not ('Wmt.DiskUsage.Scanner' -as [type])) {
-                    Add-Type -TypeDefinition $Source -Language CSharp -ErrorAction Stop
+                    $cachedTypeCommand = Get-Command -Name Add-WmtCachedType -CommandType Function -ErrorAction SilentlyContinue
+                    if ($cachedTypeCommand) {
+                        Add-WmtCachedType -CacheTag 'disk-usage-scanner' -TypeDefinition $Source -Language CSharp -ErrorAction Stop
+                    }
+                    else {
+                        Add-Type -TypeDefinition $Source -Language CSharp -ErrorAction Stop
+                    }
                 }
             } -ArgumentList @($scannerSource) | Out-Null
         }

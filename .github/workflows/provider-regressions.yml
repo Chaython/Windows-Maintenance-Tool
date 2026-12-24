@@ -85,7 +85,9 @@ jobs:
                   'Select-WmtScannableProviderKeys',
                   'Get-WmtProviderDisplayName',
                   'Get-WmtProviderDefinitions',
-                  'Get-WmtUpdateScanCompletion'
+                  'Get-WmtUpdateScanCompletion',
+                  'Get-WmtCompiledTypeCacheDirectory',
+                  'Add-WmtCachedType'
               )) {
               Invoke-Expression (Get-ProductionFunctionText $name)
           }
@@ -145,6 +147,7 @@ jobs:
           try {
               Assert-True (Initialize-WmtProviderDetector) 'The compiled .NET provider detector did not initialize.'
               Assert-True ($null -ne ('Wmt.Providers.Detector' -as [type])) 'The compiled detector type is unavailable.'
+              Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $script:ProviderDetectionDataPath 'c') -Filter 'provider-detector-*.dll' -ErrorAction SilentlyContinue).Count -eq 1) 'The compiled provider detector was not written to the type cache.'
 
               $fixtureDirectory = Join-Path $script:ProviderDetectionDataPath 'bin'
               [void][System.IO.Directory]::CreateDirectory($fixtureDirectory)
@@ -297,7 +300,7 @@ jobs:
               Assert-True ($source -match '\$providerDetectionPs\.AddScript\(\$sharedProviderProbeScript\.ToString\(\)\)') 'The Provider panel background probe does not use the shared probe.'
               Assert-True ($source -match '\$detector\.AddScript\(\$state\.ProbeScript\.ToString\(\)\)') 'The post-install provider probe does not use the shared probe.'
               Assert-True ($source -match '(?s)\$testProviderInstalled\s*=\s*\{.*?& \$sharedProviderProbeScript') 'The provider action installed-state check does not use the shared probe.'
-              Assert-True ($source -match 'Add-Type -TypeDefinition \$ProviderDetectorSource') 'The scan-preparation worker does not warm the compiled provider detector.'
+              Assert-True ($source -match 'Add-WmtCachedType -CacheTag ''provider-detector'' -TypeDefinition \$ProviderDetectorSource') 'The scan-preparation worker does not warm the compiled provider detector through the type cache.'
               Assert-True ($source -match '\$preparationArguments\[10\]\s*=\s*\[string\]\$script:WmtProviderDetectorSource') 'The update scan does not pass the detector source to scan preparation.'
               Assert-True ($source -match '\$preparationArguments\[11\]\s*=\s*\$scanProviderFallback') 'The update scan does not pass a stale snapshot fallback to scan preparation.'
 
@@ -6102,7 +6105,8 @@ jobs:
               "Invoke-RobustClean", "Add-WmtCleanupTarget", "Test-WmtCleanerMlTargetMatch",
               "Get-CleanerMlScanTargets", "Get-CleanerMlDeepScanTargetsParallel", "Invoke-CleanerMlClean",
               "Invoke-CleanerMlTruncate", "Invoke-CleanerMlSqliteVacuum", "Invoke-CleanerMlWinreg",
-              "Test-WmtRegistryHiveRoot", "Test-WmtRegistrySharedStoreRoot", "Test-WmtCleanerAcceleratorReady"
+              "Test-WmtRegistryHiveRoot", "Test-WmtRegistrySharedStoreRoot", "Test-WmtCleanerAcceleratorReady",
+              "Get-WmtCompiledTypeCacheDirectory", "Add-WmtCachedType"
           )) {
               $definition = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
               if (-not $definition) { throw "Missing function definition: $name" }
@@ -6190,10 +6194,11 @@ jobs:
           $truncRoot = Join-Path $env:TEMP ("wmt-scan-trunc-" + [Guid]::NewGuid().ToString("N"))
           $sqliteRoot = Join-Path $env:TEMP ("wmt-scan-sqlite-" + [Guid]::NewGuid().ToString("N"))
           $perfRoot = Join-Path $env:TEMP ("wmt-scan-perf-" + [Guid]::NewGuid().ToString("N"))
+          $typeCacheRoot = Join-Path $env:TEMP ("wmt-type-cache-" + [Guid]::NewGuid().ToString("N"))
           $lockStream = $null
           $systemPath = Join-Path $fixtureRoot "system.log"
           try {
-              foreach ($d in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot)) { [void][System.IO.Directory]::CreateDirectory($d) }
+              foreach ($d in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot, $typeCacheRoot)) { [void][System.IO.Directory]::CreateDirectory($d) }
 
               $files = @(
                   @("root.log", "11111"), @("root.txt", "222"), @("noext", "44"),
@@ -6355,8 +6360,12 @@ jobs:
                   [System.Xaml.XamlReader].Assembly,
                   [System.Management.Automation.PSObject].Assembly
               ) | Where-Object { $_ -and $_.Location } | ForEach-Object { $_.Location } | Select-Object -Unique
-              Add-Type -TypeDefinition $source -ReferencedAssemblies $refs -ErrorAction Stop
+              $scannerCacheResult = Add-WmtCachedType -TypeDefinition $source -ReferencedAssemblies $refs -CacheTag "cleaner-scanner" -CacheDirectory $typeCacheRoot -ErrorAction Stop -PassThru
+              Assert ($scannerCacheResult.Status -eq "compiled" -and -not $scannerCacheResult.CacheHit -and [System.IO.File]::Exists($scannerCacheResult.CachePath)) "Cleaner accelerator did not compile through the type cache."
               Assert (Test-WmtCleanerAcceleratorReady) "Accelerator type was not detected after Add-Type."
+              $scannerCacheHit = Add-WmtCachedType -TypeDefinition $source -ReferencedAssemblies $refs -CacheTag "cleaner-scanner" -CacheDirectory $typeCacheRoot -ErrorAction Stop -PassThru
+              Assert ($scannerCacheHit.CacheHit -and $scannerCacheHit.Status -eq "hit" -and $scannerCacheHit.CachePath -eq $scannerCacheResult.CachePath) "Cleaner accelerator did not reuse the cached assembly."
+              Assert (@([System.IO.Directory]::GetFiles($typeCacheRoot, "cleaner-scanner-*.dll")).Count -eq 1) "Cleaner accelerator cache left stale files."
 
               # --- CleanerML target parity ---
               foreach ($entry in $cleanerRules) {
@@ -6535,6 +6544,63 @@ jobs:
               Assert (@(Invoke-TestWorkerTask -Task $winregWorkerTask -Token $workerCancelToken).Count -eq 0) "Canceled worker winreg task produced rows."
               $workerCts.Dispose()
 
+              # --- Compiled C# type cache ---
+              $previousCacheDirectory = $script:WmtCompiledTypeCacheDirectory
+              $previousRootPath = $script:WmtRootPath
+              $previousLaunchPath = $script:WmtLaunchPath
+              $previousScriptPath = $script:WmtScriptPath
+              $previousDataDir = $script:DataDir
+              $previousSharedCacheDirectory = [System.AppDomain]::CurrentDomain.GetData("Wmt.CompiledTypeCacheDirectory")
+              $script:WmtCompiledTypeCacheDirectory = $null
+              $script:WmtRootPath = $typeCacheRoot
+              $script:WmtLaunchPath = Join-Path $typeCacheRoot "WMT-GUI.ps1"
+              $script:WmtScriptPath = $script:WmtLaunchPath
+              $script:DataDir = $null
+              $defaultCacheDir = Get-WmtCompiledTypeCacheDirectory
+              Assert ($defaultCacheDir -eq (Join-Path $typeCacheRoot "data\c")) "Type cache did not resolve to data\c ($defaultCacheDir)."
+              Assert ([System.IO.Directory]::Exists($defaultCacheDir)) "Type cache directory was not created."
+
+              $cacheSourceA = "namespace WmtCacheRegressionA { public static class Probe { public static int Value { get { return 1; } } } }"
+              $cacheResultA = Add-WmtCachedType -TypeDefinition $cacheSourceA -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultA.Status -eq "compiled" -and -not $cacheResultA.CacheHit -and [System.IO.File]::Exists($cacheResultA.CachePath)) "First cached type compile did not write the cache."
+              Assert ([WmtCacheRegressionA.Probe]::Value -eq 1) "Compiled cached type was not loaded."
+              $cacheResultA2 = Add-WmtCachedType -TypeDefinition $cacheSourceA -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultA2.CacheHit -and $cacheResultA2.Status -eq "hit" -and $cacheResultA2.CachePath -eq $cacheResultA.CachePath) "Second cached type compile did not use the cache."
+
+              $cacheSourceB = "namespace WmtCacheRegressionB { public static class Probe { public static int Value { get { return 2; } } } }"
+              $cacheResultB = Add-WmtCachedType -TypeDefinition $cacheSourceB -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultB.Status -eq "compiled" -and $cacheResultB.CachePath -ne $cacheResultA.CachePath) "Changed source did not produce a new cache entry."
+              Assert (-not [System.IO.File]::Exists($cacheResultA.CachePath)) "Stale cached type file was not pruned."
+              Assert ([WmtCacheRegressionB.Probe]::Value -eq 2) "Changed cached type was not loaded."
+
+              [System.IO.File]::WriteAllBytes($cacheResultB.CachePath, [byte[]](1, 2, 3, 4))
+              [System.IO.File]::SetAttributes($cacheResultB.CachePath, [System.IO.FileAttributes]::ReadOnly)
+              $cacheResultB2 = Add-WmtCachedType -TypeDefinition $cacheSourceB -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultB2.Status -eq "compiled" -and -not $cacheResultB2.CacheHit) "Corrupt cache entry was not rebuilt."
+              Assert ([WmtCacheRegressionB.Probe]::Value -eq 2) "Type was unavailable after corrupt cache rebuild."
+
+              [System.IO.File]::WriteAllBytes($cacheResultB2.CachePath, [byte[]]@())
+              $cacheResultB3 = Add-WmtCachedType -TypeDefinition $cacheSourceB -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultB3.Status -eq "compiled" -and -not $cacheResultB3.CacheHit -and [System.IO.FileInfo]::new($cacheResultB3.CachePath).Length -gt 0) "Empty cache entry was not rebuilt."
+              Assert ([WmtCacheRegressionB.Probe]::Value -eq 2) "Type was unavailable after empty cache rebuild."
+
+              $cacheBlocker = Join-Path $typeCacheRoot "not-a-directory"
+              [System.IO.File]::WriteAllText($cacheBlocker, "x")
+              $cacheSourceC = "namespace WmtCacheRegressionC { public static class Probe { public static int Value { get { return 3; } } } }"
+              $cacheResultC = Add-WmtCachedType -TypeDefinition $cacheSourceC -CacheTag "regression-cache" -CacheDirectory $cacheBlocker -ErrorAction Stop -PassThru
+              Assert ($cacheResultC.Status -eq "fallback" -and [WmtCacheRegressionC.Probe]::Value -eq 3) "Unwritable type cache did not fall back to in-memory Add-Type."
+
+              $cacheSourceD = "namespace WmtCacheRegressionD { public static class Probe { public static int Value { get { return 4; } } } }"
+              $cacheResultD = Add-WmtCachedType -TypeDefinition $cacheSourceD -CacheTag "regression-cache-disabled" -CacheDirectory "" -ErrorAction Stop -PassThru
+              Assert ($cacheResultD.Status -eq "fallback" -and [WmtCacheRegressionD.Probe]::Value -eq 4) "Explicit empty cache directory did not fall back to in-memory Add-Type."
+
+              $script:WmtCompiledTypeCacheDirectory = $previousCacheDirectory
+              $script:WmtRootPath = $previousRootPath
+              $script:WmtLaunchPath = $previousLaunchPath
+              $script:WmtScriptPath = $previousScriptPath
+              $script:DataDir = $previousDataDir
+              [System.AppDomain]::CurrentDomain.SetData("Wmt.CompiledTypeCacheDirectory", $previousSharedCacheDirectory)
+
               # --- Performance smoke ---
               $swCs = [System.Diagnostics.Stopwatch]::StartNew()
               $perfCsTargets = @(Get-CleanerMlScanTargets -Rule $perfRule)
@@ -6549,7 +6615,7 @@ jobs:
               try { if (Test-Path -LiteralPath $systemPath) { [System.IO.File]::SetAttributes($systemPath, [System.IO.FileAttributes]::Normal) } } catch {}
               try { $script:TestRunspacePool.Close() } catch {}
               try { $script:TestRunspacePool.Dispose() } catch {}
-              foreach ($root in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot)) {
+              foreach ($root in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot, $typeCacheRoot)) {
                   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
               }
           }

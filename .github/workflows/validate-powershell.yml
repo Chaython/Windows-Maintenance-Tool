@@ -4968,6 +4968,15 @@ jobs:
               throw "WMT-GUI.ps1 unexpectedly failed AST parsing in settings smoke test."
           }
 
+          foreach ($cacheHelperName in @('Get-WmtCompiledTypeCacheDirectory', 'Add-WmtCachedType')) {
+              $cacheHelperAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $cacheHelperName
+                  }, $true)
+              if (-not $cacheHelperAst) { throw "Missing type cache helper: $cacheHelperName" }
+              Invoke-Expression $cacheHelperAst.Extent.Text
+          }
           $acceleratorStart = $source.IndexOf('# --- IGNORED UPDATE NAME ACCELERATOR ---', [System.StringComparison]::Ordinal)
           $acceleratorEnd = $source.IndexOf('$startupProc = $null', $acceleratorStart, [System.StringComparison]::Ordinal)
           if ($acceleratorStart -lt 0 -or $acceleratorEnd -le $acceleratorStart) {
@@ -5283,6 +5292,15 @@ jobs:
           # Load the production compiled accelerator so this regression test
           # exercises the same fast path used by the GUI, including JSON maps
           # represented as PSCustomObject values.
+          foreach ($cacheHelperName in @('Get-WmtCompiledTypeCacheDirectory', 'Add-WmtCachedType')) {
+              $cacheHelperAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $cacheHelperName
+                  }, $true)
+              if (-not $cacheHelperAst) { throw "Missing type cache helper: $cacheHelperName" }
+              Invoke-Expression $cacheHelperAst.Extent.Text
+          }
           $acceleratorStart = $source.IndexOf('# --- IGNORED UPDATE NAME ACCELERATOR ---', [System.StringComparison]::Ordinal)
           $acceleratorEnd = $source.IndexOf('$startupProc = $null', $acceleratorStart, [System.StringComparison]::Ordinal)
           if ($acceleratorStart -lt 0 -or $acceleratorEnd -le $acceleratorStart) {
@@ -6234,6 +6252,8 @@ jobs:
               'Get-WmtProviderActionPath',
               'Start-WmtProviderCommand',
               'Get-WmtProviderProcessFailureDetail',
+              'Get-WmtCompiledTypeCacheDirectory',
+              'Add-WmtCachedType',
               'Read-WmtSettingsText',
               'Get-WmtPythonExecutablePath',
               'ConvertTo-WmtPipPackageKey',
@@ -6348,6 +6368,19 @@ jobs:
           finally {
               try { Remove-Item -LiteralPath $probeDriverInf -Force -ErrorAction SilentlyContinue } catch {}
           }
+          $poolCacheDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-type-cache-" + [Guid]::NewGuid().ToString("N"))
+          $poolCacheSource = "namespace WmtPooledCacheSmoke { public static class Probe { public static int Value { get { return 7; } } } }"
+          $poolCacheCompiled = $null
+          $poolCacheHit = $null
+          $poolCacheValue = 0
+          try {
+              $poolCacheCompiled = Add-WmtCachedType -TypeDefinition $poolCacheSource -CacheTag "pool-smoke" -CacheDirectory $poolCacheDirectory -ErrorAction Stop -PassThru
+              $poolCacheHit = Add-WmtCachedType -TypeDefinition $poolCacheSource -CacheTag "pool-smoke" -CacheDirectory $poolCacheDirectory -ErrorAction Stop -PassThru
+              $poolCacheValue = [WmtPooledCacheSmoke.Probe]::Value
+          }
+          finally {
+              try { Remove-Item -LiteralPath $poolCacheDirectory -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6382,6 +6415,9 @@ jobs:
               DriverProbeSuccess = [bool]$driverProbeResult.Success
               DriverProbeExitCode = [int]$driverProbeResult.ExitCode
               DriverProbeOutput = [string]$driverProbeResult.Output
+              PoolCacheCompiled = ([bool]$poolCacheCompiled -and [string]$poolCacheCompiled.Status -eq 'compiled' -and -not [bool]$poolCacheCompiled.CacheHit)
+              PoolCacheHit = ([bool]$poolCacheHit -and [string]$poolCacheHit.Status -eq 'hit' -and [bool]$poolCacheHit.CacheHit)
+              PoolCacheValue = [int]$poolCacheValue
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6422,11 +6458,14 @@ jobs:
                   $helperResult[0].DriverProbeSuccess -or
                   $helperResult[0].DriverProbeExitCode -eq 0 -or
                   $helperResult[0].DriverProbeOutput -notmatch 'Could not open device' -or
-                  $helperResult[0].DriverProbeOutput -notmatch 'pnputil /add-driver exited with code') {
+                  $helperResult[0].DriverProbeOutput -notmatch 'pnputil /add-driver exited with code' -or
+                  -not $helperResult[0].PoolCacheCompiled -or
+                  -not $helperResult[0].PoolCacheHit -or
+                  $helperResult[0].PoolCacheValue -ne 7) {
                   $helperResultJson = ConvertTo-Json -InputObject @($helperResult) -Depth 6 -Compress
                   throw "Shared scan helper runspace smoke test returned unexpected output: $helperResultJson"
               }
-              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, npm-prefix, Store-GUI result, driver-install, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
+              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, npm-prefix, Store-GUI result, driver-install, type-cache, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
           }
           finally {
               try { if ($helperPs) { $helperPs.Dispose() } } catch {}
