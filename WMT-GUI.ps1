@@ -34557,6 +34557,23 @@ if ($Action -eq "DeepClean") {
         Show-WmtMessageBox -Message "No registry scan targets selected." -Title "Registry Cleaner" -Image Information | Out-Null
         return
     }
+    # Compile the embedded registry scanner once per process/cache. If it is
+    # unavailable, the worker falls back to the PowerShell scanner blocks.
+    $registryScannerReady = $false
+    try {
+        if ([Wmt.Registry.WmtRegistryScanner]) { $registryScannerReady = $true }
+    }
+    catch {}
+    if (-not $registryScannerReady) {
+        try {
+            $registryScannerReferences = @()
+            if ($PSVersionTable.PSVersion.Major -le 5) {
+                $registryScannerReferences = @("System.Xml")
+            }
+            Add-WmtCachedType -TypeDefinition $script:WmtRegistryScannerSource -ReferencedAssemblies $registryScannerReferences -CacheTag "registry-scanner" -ErrorAction Stop
+        }
+        catch {}
+    }
 
     # Progress UI
     [xml]$registryProgressXaml = @'
@@ -35935,8 +35952,61 @@ if ($Action -eq "DeepClean") {
             }
 
             try {
+                $WmtNativeOutcome = $null
+                try {
+                    $wmtRegistryScannerType = $null
+                    try { $wmtRegistryScannerType = [Wmt.Registry.WmtRegistryScanner] } catch {}
+                    if ($wmtRegistryScannerType) {
+                        $wmtNativeFindings = [System.Collections.ArrayList]::new()
+                        $wmtNativeResult = [string]([Wmt.Registry.WmtRegistryScanner]::Scan($SyncHash, $wmtNativeFindings, [string[]]$SelectedScans))
+                        $wmtConvertedFindings = [System.Collections.Generic.List[object]]::new()
+                        foreach ($wmtFinding in $wmtNativeFindings) {
+                            $wmtProperties = [ordered]@{
+                                Problem    = if ($null -eq $wmtFinding.Problem) { $null } else { [string]$wmtFinding.Problem }
+                                Data       = $wmtFinding.Data
+                                DisplayKey = if ($null -eq $wmtFinding.DisplayKey) { $null } else { [string]$wmtFinding.DisplayKey }
+                                RegPath    = if ($null -eq $wmtFinding.RegPath) { $null } else { [string]$wmtFinding.RegPath }
+                                ValueName  = $wmtFinding.ValueName
+                                Type       = if ($null -eq $wmtFinding.Type) { $null } else { [string]$wmtFinding.Type }
+                            }
+                            if ($wmtFinding.HasSafeToFix) { $wmtProperties["SafeToFix"] = [bool]$wmtFinding.SafeToFix }
+                            if ($wmtFinding.HasRisk) { $wmtProperties["Risk"] = [string]$wmtFinding.Risk }
+                            if ($wmtFinding.HasConfidence) { $wmtProperties["Confidence"] = [string]$wmtFinding.Confidence }
+                            if ($wmtFinding.HasDetails) { $wmtProperties["Details"] = [string]$wmtFinding.Details }
+                            if ($wmtFinding.HasNewData) { $wmtProperties["NewData"] = $wmtFinding.NewData }
+                            if ($wmtFinding.HasOriginalData) { $wmtProperties["OriginalData"] = $wmtFinding.OriginalData }
+                            if ($wmtFinding.HasDefenderExclusionType) { $wmtProperties["DefenderExclusionType"] = $wmtFinding.DefenderExclusionType }
+                            if ($wmtFinding.HasDefenderExclusionValue) { $wmtProperties["DefenderExclusionValue"] = $wmtFinding.DefenderExclusionValue }
+                            [void]$wmtConvertedFindings.Add([PSCustomObject]$wmtProperties)
+                        }
+                        if ($wmtNativeResult -eq "completed" -or $wmtNativeResult -eq "error") {
+                            foreach ($wmtConvertedFinding in $wmtConvertedFindings) {
+                                [void]$SyncHash.Findings.Add($wmtConvertedFinding)
+                            }
+                            $WmtNativeOutcome = $wmtNativeResult
+                        }
+                        elseif ($wmtNativeResult -eq "canceled") {
+                            $WmtNativeOutcome = $wmtNativeResult
+                        }
+                    }
+                }
+                catch {
+                    $WmtNativeOutcome = $null
+                    try { if ($null -ne $SyncHash.Error) { $SyncHash.Error = $null } } catch {}
+                    try { $SyncHash.Progress = 0 } catch {}
+                }
+                if ($WmtNativeOutcome -eq "canceled") {
+                    $SyncHash.IsCompleted = $true
+                    return
+                }
+                if ($WmtNativeOutcome -eq "error") {
+                    $SyncHash.IsCompleted = $true
+                    return
+                }
 
+                if ($WmtNativeOutcome -ne "completed") {
                 # 1. ACTIVEX & COM
+
                 if ($SelectedScans -contains "ActiveX") {
                     $SyncHash.Status = "Scanning ActiveX/COM..."
 
@@ -39975,6 +40045,7 @@ if ($Action -eq "DeepClean") {
 
                     & $EndCategory
                 }
+                }
 
                 # --- POST-SCAN: Consolidate high-volume duplicate findings ---
                 # When many findings share the same Problem + Data (e.g. 89 VS file extensions
@@ -40170,6 +40241,7552 @@ if ($Action -eq "DeepClean") {
     $timer.Start()
 }
 }
+
+# Embedded registry scanner acceleration; falls back to the PowerShell blocks below.
+$script:WmtRegistryScannerSource = @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+namespace Wmt.Registry
+{
+    public sealed class RegistryFinding
+    {
+        public string Problem { get; set; }
+        public object Data { get; set; }
+        public string DisplayKey { get; set; }
+        public string RegPath { get; set; }
+        public object ValueName { get; set; }
+        public string Type { get; set; }
+
+        private bool? safeToFix;
+        public bool SafeToFix
+        {
+            get { return safeToFix.HasValue ? safeToFix.Value : false; }
+            set { safeToFix = value; }
+        }
+        public bool HasSafeToFix { get { return safeToFix.HasValue; } }
+
+        private string risk;
+        private bool hasRisk;
+        public string Risk
+        {
+            get { return risk; }
+            set { risk = value; hasRisk = true; }
+        }
+        public bool HasRisk { get { return hasRisk; } }
+
+        private string confidence;
+        private bool hasConfidence;
+        public string Confidence
+        {
+            get { return confidence; }
+            set { confidence = value; hasConfidence = true; }
+        }
+        public bool HasConfidence { get { return hasConfidence; } }
+
+        private string details;
+        private bool hasDetails;
+        public string Details
+        {
+            get { return details; }
+            set { details = value; hasDetails = true; }
+        }
+        public bool HasDetails { get { return hasDetails; } }
+
+        private object newData;
+        private bool hasNewData;
+        public object NewData
+        {
+            get { return newData; }
+            set { newData = value; hasNewData = true; }
+        }
+        public bool HasNewData { get { return hasNewData; } }
+
+        private object originalData;
+        private bool hasOriginalData;
+        public object OriginalData
+        {
+            get { return originalData; }
+            set { originalData = value; hasOriginalData = true; }
+        }
+        public bool HasOriginalData { get { return hasOriginalData; } }
+
+        private object defenderExclusionType;
+        private bool hasDefenderExclusionType;
+        public object DefenderExclusionType
+        {
+            get { return defenderExclusionType; }
+            set { defenderExclusionType = value; hasDefenderExclusionType = true; }
+        }
+        public bool HasDefenderExclusionType { get { return hasDefenderExclusionType; } }
+
+        private object defenderExclusionValue;
+        private bool hasDefenderExclusionValue;
+        public object DefenderExclusionValue
+        {
+            get { return defenderExclusionValue; }
+            set { defenderExclusionValue = value; hasDefenderExclusionValue = true; }
+        }
+        public bool HasDefenderExclusionValue { get { return hasDefenderExclusionValue; } }
+    }
+
+    public sealed class RegistryTarget
+    {
+        public RegistryHive Hive { get; set; }
+        public RegistryView View { get; set; }
+        public string SubPath { get; set; }
+        public string RegPrefix { get; set; }
+        public string RegPathPrefix { get; set; }
+        public string Label { get; set; }
+
+        public RegistryTarget()
+        {
+            SubPath = String.Empty;
+            RegPrefix = String.Empty;
+            RegPathPrefix = String.Empty;
+            Label = String.Empty;
+        }
+
+        public RegistryTarget(RegistryHive hive, RegistryView view, string subPath, string regPrefix, string regPathPrefix, string label)
+        {
+            Hive = hive;
+            View = view;
+            SubPath = subPath ?? String.Empty;
+            RegPrefix = regPrefix ?? String.Empty;
+            RegPathPrefix = regPathPrefix ?? String.Empty;
+            Label = label ?? String.Empty;
+        }
+
+        public RegistryKey OpenBaseKey()
+        {
+            return RegistryKey.OpenBaseKey(Hive, View);
+        }
+
+        public RegistryKey OpenSubKey()
+        {
+            RegistryKey baseKey = null;
+            try
+            {
+                baseKey = RegistryKey.OpenBaseKey(Hive, View);
+                return baseKey.OpenSubKey(SubPath, false);
+            }
+            finally
+            {
+                if (baseKey != null) baseKey.Close();
+            }
+        }
+    }
+
+    public sealed class MalformedComCommand
+    {
+        public string RawCommand { get; set; }
+        public string ExePath { get; set; }
+        public string Arguments { get; set; }
+        public string FixedCommand { get; set; }
+    }
+
+    public sealed class ClsidReferenceIssue
+    {
+        public bool IsBroken { get; set; }
+        public string Data { get; set; }
+        public string Details { get; set; }
+    }
+
+    public sealed class AppxPackageFamilyInventory
+    {
+        public HashSet<string> Families = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public bool MachineWide;
+    }
+
+    public sealed class TaskTreeEntry
+    {
+        public string RelativePath { get; set; }
+        public string Id { get; set; }
+    }
+
+    internal sealed class ScanCanceledException : Exception
+    {
+        public ScanCanceledException() : base("Registry scan canceled.") { }
+    }
+
+    public sealed partial class WmtRegistryScanner
+    {
+        private static readonly string[] RegistrySafeNonPathTokens = new string[] {
+            "TetheringSettingHandler", "CrossDevice", "Windows.Media.Protection",
+            "System.Data.dll", "System.EnterpriseServices", "AppX", "WindowsApps",
+            "UIEOrchestrator", "Diagnostic.Perfmon", "QuickActionsPS", "VailAudioProxy"
+        };
+
+        private static readonly string[] RegistrySafeCommandTokens = new string[] {
+            "rundll32", "rundll32.exe", "explorer", "explorer.exe", "notepad", "notepad.exe",
+            "write", "write.exe", "mspaint", "mspaint.exe", "svchost", "svchost.exe",
+            "dllhost", "dllhost.exe", "wmiprvse", "wmiprvse.exe", "mmgaserver", "mmgaserver.exe",
+            "pickerhost", "pickerhost.exe", "castsrv", "castsrv.exe", "uihelper", "uihelper.exe",
+            "backgroundtaskhost", "backgroundtaskhost.exe", "smartscreen", "smartscreen.exe",
+            "runtimebroker", "runtimebroker.exe", "mousocoreworker", "mousocoreworker.exe",
+            "spatialaudiolicensesrv", "spatialaudiolicensesrv.exe", "speechruntime", "speechruntime.exe",
+            "mstsc", "mstsc.exe", "searchprotocolhost", "searchprotocolhost.exe", "control", "control.exe",
+            "sdclt", "sdclt.exe", "provtool", "provtool.exe", "perfmon", "perfmon.exe"
+        };
+
+        private IDictionary SyncHash;
+        private List<RegistryFinding> ResultFindings;
+        private string[] SelectedScans;
+        private double CategoryWeight;
+        private double CurrentBaseProgress;
+
+        private readonly Dictionary<string, bool> PathExistsCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private HashSet<string> InstalledAppNameTokens;
+        private AppxPackageFamilyInventory AppxInventory;
+        private bool TaskSchedulerServiceChecked;
+        private object TaskSchedulerService;
+
+        private string RegistrySystemRoot;
+        private bool RegistryIs64BitOS;
+        private string RegistryProgramFilesX86;
+        private string RegistryCommonProgramFilesX86;
+        private string RegistryProgramFiles64;
+        private string RegistryCommonProgramFiles64;
+        private string RegistryCommon64Pattern;
+        private string RegistryProgramFiles64Pattern;
+        private string RegistrySystem32Pattern;
+        private string[] RegistryProtectedWindowsFolders;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint QueryDosDevice(string lpDeviceName, StringBuilder lpTargetPath, int ucchMax);
+
+        public static string Scan(IDictionary syncHash, IList findings, string[] selectedScans)
+        {
+            WmtRegistryScanner scanner = new WmtRegistryScanner();
+            return scanner.Execute(syncHash, findings, selectedScans);
+        }
+
+        private string Execute(IDictionary syncHash, IList findings, string[] selectedScans)
+        {
+            SyncHash = syncHash;
+            SelectedScans = selectedScans ?? new string[0];
+            ResultFindings = new List<RegistryFinding>();
+            int categoryCount = GetEffectiveCategoryCount();
+            CategoryWeight = categoryCount > 0 ? 100.0 / categoryCount : 100.0;
+            CurrentBaseProgress = 0.0;
+            PathExistsCache.Clear();
+            InstalledAppNameTokens = null;
+            AppxInventory = null;
+            TaskSchedulerServiceChecked = false;
+            TaskSchedulerService = null;
+
+            InitializeEnvironmentConstants();
+
+            try
+            {
+                if (IsCancelRequested()) throw new ScanCanceledException();
+
+                try
+                {
+                    if (ContainsScan("ActiveX")) { ScanActiveX(); EndCategory(); }
+                    if (ContainsScan("Ext")) { ScanExt(); EndCategory(); }
+                    if (ContainsScan("FileExts")) { ScanFileExts(); EndCategory(); }
+                    if (ContainsScan("AppPaths")) { ScanAppPaths(); EndCategory(); }
+                    if (ContainsScan("Apps") || ContainsScan("ProgIDs")) { ScanAppsAndProgIDs(); EndCategory(); }
+                    if (ContainsScan("Uninstall")) { ScanUninstall(); EndCategory(); }
+                    if (ContainsScan("MuiCache")) { ScanMuiCache(); EndCategory(); }
+                    if (ContainsScan("AppCompat")) { ScanAppCompat(); EndCategory(); }
+                    if (ContainsScan("AppCompatLayers")) { ScanAppCompatLayers(); EndCategory(); }
+                    if (ContainsScan("UserMru")) { ScanUserMru(); EndCategory(); }
+                    if (ContainsScan("NotifyIcons")) { ScanNotifyIcons(); EndCategory(); }
+                    if (ContainsScan("AppModules")) { ScanAppModules(); EndCategory(); }
+                    if (ContainsScan("EmptyUserSoftware")) { ScanEmptyUserSoftware(); EndCategory(); }
+                    if (ContainsScan("ShellExtensions")) { ScanShellExtensions(); EndCategory(); }
+                    if (ContainsScan("ExplorerNamespace")) { ScanExplorerNamespace(); EndCategory(); }
+                    if (ContainsScan("Fonts")) { ScanFonts(); EndCategory(); }
+                    if (ContainsScan("AppAliases")) { ScanAppAliases(); EndCategory(); }
+                    if (ContainsScan("TaskCache")) { ScanTaskCache(); EndCategory(); }
+                    if (ContainsScan("TaskActions")) { ScanTaskActions(); EndCategory(); }
+                    if (ContainsScan("UninstallMetadata")) { ScanUninstallMetadata(); EndCategory(); }
+                    if (ContainsScan("EnvPath")) { ScanEnvPath(); EndCategory(); }
+                    if (ContainsScan("UserShellCommands")) { ScanUserShellCommands(); EndCategory(); }
+                    if (ContainsScan("IFEO")) { ScanIFEO(); EndCategory(); }
+                    if (ContainsScan("Firewall")) { ScanFirewall(); EndCategory(); }
+                    if (ContainsScan("Services")) { ScanServices(); EndCategory(); }
+                    if (ContainsScan("TypeLib")) { ScanTypeLib(); EndCategory(); }
+                    if (ContainsScan("Icons")) { ScanIcons(); EndCategory(); }
+                    if (ContainsScan("SharedDLLs")) { ScanSharedDLLs(); EndCategory(); }
+                    if (ContainsScan("Startup")) { ScanStartup(); EndCategory(); }
+                    if (ContainsScan("StartupExtended")) { ScanStartupExtended(); EndCategory(); }
+                    if (ContainsScan("Installer")) { ScanInstaller(); EndCategory(); }
+                    if (ContainsScan("ContextMenu")) { ScanContextMenu(); EndCategory(); }
+                    if (ContainsScan("UrlProtocols")) { ScanUrlProtocols(); EndCategory(); }
+                    if (ContainsScan("OrphanedClsids")) { ScanOrphanedClsids(); EndCategory(); }
+                    if (ContainsScan("AppPathIcons")) { ScanAppPathIcons(); EndCategory(); }
+                    if (ContainsScan("GhostDevices")) { ScanGhostDevices(); EndCategory(); }
+                    if (ContainsScan("DriveLetters")) { ScanDriveLetters(); EndCategory(); }
+                    if (ContainsScan("EventLogDlls")) { ScanEventLogDlls(); EndCategory(); }
+                    if (ContainsScan("OrphanedAppIDs")) { ScanOrphanedAppIDs(); EndCategory(); }
+                    if (ContainsScan("SoundSchemes")) { ScanSoundSchemes(); EndCategory(); }
+                    if (ContainsScan("MicPermissions")) { ScanMicPermissions(); EndCategory(); }
+                    if (ContainsScan("WindowPlacements")) { ScanWindowPlacements(); EndCategory(); }
+                    if (ContainsScan("PrintMonitors")) { ScanPrintMonitors(); EndCategory(); }
+                    if (ContainsScan("LSAPackages")) { ScanLSAPackages(); EndCategory(); }
+                    if (ContainsScan("BamEntries")) { ScanBamEntries(); EndCategory(); }
+                    if (ContainsScan("DefenderExclusions")) { ScanDefenderExclusions(); EndCategory(); }
+                    if (ContainsScan("KeyboardLayouts")) { ScanKeyboardLayouts(); EndCategory(); }
+                    if (ContainsScan("AppRecovery")) { ScanAppRecovery(); EndCategory(); }
+                    if (ContainsScan("AutoplayHandlers")) { ScanAutoplayHandlers(); EndCategory(); }
+                    if (ContainsScan("PendingRenames")) { ScanPendingRenames(); EndCategory(); }
+                    if (ContainsScan("NetworkProviders")) { ScanNetworkProviders(); EndCategory(); }
+                    if (ContainsScan("OrphanedComPlus")) { ScanOrphanedComPlus(); EndCategory(); }
+                }
+                catch (ScanCanceledException)
+                {
+                    return "canceled";
+                }
+                catch (Exception ex)
+                {
+                    CommitFindings(findings);
+                    SyncHash["Error"] = FormatScanError(ex);
+                    return "error";
+                }
+
+                SyncHash["Progress"] = 100;
+                CommitFindings(findings);
+                return "completed";
+            }
+            catch (ScanCanceledException)
+            {
+                return "canceled";
+            }
+        }
+
+        private void CommitFindings(IList findings)
+        {
+            if (findings == null) return;
+            foreach (RegistryFinding finding in ResultFindings)
+            {
+                findings.Add(finding);
+            }
+        }
+
+        private static string FormatScanError(Exception ex)
+        {
+            Exception inner = ex;
+            while (inner is TargetInvocationException && inner.InnerException != null) inner = inner.InnerException;
+            if (inner is UnauthorizedAccessException || inner is System.Security.SecurityException)
+            {
+                return "Exception calling \"OpenSubKey\" with \"2\" argument(s): \"" + inner.Message + "\"";
+            }
+            return inner.Message;
+        }
+
+        private bool ContainsScan(string scanId)
+        {
+            for (int i = 0; i < SelectedScans.Length; i++)
+            {
+                if (String.Equals(SelectedScans[i], scanId, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private int GetEffectiveCategoryCount()
+        {
+            string[] categoryIds = new string[] {
+                "ActiveX", "Ext", "FileExts", "AppPaths", "Apps", "ProgIDs",
+                "Uninstall", "MuiCache", "AppCompat", "AppCompatLayers", "UserMru",
+                "NotifyIcons", "AppModules", "EmptyUserSoftware", "ShellExtensions",
+                "ExplorerNamespace", "Fonts", "AppAliases", "TaskCache", "TaskActions",
+                "UninstallMetadata", "EnvPath", "UserShellCommands", "IFEO", "Firewall",
+                "Services", "TypeLib", "Icons", "SharedDLLs", "Startup", "StartupExtended",
+                "Installer", "ContextMenu", "UrlProtocols", "OrphanedClsids", "AppPathIcons",
+                "GhostDevices", "DriveLetters", "EventLogDlls", "OrphanedAppIDs",
+                "SoundSchemes", "MicPermissions", "WindowPlacements", "PrintMonitors",
+                "LSAPackages", "BamEntries", "DefenderExclusions", "KeyboardLayouts",
+                "AppRecovery", "AutoplayHandlers", "PendingRenames", "NetworkProviders",
+                "OrphanedComPlus"
+            };
+            int count = 0;
+            for (int i = 0; i < categoryIds.Length; i++)
+            {
+                string scanId = categoryIds[i];
+                if (scanId == "Apps" || scanId == "ProgIDs") continue;
+                if (ContainsScan(scanId)) count++;
+            }
+            if (ContainsScan("Apps") || ContainsScan("ProgIDs")) count++;
+            return count;
+        }
+
+        private void InitializeEnvironmentConstants()
+        {
+            RegistrySystemRoot = Environment.GetEnvironmentVariable("SystemRoot");
+            if (String.IsNullOrWhiteSpace(RegistrySystemRoot))
+            {
+                string systemDrive = Environment.GetEnvironmentVariable("SystemDrive");
+                if (String.IsNullOrWhiteSpace(systemDrive)) systemDrive = "C:";
+                RegistrySystemRoot = systemDrive + "\\Windows";
+            }
+            RegistryIs64BitOS = Environment.Is64BitOperatingSystem;
+            RegistryProgramFilesX86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+            RegistryCommonProgramFilesX86 = Environment.GetEnvironmentVariable("CommonProgramFiles(x86)");
+            RegistryProgramFiles64 = Environment.GetEnvironmentVariable("ProgramFiles");
+            RegistryCommonProgramFiles64 = Environment.GetEnvironmentVariable("CommonProgramFiles");
+            RegistryCommon64Pattern = !String.IsNullOrWhiteSpace(RegistryCommonProgramFiles64)
+                ? "^(?i)" + Regex.Escape(RegistryCommonProgramFiles64) + "\\\\(?<Rest>.+)$"
+                : null;
+            RegistryProgramFiles64Pattern = !String.IsNullOrWhiteSpace(RegistryProgramFiles64)
+                ? "^(?i)" + Regex.Escape(RegistryProgramFiles64) + "\\\\(?<Rest>.+)$"
+                : null;
+            RegistrySystem32Pattern = "^(?i)" + Regex.Escape(RegistrySystemRoot) + "\\\\(?<SystemSubPath>.+)$";
+            string[] folders = new string[] { "System32", "SysWOW64", "Sysnative", "WinSxS", "servicing", "SystemApps", "Microsoft.NET", "Fonts" };
+            RegistryProtectedWindowsFolders = new string[folders.Length];
+            for (int i = 0; i < folders.Length; i++)
+            {
+                RegistryProtectedWindowsFolders[i] = SafeCombinePath(RegistrySystemRoot, folders[i]);
+            }
+        }
+
+        private bool IsCancelRequested()
+        {
+            try
+            {
+                object value = SyncHash["CancelRequested"];
+                if (value is bool) return (bool)value;
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private string RegistryViewString(RegistryView? view)
+        {
+            return view.HasValue ? view.Value.ToString() : String.Empty;
+        }
+
+        private void SetStatus(string status)
+        {
+            SyncHash["Status"] = status;
+        }
+
+        private void Tick(string detailText, int currentIndex, int totalEstimated)
+        {
+            if (IsCancelRequested())
+            {
+                throw new ScanCanceledException();
+            }
+            if (currentIndex % 50 == 0)
+            {
+                SyncHash["Status"] = detailText;
+                double fraction = Math.Min(((double)currentIndex) / totalEstimated, 1.0);
+                double realVal = CurrentBaseProgress + (fraction * CategoryWeight);
+                SyncHash["Progress"] = (int)realVal;
+            }
+        }
+
+        private void EndCategory()
+        {
+            CurrentBaseProgress += CategoryWeight;
+            SyncHash["Progress"] = (int)CurrentBaseProgress;
+        }
+
+        private void AddFinding(RegistryFinding finding)
+        {
+            ResultFindings.Add(finding);
+        }
+
+        internal static string ToPsString(object value)
+        {
+            if (value == null) return String.Empty;
+            string text = value as string;
+            if (text != null) return text;
+            IEnumerable enumerable = value as IEnumerable;
+            if (enumerable != null && !(value is byte[]))
+            {
+                StringBuilder sb = new StringBuilder();
+                bool first = true;
+                foreach (object item in enumerable)
+                {
+                    if (!first) sb.Append(' ');
+                    sb.Append(ToPsString(item));
+                    first = false;
+                }
+                return sb.ToString();
+            }
+            if (value is byte[])
+            {
+                byte[] bytes = (byte[])value;
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    if (i > 0) sb.Append(' ');
+                    sb.Append(bytes[i].ToString(CultureInfo.InvariantCulture));
+                }
+                return sb.ToString();
+            }
+            IFormattable formattable = value as IFormattable;
+            if (formattable != null) return formattable.ToString(null, CultureInfo.CurrentCulture);
+            return value.ToString();
+        }
+
+        internal static string GetValueString(RegistryKey key, string valueName)
+        {
+            if (key == null) return String.Empty;
+            try
+            {
+                object value = valueName == null ? key.GetValue(null) : key.GetValue(valueName);
+                return ToPsString(value);
+            }
+            catch { return String.Empty; }
+        }
+
+        internal static string GetValueString(RegistryKey key, string valueName, bool doNotExpand)
+        {
+            if (key == null) return String.Empty;
+            try
+            {
+                RegistryValueOptions options = doNotExpand ? RegistryValueOptions.DoNotExpandEnvironmentNames : RegistryValueOptions.None;
+                object value = key.GetValue(valueName, null, options);
+                return ToPsString(value);
+            }
+            catch { return String.Empty; }
+        }
+
+        internal static RegistryKey OpenBaseKeySafe(RegistryHive hive, RegistryView view)
+        {
+            return RegistryKey.OpenBaseKey(hive, view);
+        }
+
+        internal static RegistryKey OpenSubKeySafe(RegistryHive hive, RegistryView view, string subPath, bool writable)
+        {
+            RegistryKey baseKey = null;
+            try
+            {
+                baseKey = RegistryKey.OpenBaseKey(hive, view);
+                return baseKey.OpenSubKey(subPath, writable);
+            }
+            finally
+            {
+                if (baseKey != null) baseKey.Close();
+            }
+        }
+
+        internal static RegistryKey OpenSubKeySafe(RegistryHive hive, RegistryView view, string subPath)
+        {
+            return OpenSubKeySafe(hive, view, subPath, false);
+        }
+
+        internal static bool TryGetValue(object raw, out string value)
+        {
+            try
+            {
+                string text = ToPsString(raw);
+                if (text.StartsWith("\"") && text.EndsWith("\"") && text.Length >= 2)
+                {
+                    text = text.Substring(1, text.Length - 2);
+                }
+                value = text;
+                return true;
+            }
+            catch
+            {
+                value = null;
+                return false;
+            }
+        }
+
+        internal static int PathExistsTotal(int count)
+        {
+            return Math.Max(count, 1);
+        }
+
+        internal static string SafeCombinePath(string parent, string child)
+        {
+            parent = parent ?? String.Empty;
+            child = child ?? String.Empty;
+            try
+            {
+                return System.IO.Path.Combine(parent, child);
+            }
+            catch (ArgumentException)
+            {
+                // .NET Framework validates path characters in Path.Combine, while
+                // .NET Core defers validation to file APIs. Fall back to plain
+                // concatenation so registry-supplied invalid characters cannot
+                // abort an entire category on Windows PowerShell 5.1.
+                if (parent.Length == 0) return child;
+                if (child.Length == 0) return parent;
+                if (parent.EndsWith("\\", StringComparison.Ordinal) || child.StartsWith("\\", StringComparison.Ordinal))
+                {
+                    return parent + child;
+                }
+                return parent + "\\" + child;
+            }
+        }
+
+        internal static string SafeGetFileName(string path)
+        {
+            if (path == null) return null;
+            try
+            {
+                return System.IO.Path.GetFileName(path);
+            }
+            catch (ArgumentException)
+            {
+                int slash = path.LastIndexOfAny(new char[] { '\\', '/' });
+                return slash >= 0 ? path.Substring(slash + 1) : path;
+            }
+        }
+
+        internal static string SafeGetFileNameWithoutExtension(string path)
+        {
+            if (path == null) return null;
+            try
+            {
+                return System.IO.Path.GetFileNameWithoutExtension(path);
+            }
+            catch (ArgumentException)
+            {
+                string name = SafeGetFileName(path);
+                int dot = name.LastIndexOf('.');
+                if (dot > 0) return name.Substring(0, dot);
+                return name;
+            }
+        }
+
+        // Internal Helper: skip known virtual/non-path registrations only.
+        private bool TestIsWhitelisted(object pathValue)
+        {
+            string raw = ToPsString(pathValue);
+            if (String.IsNullOrWhiteSpace(raw)) return false;
+
+            string pathText = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+            if (String.IsNullOrWhiteSpace(pathText)) return false;
+
+            if (Regex.IsMatch(pathText, @"([a-z]:\\|\\\\[^\\]+\\[^\\]+\\|%ProgramFiles%|%ProgramFiles\(x86\)%|%LocalAppData%|%AppData%|%ProgramData%|%SystemDrive%|%SystemRoot%|%windir%|\\SystemRoot\\)", RegexOptions.IgnoreCase))
+            {
+                return false;
+            }
+
+            string[] parts = Regex.Split(pathText, @"\s+", RegexOptions.IgnoreCase);
+            string firstToken = parts.Length > 0 ? parts[0].Trim('"') : String.Empty;
+            string firstTokenName = SafeGetFileName(firstToken);
+            foreach (string safeCommand in RegistrySafeCommandTokens)
+            {
+                if (String.Equals(firstTokenName, safeCommand, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+
+            foreach (string safe in RegistrySafeNonPathTokens)
+            {
+                if (pathText.IndexOf(safe, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+
+            return false;
+        }
+
+        private bool TestIsProtectedWindowsPath(object pathValue)
+        {
+            string raw = ToPsString(pathValue);
+            if (String.IsNullOrWhiteSpace(raw)) return false;
+
+            string text = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+            if (text.StartsWith("\\??\\", StringComparison.Ordinal)) text = text.Substring(4);
+            else if (text.StartsWith("\\\\?\\", StringComparison.Ordinal)) text = text.Substring(4);
+
+            if (Regex.IsMatch(text, @"^(%SystemRoot%|%windir%|\\SystemRoot\\|System32\\)", RegexOptions.IgnoreCase)) return true;
+            foreach (string protectedRoot in RegistryProtectedWindowsFolders)
+            {
+                if (String.Equals(text, protectedRoot, StringComparison.OrdinalIgnoreCase) ||
+                    text.StartsWith(protectedRoot + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private Dictionary<string, string> GetBamDeviceMap()
+        {
+            Dictionary<string, string> deviceMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                for (int code = 65; code <= 90; code++)
+                {
+                    string letter = ((char)code).ToString() + ":";
+                    StringBuilder buffer = new StringBuilder(1024);
+                    if (QueryDosDevice(letter, buffer, buffer.Capacity) == 0) continue;
+                    string target = buffer.ToString();
+                    if (!Regex.IsMatch(target, @"^(\\Device\\[^\\]+)$", RegexOptions.IgnoreCase)) continue;
+                    string key = target.ToLowerInvariant();
+                    if (deviceMap.ContainsKey(key)) deviceMap[key] = null;
+                    else deviceMap[key] = letter;
+                }
+            }
+            catch { }
+            return deviceMap;
+        }
+
+        private string ConvertBamNtToDos(string ntPath)
+        {
+            if (String.IsNullOrWhiteSpace(ntPath)) return null;
+            Match match = Regex.Match(ntPath.Trim(), @"^(?<Device>\\Device\\[^\\]+)(?<Rest>(?:\\.*)?)$", RegexOptions.IgnoreCase);
+            if (!match.Success) return null;
+
+            Dictionary<string, string> deviceMap = GetBamDeviceMap();
+            string mappedDrive;
+            string deviceKey = match.Groups["Device"].Value.ToLowerInvariant();
+            if (!deviceMap.TryGetValue(deviceKey, out mappedDrive)) return null;
+            if (String.IsNullOrWhiteSpace(mappedDrive)) return null;
+            return mappedDrive + match.Groups["Rest"].Value;
+        }
+
+        private AppxPackageFamilyInventory GetAppxPackageFamilyInventory()
+        {
+            AppxPackageFamilyInventory inventory = new AppxPackageFamilyInventory();
+            const string indexPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\PackageFamily\Index\PackageFamilyName";
+            RegistryKey indexRoot = null;
+            try
+            {
+                indexRoot = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, indexPath);
+                if (indexRoot != null)
+                {
+                    try
+                    {
+                        foreach (string family in indexRoot.GetSubKeyNames())
+                        {
+                            if (!String.IsNullOrWhiteSpace(family)) inventory.Families.Add(family.Trim());
+                        }
+                        inventory.MachineWide = true;
+                    }
+                    finally
+                    {
+                        indexRoot.Close();
+                    }
+                }
+            }
+            catch { }
+
+            // Supplement with installed package repository families when available.
+            try
+            {
+                string[] packageIndexes = new string[] {
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\Package\Index\PackageFullName",
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\Repository\Families"
+                };
+                foreach (string extraPath in packageIndexes)
+                {
+                    RegistryKey extra = null;
+                    try
+                    {
+                        extra = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, extraPath);
+                        if (extra != null)
+                        {
+                            foreach (string subName in extra.GetSubKeyNames())
+                            {
+                                if (String.IsNullOrWhiteSpace(subName)) continue;
+                                if (extraPath.EndsWith("PackageFullName", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string[] packageParts = subName.Split(new char[] { '_' }, StringSplitOptions.RemoveEmptyEntries);
+                                    if (packageParts.Length >= 2)
+                                    {
+                                        inventory.Families.Add(packageParts[0] + "_" + packageParts[packageParts.Length - 1]);
+                                    }
+                                }
+                                else
+                                {
+                                    inventory.Families.Add(subName.Trim());
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (extra != null) extra.Close();
+                    }
+                }
+            }
+            catch { }
+
+            return inventory;
+        }
+
+        private bool TestWmtAppxPackageFamilyMissing(string packageFamilyName, HashSet<string> installedFamilies, bool inventoryIsMachineWide)
+        {
+            if (String.IsNullOrWhiteSpace(packageFamilyName)) return false;
+            if (installedFamilies == null) return false;
+            if (!inventoryIsMachineWide) return false;
+            return !installedFamilies.Contains(packageFamilyName.Trim());
+        }
+
+        private string GetWmtAppxPackageFamilyState(string packageFamilyName)
+        {
+            if (String.IsNullOrWhiteSpace(packageFamilyName)) return "Unknown";
+            if (AppxInventory == null) AppxInventory = GetAppxPackageFamilyInventory();
+            if (AppxInventory.Families.Contains(packageFamilyName.Trim())) return "Present";
+            if (AppxInventory.MachineWide) return "Absent";
+            return "Unknown";
+        }
+
+        private bool ProviderTestPath(string candidate, out bool accessDenied)
+        {
+            accessDenied = false;
+            try
+            {
+                if (File.Exists(candidate) || Directory.Exists(candidate)) return true;
+            }
+            catch (UnauthorizedAccessException) { accessDenied = true; return false; }
+            catch (System.Security.SecurityException) { accessDenied = true; return false; }
+            catch { }
+
+            try
+            {
+                File.GetAttributes(candidate);
+                return true;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (UnauthorizedAccessException) { accessDenied = true; return false; }
+            catch (System.Security.SecurityException) { accessDenied = true; return false; }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (PathTooLongException) { return false; }
+            catch (IOException) { return false; }
+            catch { return false; }
+        }
+
+        private bool TestPathExists(string path, RegistryView? registryView = null)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return false;
+
+            string rawPathText = path.Trim();
+            string expanded = rawPathText.IndexOf('%') >= 0
+                ? Environment.ExpandEnvironmentVariables(rawPathText)
+                : rawPathText;
+            if (expanded.StartsWith("\\\\??\\", StringComparison.Ordinal)) expanded = expanded.Substring(5);
+            else if (expanded.StartsWith("\\\\?\\", StringComparison.Ordinal)) expanded = expanded.Substring(4);
+
+            string systemRoot = RegistrySystemRoot;
+            if (expanded.Length > 12 && expanded.StartsWith("\\SystemRoot\\", StringComparison.OrdinalIgnoreCase))
+            {
+                expanded = SafeCombinePath(systemRoot, expanded.Substring(12));
+            }
+            else if (expanded.Length > 9 && expanded.StartsWith("System32\\", StringComparison.OrdinalIgnoreCase))
+            {
+                expanded = SafeCombinePath(SafeCombinePath(systemRoot, "System32"), expanded.Substring(9));
+            }
+
+            int firstPercent = expanded.IndexOf('%');
+            int dollarParen = expanded.IndexOf("$(", StringComparison.Ordinal);
+            if ((firstPercent >= 0 && expanded.IndexOf('%', firstPercent + 1) >= 0) ||
+                (dollarParen >= 0 && expanded.IndexOf(')', dollarParen + 2) >= 0))
+            {
+                return false;
+            }
+
+            string viewString = RegistryViewString(registryView);
+            string cacheKey = viewString + "\0" + expanded;
+            bool cachedResult;
+            if (PathExistsCache.TryGetValue(cacheKey, out cachedResult)) return cachedResult;
+
+            bool fastProbeAllowed = true;
+            if (RegistryIs64BitOS && viewString == "Registry32" && rawPathText.IndexOf('%') >= 0)
+            {
+                if (rawPathText.IndexOf("%CommonProgramFiles%", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    rawPathText.IndexOf("%ProgramFiles%", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    fastProbeAllowed = false;
+                }
+            }
+            if (fastProbeAllowed && expanded.Length >= 3 && expanded[1] == ':' && expanded[2] == '\\')
+            {
+                char driveLetter = expanded[0];
+                if ((driveLetter >= 'A' && driveLetter <= 'Z') || (driveLetter >= 'a' && driveLetter <= 'z'))
+                {
+                    try
+                    {
+                        if (File.Exists(expanded) || Directory.Exists(expanded))
+                        {
+                            PathExistsCache[cacheKey] = true;
+                            return true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            List<string> probeCandidates = new List<string>();
+            HashSet<string> seenCandidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            bool useDefaultExpandedCandidate = true;
+            if (RegistryIs64BitOS && viewString == "Registry32")
+            {
+                string commonProgramFilesX86 = RegistryCommonProgramFilesX86;
+                if (!String.IsNullOrWhiteSpace(commonProgramFilesX86))
+                {
+                    Match m = Regex.Match(rawPathText, @"%CommonProgramFiles%\\(?<Rest>.+)$", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                    {
+                        AddProbeCandidate(probeCandidates, seenCandidates, SafeCombinePath(commonProgramFilesX86, m.Groups["Rest"].Value));
+                        useDefaultExpandedCandidate = false;
+                    }
+                }
+                string programFilesX86 = RegistryProgramFilesX86;
+                if (!String.IsNullOrWhiteSpace(programFilesX86))
+                {
+                    Match m = Regex.Match(rawPathText, @"%ProgramFiles%\\(?<Rest>.+)$", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                    {
+                        AddProbeCandidate(probeCandidates, seenCandidates, SafeCombinePath(programFilesX86, m.Groups["Rest"].Value));
+                        useDefaultExpandedCandidate = false;
+                    }
+                }
+
+                string commonProgramFiles64 = RegistryCommonProgramFiles64;
+                if (!String.IsNullOrWhiteSpace(commonProgramFiles64) && !String.IsNullOrWhiteSpace(commonProgramFilesX86) && RegistryCommon64Pattern != null)
+                {
+                    Match m = Regex.Match(rawPathText, RegistryCommon64Pattern);
+                    if (!m.Success) m = Regex.Match(expanded, RegistryCommon64Pattern);
+                    if (m.Success)
+                    {
+                        AddProbeCandidate(probeCandidates, seenCandidates, SafeCombinePath(commonProgramFilesX86, m.Groups["Rest"].Value));
+                    }
+                }
+
+                string programFiles64 = RegistryProgramFiles64;
+                if (!String.IsNullOrWhiteSpace(programFiles64) && !String.IsNullOrWhiteSpace(programFilesX86) && RegistryProgramFiles64Pattern != null)
+                {
+                    Match m = Regex.Match(rawPathText, RegistryProgramFiles64Pattern);
+                    if (!m.Success) m = Regex.Match(expanded, RegistryProgramFiles64Pattern);
+                    if (m.Success)
+                    {
+                        AddProbeCandidate(probeCandidates, seenCandidates, SafeCombinePath(programFilesX86, m.Groups["Rest"].Value));
+                    }
+                }
+            }
+            if (useDefaultExpandedCandidate) AddProbeCandidate(probeCandidates, seenCandidates, expanded);
+
+            if (RegistryIs64BitOS)
+            {
+                Match sysMatch = Regex.Match(expanded, RegistrySystem32Pattern);
+                if (sysMatch.Success)
+                {
+                    string subPath = sysMatch.Groups["SystemSubPath"].Value;
+                    if (viewString == "Registry32")
+                    {
+                        string wow64Candidate = SafeCombinePath(SafeCombinePath(systemRoot, "SysWOW64"), subPath).Trim();
+                        if (seenCandidates.Add(wow64Candidate)) probeCandidates.Add(wow64Candidate);
+                    }
+                    string sysnativeCandidate = SafeCombinePath(SafeCombinePath(systemRoot, "Sysnative"), subPath).Trim();
+                    if (seenCandidates.Add(sysnativeCandidate)) probeCandidates.Add(sysnativeCandidate);
+                }
+            }
+
+            foreach (string candidate in probeCandidates)
+            {
+                try
+                {
+                    bool accessDenied;
+                    if (ProviderTestPath(candidate, out accessDenied))
+                    {
+                        PathExistsCache[cacheKey] = true;
+                        return true;
+                    }
+                    if (accessDenied)
+                    {
+                        PathExistsCache[cacheKey] = true;
+                        return true;
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    PathExistsCache[cacheKey] = true;
+                    return true;
+                }
+                catch (System.Security.SecurityException)
+                {
+                    PathExistsCache[cacheKey] = true;
+                    return true;
+                }
+                catch { }
+
+                bool secondExists;
+                bool secondAccessDenied;
+                secondExists = ProviderTestPath(candidate, out secondAccessDenied);
+                if (secondExists || secondAccessDenied)
+                {
+                    PathExistsCache[cacheKey] = true;
+                    return true;
+                }
+
+                Match windowsAppsMatch = Regex.Match(candidate, @"^[a-z]:\\Program Files\\WindowsApps\\(?<PackageName>[^\\]+)", RegexOptions.IgnoreCase);
+                if (windowsAppsMatch.Success)
+                {
+                    string packageName = windowsAppsMatch.Groups["PackageName"].Value;
+                    string[] packageParts = packageName.Split(new char[] { '_' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (packageParts.Length >= 2)
+                    {
+                        string packageFamily = packageParts[0] + "_" + packageParts[packageParts.Length - 1];
+                        try
+                        {
+                            if (File.Exists(candidate) || Directory.Exists(candidate))
+                            {
+                                PathExistsCache[cacheKey] = true;
+                                return true;
+                            }
+                        }
+                        catch { }
+
+                        try
+                        {
+                            string packageFamilyKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\PackageFamily\Index\PackageFamilyName\" + packageFamily;
+                            RegistryKey root = null;
+                            try
+                            {
+                                root = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, packageFamilyKey);
+                                if (root != null)
+                                {
+                                    root.Close();
+                                    root = null;
+                                    try
+                                    {
+                                        if (File.Exists(candidate) || Directory.Exists(candidate))
+                                        {
+                                            PathExistsCache[cacheKey] = true;
+                                            return true;
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+                            finally
+                            {
+                                if (root != null) root.Close();
+                            }
+                        }
+                        catch { }
+
+                        string packageState;
+                        try
+                        {
+                            packageState = GetWmtAppxPackageFamilyState(packageFamily);
+                        }
+                        catch
+                        {
+                            PathExistsCache[cacheKey] = true;
+                            return true;
+                        }
+                        if (packageState == "Unknown")
+                        {
+                            PathExistsCache[cacheKey] = true;
+                            return true;
+                        }
+                        if (packageState == "Present")
+                        {
+                            try
+                            {
+                                if (File.Exists(candidate) || Directory.Exists(candidate))
+                                {
+                                    PathExistsCache[cacheKey] = true;
+                                    return true;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+
+            PathExistsCache[cacheKey] = false;
+            return false;
+        }
+
+        private static void AddProbeCandidate(List<string> candidates, HashSet<string> seen, string candidate)
+        {
+            if (String.IsNullOrWhiteSpace(candidate)) return;
+            string candidateText = candidate.Trim();
+            if (Regex.IsMatch(candidateText, "%.*%")) return;
+            if (Regex.IsMatch(candidateText, @"\$\(.*\)")) return;
+            if (seen.Add(candidateText)) candidates.Add(candidateText);
+        }
+
+        private string GetRealExePath(object rawStringValue)
+        {
+            string rawString = ToPsString(rawStringValue);
+            if (String.IsNullOrWhiteSpace(rawString)) return null;
+            string clean = rawString.Trim();
+            Match m = Regex.Match(clean, @"^(.*?),\s*-?\d+$");
+            if (m.Success) clean = m.Groups[1].Value.Trim();
+            if (clean.StartsWith("\""))
+            {
+                int endQuote = clean.IndexOf('"', 1);
+                if (endQuote > 1)
+                {
+                    string quotedPart = clean.Substring(1, endQuote - 1);
+                    Match qm = Regex.Match(quotedPart, @"^(.*?),\s*-?\d+$");
+                    if (qm.Success) quotedPart = qm.Groups[1].Value.Trim();
+                    if (TestPathExists(quotedPart)) return quotedPart;
+                    clean = quotedPart;
+                }
+            }
+            if (TestPathExists(clean)) return clean;
+            if (clean.Contains(" "))
+            {
+                string[] parts = clean.Split(' ');
+                string candidate = parts[0];
+                if (TestPathExists(candidate) || TestPathExists(candidate + ".exe")) return candidate;
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    candidate += " " + parts[i];
+                    if (TestPathExists(candidate) || TestPathExists(candidate + ".exe")) return candidate;
+                }
+            }
+            return clean;
+        }
+
+        private bool TestIsRegistryFlagEnabled(object value)
+        {
+            if (value == null) return false;
+            try
+            {
+                return Convert.ToInt32(value, CultureInfo.InvariantCulture) == 1;
+            }
+            catch
+            {
+                return ToPsString(value) == "1";
+            }
+        }
+
+        private bool TestIsWindowsInstallerCommand(object rawStringValue)
+        {
+            string rawString = ToPsString(rawStringValue);
+            if (String.IsNullOrWhiteSpace(rawString)) return false;
+            string expanded = Environment.ExpandEnvironmentVariables(rawString.Trim());
+            return Regex.IsMatch(expanded, @"(^|[\\/""\s])msiexec(\.exe)?(?=$|[\s/""])", RegexOptions.IgnoreCase);
+        }
+
+        private string GetUninstallExecutablePath(object rawStringValue)
+        {
+            string rawString = ToPsString(rawStringValue);
+            if (String.IsNullOrWhiteSpace(rawString)) return null;
+            string cmd = Environment.ExpandEnvironmentVariables(rawString.Trim());
+            if (String.IsNullOrWhiteSpace(cmd) || TestIsWindowsInstallerCommand(cmd)) return null;
+
+            string candidate = null;
+            Match m = Regex.Match(cmd, @"^\s*""([^""]+)""");
+            if (m.Success)
+            {
+                candidate = m.Groups[1].Value.Trim();
+            }
+            else
+            {
+                m = Regex.Match(cmd, @"^\s*(?<Path>[a-zA-Z]:\\.+?\.(?:exe|msi|cmd|bat|com))(?=$|\s)", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    candidate = m.Groups["Path"].Value.Trim();
+                }
+                else
+                {
+                    m = Regex.Match(cmd, @"^\s*(?<Path>[a-zA-Z]:\\[^\s]+)", RegexOptions.IgnoreCase);
+                    if (m.Success) candidate = m.Groups["Path"].Value.Trim();
+                }
+            }
+
+            if (String.IsNullOrWhiteSpace(candidate)) return null;
+            candidate = Environment.ExpandEnvironmentVariables(candidate);
+            if (!Regex.IsMatch(candidate, @"^[a-zA-Z]:\\")) return null;
+            if (Regex.IsMatch(candidate, "%.*%") || Regex.IsMatch(candidate, @"\$\(.*\)")) return null;
+            return candidate;
+        }
+
+        private MalformedComCommand GetWmtMalformedComServerCommandIssue(object rawStringValue, RegistryView? registryView = null)
+        {
+            string rawString = ToPsString(rawStringValue);
+            if (String.IsNullOrWhiteSpace(rawString)) return null;
+
+            string rawText = rawString.Trim();
+            if (String.IsNullOrWhiteSpace(rawText)) return null;
+
+            string expanded = Environment.ExpandEnvironmentVariables(rawText);
+            if (expanded.StartsWith("\\??\\", StringComparison.Ordinal)) expanded = expanded.Substring(4);
+            else if (expanded.StartsWith("\\\\?\\", StringComparison.Ordinal)) expanded = expanded.Substring(4);
+
+            string systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
+            if (String.IsNullOrWhiteSpace(systemRoot))
+            {
+                string systemDrive = Environment.GetEnvironmentVariable("SystemDrive");
+                if (String.IsNullOrWhiteSpace(systemDrive)) systemDrive = "C:";
+                systemRoot = systemDrive + "\\Windows";
+            }
+            Match sysMatch = Regex.Match(expanded, @"^\\SystemRoot\\(?<SubPath>.+)$", RegexOptions.IgnoreCase);
+            if (sysMatch.Success)
+            {
+                expanded = SafeCombinePath(systemRoot, sysMatch.Groups["SubPath"].Value);
+            }
+            else
+            {
+                Match sys32Match = Regex.Match(expanded, @"^System32\\(?<SubPath>.+)$", RegexOptions.IgnoreCase);
+                if (sys32Match.Success)
+                {
+                    expanded = SafeCombinePath(SafeCombinePath(systemRoot, "System32"), sys32Match.Groups["SubPath"].Value);
+                }
+            }
+
+            string exePath = null;
+            string argumentText = null;
+            Match m = Regex.Match(expanded, @"^\s*""(?<Path>[^""]+?\.(?:exe|com|bat|cmd))(?<Args>/[^""]+)""\s*$", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                exePath = m.Groups["Path"].Value.Trim();
+                argumentText = m.Groups["Args"].Value.Trim();
+            }
+            else
+            {
+                m = Regex.Match(expanded, @"^\s*(?<Path>[a-zA-Z]:\\.+?\.(?:exe|com|bat|cmd))(?<Args>/\S.*)$", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    exePath = m.Groups["Path"].Value.Trim();
+                    argumentText = m.Groups["Args"].Value.Trim();
+                }
+            }
+
+            if (String.IsNullOrWhiteSpace(exePath) || String.IsNullOrWhiteSpace(argumentText)) return null;
+
+            string rawCommandSingleLine = Regex.Replace(Regex.Replace(expanded, @"[\r\n]+", " "), @"\s{2,}", " ").Trim();
+            exePath = Regex.Replace(Regex.Replace(exePath, @"[\r\n]+", " "), @"\s{2,}", " ").Trim();
+            argumentText = Regex.Replace(Regex.Replace(argumentText, @"[\r\n]+", " "), @"\s{2,}", " ").Trim();
+
+            if (String.IsNullOrWhiteSpace(exePath) || String.IsNullOrWhiteSpace(argumentText)) return null;
+            if (!Regex.IsMatch(argumentText, @"^/")) return null;
+            if (!Regex.IsMatch(exePath, @"^[a-z]:\\", RegexOptions.IgnoreCase)) return null;
+            if (Regex.IsMatch(exePath, "%.*%") || Regex.IsMatch(exePath, @"\$\(.*\)")) return null;
+            if (!TestPathExists(exePath, registryView)) return null;
+
+            string fixedCommand = (String.Format("\"{0}\" {1}", exePath, argumentText)).Trim();
+            fixedCommand = Regex.Replace(Regex.Replace(fixedCommand, @"[\r\n]+", " "), @"\s{2,}", " ").Trim();
+            return new MalformedComCommand {
+                RawCommand = rawCommandSingleLine,
+                ExePath = exePath,
+                Arguments = argumentText,
+                FixedCommand = fixedCommand
+            };
+        }
+
+        private string GetServiceImageExecutablePath(object rawStringValue, RegistryView? registryView = null)
+        {
+            string rawString = ToPsString(rawStringValue);
+            if (String.IsNullOrWhiteSpace(rawString)) return null;
+
+            string rawText = rawString;
+            if (RegistryIs64BitOS && RegistryViewString(registryView) == "Registry32")
+            {
+                if (!String.IsNullOrWhiteSpace(RegistryProgramFilesX86))
+                {
+                    rawText = Regex.Replace(rawText, "%ProgramFiles%", new MatchEvaluator(delegate(Match match) { return RegistryProgramFilesX86; }), RegexOptions.IgnoreCase);
+                }
+                if (!String.IsNullOrWhiteSpace(RegistryCommonProgramFilesX86))
+                {
+                    rawText = Regex.Replace(rawText, "%CommonProgramFiles%", new MatchEvaluator(delegate(Match match) { return RegistryCommonProgramFilesX86; }), RegexOptions.IgnoreCase);
+                }
+            }
+            string cmd = Environment.ExpandEnvironmentVariables(rawText.Trim());
+            if (cmd.StartsWith("\\??\\", StringComparison.Ordinal)) cmd = cmd.Substring(4);
+            else if (cmd.StartsWith("\\\\?\\", StringComparison.Ordinal)) cmd = cmd.Substring(4);
+            string systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
+            if (String.IsNullOrWhiteSpace(systemRoot))
+            {
+                string systemDrive = Environment.GetEnvironmentVariable("SystemDrive");
+                if (String.IsNullOrWhiteSpace(systemDrive)) systemDrive = "C:";
+                systemRoot = systemDrive + "\\Windows";
+            }
+            Match sysMatch = Regex.Match(cmd, @"^\\SystemRoot\\(?<SubPath>.+)$", RegexOptions.IgnoreCase);
+            if (sysMatch.Success)
+            {
+                cmd = SafeCombinePath(systemRoot, sysMatch.Groups["SubPath"].Value);
+            }
+            else
+            {
+                Match sys32Match = Regex.Match(cmd, @"^System32\\(?<SubPath>.+)$", RegexOptions.IgnoreCase);
+                if (sys32Match.Success)
+                {
+                    cmd = SafeCombinePath(SafeCombinePath(systemRoot, "System32"), sys32Match.Groups["SubPath"].Value);
+                }
+            }
+            if (String.IsNullOrWhiteSpace(cmd)) return null;
+
+            string candidate = null;
+            Match m = Regex.Match(cmd, @"^\s*""([^""]+)""");
+            if (m.Success)
+            {
+                candidate = m.Groups[1].Value.Trim();
+            }
+            else if (TestPathExists(cmd, registryView))
+            {
+                candidate = cmd;
+            }
+            else
+            {
+                m = Regex.Match(cmd, @"^\s*(?<Path>[a-zA-Z]:\\.+?\.(?:exe|com|bat|cmd|sys|dll))(?=$|[\s/])", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    candidate = m.Groups["Path"].Value.Trim();
+                }
+                else
+                {
+                    m = Regex.Match(cmd, @"^\s*(?<Path>[a-zA-Z]:\\[^\s]+)", RegexOptions.IgnoreCase);
+                    if (m.Success) candidate = m.Groups["Path"].Value.Trim();
+                }
+            }
+
+            if (String.IsNullOrWhiteSpace(candidate)) return null;
+            if (Regex.IsMatch(candidate, "%.*%") || Regex.IsMatch(candidate, @"\$\(.*\)")) return null;
+            if (!Regex.IsMatch(candidate, @"^[a-zA-Z]:\\")) return null;
+            return candidate;
+        }
+
+        private List<RegistryTarget> NewPerUserRegistryTargets(string subPath, string hkcuLabel)
+        {
+            List<RegistryTarget> targets = new List<RegistryTarget>();
+            string currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User.Value; } catch { }
+
+            RegistryKey usersRoot = null;
+            try
+            {
+                usersRoot = OpenBaseKeySafe(RegistryHive.Users, RegistryView.Default);
+                string currentRegPrefix = "HKEY_CURRENT_USER\\" + subPath;
+                string currentLabel = hkcuLabel;
+                if (!String.IsNullOrWhiteSpace(currentSid))
+                {
+                    RegistryKey currentHive = null;
+                    try
+                    {
+                        currentHive = usersRoot.OpenSubKey(currentSid);
+                        if (currentHive != null)
+                        {
+                            currentHive.Close();
+                            currentHive = null;
+                            currentRegPrefix = "HKEY_USERS\\" + currentSid + "\\" + subPath;
+                            currentLabel = "Current user (" + currentSid + ")\\" + subPath;
+                        }
+                    }
+                    catch { }
+                    finally { if (currentHive != null) currentHive.Close(); }
+                }
+
+                targets.Add(new RegistryTarget(RegistryHive.CurrentUser, RegistryView.Default, subPath, currentRegPrefix, String.Empty, currentLabel));
+
+                string[] sidNames = usersRoot.GetSubKeyNames();
+                foreach (string sid in sidNames)
+                {
+                    if (!Regex.IsMatch(sid, @"^S-1-5-21-.+-\d+$", RegexOptions.IgnoreCase)) continue;
+                    if (Regex.IsMatch(sid, @"_Classes$", RegexOptions.IgnoreCase)) continue;
+                    if (!String.IsNullOrWhiteSpace(currentSid) && String.Equals(sid, currentSid, StringComparison.OrdinalIgnoreCase)) continue;
+                    string targetSubPath = sid + "\\" + subPath;
+                    targets.Add(new RegistryTarget(RegistryHive.Users, RegistryView.Default, targetSubPath, "HKEY_USERS\\" + sid + "\\" + subPath, String.Empty, sid + "\\" + subPath));
+                }
+            }
+            catch { }
+            finally { if (usersRoot != null) usersRoot.Close(); }
+            return targets;
+        }
+
+        private static string ConvertToWmtComparableAppName(string name)
+        {
+            if (String.IsNullOrWhiteSpace(name)) return String.Empty;
+            return Regex.Replace(name.ToLowerInvariant(), "[^a-z0-9]", String.Empty);
+        }
+
+        private static void AddWmtInstalledAppNameToken(HashSet<string> tokenSet, string name)
+        {
+            string token = ConvertToWmtComparableAppName(name);
+            if (token.Length >= 5) tokenSet.Add(token);
+        }
+
+        private HashSet<string> GetWmtInstalledAppNameTokens()
+        {
+            if (InstalledAppNameTokens != null) return InstalledAppNameTokens;
+
+            HashSet<string> tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] uninstallPaths = new string[] {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+            for (int r = 0; r < uninstallPaths.Length; r++)
+            {
+                RegistryHive hive = r == 2 ? RegistryHive.CurrentUser : RegistryHive.LocalMachine;
+                RegistryKey root = null;
+                try
+                {
+                    root = OpenSubKeySafe(hive, RegistryView.Default, uninstallPaths[r]);
+                    if (root != null)
+                    {
+                        foreach (string subName in root.GetSubKeyNames())
+                        {
+                            RegistryKey sub = null;
+                            try
+                            {
+                                sub = root.OpenSubKey(subName);
+                                if (sub != null)
+                                {
+                                    AddWmtInstalledAppNameToken(tokens, GetValueString(sub, "DisplayName"));
+                                    AddWmtInstalledAppNameToken(tokens, GetValueString(sub, "Publisher"));
+                                }
+                            }
+                            catch { }
+                            finally { if (sub != null) sub.Close(); }
+                        }
+                    }
+                }
+                catch { }
+                finally { if (root != null) root.Close(); }
+            }
+
+            string[] packagePaths = new string[] {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\PackageFamily\Index\PackageFamilyName",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\Package\Index\PackageFullName"
+            };
+            foreach (string packagePath in packagePaths)
+            {
+                RegistryKey root = null;
+                try
+                {
+                    root = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, packagePath);
+                    if (root != null)
+                    {
+                        foreach (string subName in root.GetSubKeyNames())
+                        {
+                            AddWmtInstalledAppNameToken(tokens, subName);
+                        }
+                    }
+                }
+                catch { }
+                finally { if (root != null) root.Close(); }
+            }
+
+            InstalledAppNameTokens = tokens;
+            return InstalledAppNameTokens;
+        }
+
+        private bool TestIsInstalledAppName(string name)
+        {
+            string token = ConvertToWmtComparableAppName(name);
+            if (token.Length < 5) return false;
+            foreach (string installedToken in GetWmtInstalledAppNameTokens())
+            {
+                if (installedToken.Length < 5) continue;
+                if (installedToken.IndexOf(token, StringComparison.Ordinal) >= 0 ||
+                    (token.Length >= 8 && token.IndexOf(installedToken, StringComparison.Ordinal) >= 0))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool TestIsUserSoftwareKeyExcluded(string name)
+        {
+            if (String.IsNullOrWhiteSpace(name)) return true;
+            string[] excluded = new string[] {
+                "Classes", "Clients", "Microsoft", "ODBC", "Policies", "RegisteredApplications", "WOW6432Node"
+            };
+            foreach (string item in excluded)
+            {
+                if (String.Equals(name, item, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            if (TestIsInstalledAppName(name)) return true;
+            return false;
+        }
+
+        private static string ConvertToWmtClsid(object value)
+        {
+            string text = ToPsString(value);
+            if (String.IsNullOrWhiteSpace(text)) return null;
+            Match m = Regex.Match(text, @"\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}");
+            if (m.Success) return m.Value.ToUpperInvariant();
+            return null;
+        }
+
+        private RegistryView[] GetWmtRegistryViews()
+        {
+            List<RegistryView> views = new List<RegistryView>();
+            if (Environment.Is64BitOperatingSystem)
+            {
+                RegistryView[] candidates = new RegistryView[] { RegistryView.Registry64, RegistryView.Registry32 };
+                foreach (RegistryView view in candidates)
+                {
+                    RegistryKey probe = null;
+                    try
+                    {
+                        probe = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                        if (probe != null) views.Add(view);
+                    }
+                    catch { }
+                    finally { if (probe != null) probe.Close(); }
+                }
+            }
+            if (views.Count == 0) views.Add(RegistryView.Default);
+            return views.ToArray();
+        }
+
+        private string GetWmtRegistryViewLabel(RegistryView? view)
+        {
+            string value = RegistryViewString(view);
+            if (value == "Registry64") return "64-bit";
+            if (value == "Registry32") return "32-bit";
+            return "default";
+        }
+
+        private RegistryView GetWmtClassStoreProbeView(RegistryTarget target)
+        {
+            if (target != null)
+            {
+                if (Regex.IsMatch(target.Label ?? String.Empty, @"32-bit$", RegexOptions.IgnoreCase) ||
+                    Regex.IsMatch(target.SubPath ?? String.Empty, @"(?:^|\\)WOW6432Node(?:\\|$)", RegexOptions.IgnoreCase))
+                {
+                    return RegistryView.Registry32;
+                }
+                return target.View;
+            }
+            return RegistryView.Default;
+        }
+
+        private string ConvertToWmtHklmViewPath(string subPath, RegistryView? view)
+        {
+            string effectivePath = (subPath ?? String.Empty).TrimStart('\\');
+            if (RegistryViewString(view) == "Registry32")
+            {
+                Match m = Regex.Match(effectivePath, @"^SOFTWARE\\(?!WOW6432Node\\)(?<Rest>.+)$", RegexOptions.IgnoreCase);
+                if (m.Success) effectivePath = "SOFTWARE\\WOW6432Node\\" + m.Groups["Rest"].Value;
+            }
+            return "HKLM:\\" + effectivePath;
+        }
+
+        private string ConvertToWmtClassesViewPath(string subPath, RegistryView? view, bool machineStore)
+        {
+            string effectivePath = (subPath ?? String.Empty).TrimStart('\\');
+            if (RegistryViewString(view) == "Registry32" && Environment.Is64BitOperatingSystem)
+            {
+                return "HKLM:\\SOFTWARE\\WOW6432Node\\Classes\\" + effectivePath;
+            }
+            if (RegistryViewString(view) == "Registry64" || machineStore)
+            {
+                return "HKLM:\\SOFTWARE\\Classes\\" + effectivePath;
+            }
+            return "HKCR:\\" + effectivePath;
+        }
+
+        private void AddWmtClassStoreScanTarget(List<RegistryTarget> targets, RegistryHive hive, RegistryView view, string subPath, string regPathPrefix, string label)
+        {
+            if (targets == null || String.IsNullOrWhiteSpace(subPath) || String.IsNullOrWhiteSpace(regPathPrefix)) return;
+            RegistryKey probe = null;
+            try
+            {
+                probe = OpenSubKeySafe(hive, view, subPath, false);
+                if (probe != null)
+                {
+                    targets.Add(new RegistryTarget(hive, view, subPath, String.Empty, regPathPrefix, label));
+                }
+            }
+            catch { }
+            finally
+            {
+                if (probe != null) probe.Close();
+            }
+        }
+
+        private void AddWmtPhysicalClassStoreTargets(List<RegistryTarget> targets, string subPath, string label)
+        {
+            string suffix = (subPath ?? String.Empty).Trim('\\');
+            string machineSubPath = "SOFTWARE\\Classes";
+            string userSubPath = "Software\\Classes";
+            if (!String.IsNullOrWhiteSpace(suffix))
+            {
+                machineSubPath = machineSubPath + "\\" + suffix;
+                userSubPath = userSubPath + "\\" + suffix;
+            }
+
+            RegistryView machineView = Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Default;
+            AddWmtClassStoreScanTarget(targets, RegistryHive.LocalMachine, machineView, machineSubPath, "HKLM:\\" + machineSubPath, label + ", machine");
+            AddWmtClassStoreScanTarget(targets, RegistryHive.CurrentUser, RegistryView.Default, userSubPath, "HKCU:\\" + userSubPath, label + ", current user");
+
+            if (Environment.Is64BitOperatingSystem)
+            {
+                string machineWowSubPath = "SOFTWARE\\Classes\\WOW6432Node";
+                string userWowSubPath = "Software\\Classes\\WOW6432Node";
+                if (!String.IsNullOrWhiteSpace(suffix))
+                {
+                    machineWowSubPath = machineWowSubPath + "\\" + suffix;
+                    userWowSubPath = userWowSubPath + "\\" + suffix;
+                }
+                AddWmtClassStoreScanTarget(targets, RegistryHive.LocalMachine, RegistryView.Default, machineWowSubPath, "HKLM:\\" + machineWowSubPath, label + ", machine 32-bit");
+                AddWmtClassStoreScanTarget(targets, RegistryHive.CurrentUser, RegistryView.Default, userWowSubPath, "HKCU:\\" + userWowSubPath, label + ", current user 32-bit");
+            }
+        }
+
+        private string GetWmtMissingRegistryPathTarget(object rawValue, RegistryView? view = null)
+        {
+            if (rawValue == null) return null;
+            string cleanPath = GetRealExePath(rawValue);
+            if (String.IsNullOrWhiteSpace(cleanPath)) return null;
+            if (!Regex.IsMatch(cleanPath, @"^[a-zA-Z]:\\")) return null;
+            if (TestIsWhitelisted(cleanPath)) return null;
+            if (TestIsProtectedWindowsPath(cleanPath)) return null;
+            if (TestPathExists(cleanPath, view)) return null;
+
+            Match m = Regex.Match(cleanPath, @"^(?<Path>[a-zA-Z]:\\.+\.(?:dll|exe|ocx|tlb|olb))\\-?\d+$", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                string resourceHostPath = m.Groups["Path"].Value;
+                if (!TestIsProtectedWindowsPath(resourceHostPath) && TestPathExists(resourceHostPath, view)) return null;
+            }
+            return cleanPath;
+        }
+
+        private bool TestWmtClsidExists(object clsidValue)
+        {
+            string normalized = ConvertToWmtClsid(clsidValue);
+            if (String.IsNullOrWhiteSpace(normalized)) return false;
+
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                RegistryKey root = null;
+                RegistryKey key = null;
+                try
+                {
+                    root = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, view);
+                    key = root.OpenSubKey("CLSID\\" + normalized, false);
+                    if (key != null) return true;
+                }
+                catch { }
+                finally
+                {
+                    if (key != null) key.Close();
+                    if (root != null) root.Close();
+                }
+            }
+            return false;
+        }
+
+        private bool TestWmtClsidExistsForTarget(object clsidValue, RegistryTarget target)
+        {
+            string normalized = ConvertToWmtClsid(clsidValue);
+            if (String.IsNullOrWhiteSpace(normalized)) return false;
+            if (TestWmtClsidExists(normalized)) return true;
+
+            string regPrefix = target != null ? (target.RegPrefix ?? String.Empty) : String.Empty;
+            Match sidMatch = Regex.Match(regPrefix, @"^HKEY_USERS\\(?<Sid>[^\\]+)\\");
+            if (sidMatch.Success)
+            {
+                string sid = sidMatch.Groups["Sid"].Value;
+                string[] classesRoots = new string[] {
+                    sid + "\\Software\\Classes",
+                    sid + "\\Software\\Classes\\WOW6432Node",
+                    sid + "_Classes",
+                    sid + "_Classes\\WOW6432Node"
+                };
+                RegistryKey usersRoot = null;
+                try
+                {
+                    usersRoot = OpenBaseKeySafe(RegistryHive.Users, RegistryView.Default);
+                    foreach (string classesRoot in classesRoots)
+                    {
+                        RegistryKey key = null;
+                        try
+                        {
+                            key = usersRoot.OpenSubKey(classesRoot + "\\CLSID\\" + normalized, false);
+                            if (key != null) return true;
+                        }
+                        catch { }
+                        finally { if (key != null) key.Close(); }
+                    }
+                }
+                catch { }
+                finally { if (usersRoot != null) usersRoot.Close(); }
+                return false;
+            }
+            else if (Regex.IsMatch(regPrefix, @"^(HKEY_CURRENT_USER|HKCU:)", RegexOptions.IgnoreCase))
+            {
+                string[] classesRoots = new string[] {
+                    "Software\\Classes\\CLSID\\" + normalized,
+                    "Software\\Classes\\WOW6432Node\\CLSID\\" + normalized
+                };
+                foreach (string classesRoot in classesRoots)
+                {
+                    RegistryKey key = null;
+                    try
+                    {
+                        key = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, classesRoot, false);
+                        if (key != null) return true;
+                    }
+                    catch { }
+                    finally { if (key != null) key.Close(); }
+                }
+                return false;
+            }
+            return false;
+        }
+
+        private ClsidReferenceIssue GetWmtClsidReferenceIssue(object clsidValue, RegistryView? view = null)
+        {
+            string normalized = ConvertToWmtClsid(clsidValue);
+            if (String.IsNullOrWhiteSpace(normalized)) return null;
+
+            RegistryView[] viewsToScan = view.HasValue ? new RegistryView[] { view.Value } : GetWmtRegistryViews();
+            bool foundClsid = false;
+
+            foreach (RegistryView scanView in viewsToScan)
+            {
+                string viewLabel = GetWmtRegistryViewLabel(scanView);
+                RegistryKey root = null;
+                RegistryKey clsidKey = null;
+                try
+                {
+                    root = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, scanView);
+                    clsidKey = root.OpenSubKey("CLSID\\" + normalized, false);
+                    if (clsidKey == null) continue;
+
+                    foundClsid = true;
+                    string[] serverNames = new string[] { "InProcServer32", "LocalServer32" };
+                    foreach (string serverName in serverNames)
+                    {
+                        RegistryKey serverKey = null;
+                        try
+                        {
+                            serverKey = clsidKey.OpenSubKey(serverName, false);
+                            if (serverKey != null)
+                            {
+                                string rawServer = GetValueString(serverKey, null);
+                                string serverPath = GetServiceImageExecutablePath(rawServer, scanView);
+                                if (!String.IsNullOrWhiteSpace(serverPath) && !TestIsWhitelisted(serverPath) &&
+                                    !TestIsProtectedWindowsPath(serverPath) && !TestPathExists(serverPath, scanView))
+                                {
+                                    return new ClsidReferenceIssue {
+                                        IsBroken = true,
+                                        Data = serverPath,
+                                        Details = "Referenced CLSID " + normalized + " (" + viewLabel + " registry view) points to missing COM server " + serverPath + "."
+                                    };
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { if (serverKey != null) serverKey.Close(); }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (clsidKey != null) clsidKey.Close();
+                    if (root != null) root.Close();
+                }
+            }
+
+            if (!foundClsid)
+            {
+                string viewText = view.HasValue ? (GetWmtRegistryViewLabel(view) + " registry view") : "available registry views";
+                return new ClsidReferenceIssue {
+                    IsBroken = true,
+                    Data = normalized,
+                    Details = "Referenced CLSID " + normalized + " does not exist under " + viewText + "."
+                };
+            }
+
+            return new ClsidReferenceIssue { IsBroken = false, Data = normalized, Details = String.Empty };
+        }
+
+        private List<string> GetWmtMissingPathSegments(string pathValue, RegistryView? view = null)
+        {
+            List<string> missing = new List<string>();
+            if (String.IsNullOrWhiteSpace(pathValue)) return missing;
+
+            foreach (string segment in pathValue.Split(';'))
+            {
+                string candidate = (segment ?? String.Empty).Trim();
+                if (String.IsNullOrWhiteSpace(candidate)) continue;
+                if (Regex.IsMatch(candidate, @"[\*\?]") || Regex.IsMatch(candidate, @"^\.+$")) continue;
+                if (!Regex.IsMatch(candidate, @"^([a-z]:\\|%[^%]+%\\|\\\\)", RegexOptions.IgnoreCase)) continue;
+                if (!TestPathExists(candidate, view)) missing.Add(candidate);
+            }
+            return missing;
+        }
+
+        private string GetWmtCleanedPathValue(string pathValue, IEnumerable<string> missingSegments)
+        {
+            HashSet<string> missingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (missingSegments != null)
+            {
+                foreach (string segment in missingSegments)
+                {
+                    if (!String.IsNullOrWhiteSpace(segment)) missingSet.Add(segment.Trim());
+                }
+            }
+
+            List<string> kept = new List<string>();
+            foreach (string segment in (pathValue ?? String.Empty).Split(';'))
+            {
+                string trimmed = (segment ?? String.Empty).Trim();
+                if (String.IsNullOrWhiteSpace(trimmed)) continue;
+                if (!missingSet.Contains(trimmed)) kept.Add(trimmed);
+            }
+            return String.Join(";", kept.ToArray());
+        }
+
+        private List<TaskTreeEntry> GetWmtTaskTreeEntries(RegistryKey key, string relativePath)
+        {
+            List<TaskTreeEntry> entries = new List<TaskTreeEntry>();
+            if (key == null) return entries;
+            foreach (string childName in key.GetSubKeyNames())
+            {
+                RegistryKey child = null;
+                try
+                {
+                    child = key.OpenSubKey(childName, false);
+                    if (child != null)
+                    {
+                        string childRelativePath = String.IsNullOrWhiteSpace(relativePath) ? childName : relativePath + "\\" + childName;
+                        string taskId = GetValueString(child, "Id");
+                        if (!String.IsNullOrWhiteSpace(taskId))
+                        {
+                            entries.Add(new TaskTreeEntry { RelativePath = childRelativePath, Id = taskId });
+                        }
+                        entries.AddRange(GetWmtTaskTreeEntries(child, childRelativePath));
+                    }
+                }
+                catch { }
+                finally { if (child != null) child.Close(); }
+            }
+            return entries;
+        }
+
+        private string GetWmtTaskFilePath(string taskPath)
+        {
+            if (String.IsNullOrWhiteSpace(taskPath)) return null;
+            string relative = taskPath.TrimStart('\\');
+            if (String.IsNullOrWhiteSpace(relative)) return null;
+            string windir = Environment.GetEnvironmentVariable("windir");
+            if (String.IsNullOrWhiteSpace(windir)) windir = RegistrySystemRoot;
+            return SafeCombinePath(SafeCombinePath(windir, "System32\\Tasks"), relative);
+        }
+
+        private bool TestWmtProtectedSystemTaskPath(string taskPath)
+        {
+            if (String.IsNullOrWhiteSpace(taskPath)) return false;
+            string relative = taskPath.Trim().TrimStart('\\');
+            return Regex.IsMatch(relative, @"^Microsoft\\(Windows|OneCore)\\", RegexOptions.IgnoreCase);
+        }
+
+        private string GetWmtPathState(string path, string pathType = "Any")
+        {
+            if (String.IsNullOrWhiteSpace(path)) return "Unknown";
+            try
+            {
+                if (File.Exists(path) || Directory.Exists(path)) return "Exists";
+                File.GetAttributes(path);
+                return "Exists";
+            }
+            catch (FileNotFoundException) { return "Missing"; }
+            catch (DirectoryNotFoundException) { return "Missing"; }
+            catch (UnauthorizedAccessException) { return "Unknown"; }
+            catch (System.Security.SecurityException) { return "Unknown"; }
+            catch (ArgumentException) { return "Unknown"; }
+            catch (NotSupportedException) { return "Unknown"; }
+            catch (PathTooLongException) { return "Unknown"; }
+            catch (IOException) { return "Unknown"; }
+            catch { return "Unknown"; }
+        }
+
+        private object GetWmtTaskSchedulerService()
+        {
+            if (TaskSchedulerServiceChecked) return TaskSchedulerService;
+            TaskSchedulerServiceChecked = true;
+            TaskSchedulerService = null;
+            try
+            {
+                Type serviceType = Type.GetTypeFromProgID("Schedule.Service");
+                if (serviceType == null) return null;
+                object service = Activator.CreateInstance(serviceType);
+                serviceType.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, new object[0]);
+                TaskSchedulerService = service;
+            }
+            catch
+            {
+                TaskSchedulerService = null;
+            }
+            return TaskSchedulerService;
+        }
+
+        private string GetWmtScheduledTaskState(string taskPath)
+        {
+            if (String.IsNullOrWhiteSpace(taskPath)) return "Unknown";
+            object service = GetWmtTaskSchedulerService();
+            if (service == null) return "Unknown";
+
+            string normalized = taskPath.Trim().Replace('/', '\\').Trim('\\');
+            if (String.IsNullOrWhiteSpace(normalized)) return "Unknown";
+
+            string[] rawParts = normalized.Split('\\');
+            List<string> parts = new List<string>();
+            foreach (string part in rawParts)
+            {
+                if (!String.IsNullOrWhiteSpace(part)) parts.Add(part);
+            }
+            if (parts.Count == 0) return "Unknown";
+
+            string taskName = parts[parts.Count - 1];
+            string folderPath = "\\";
+            if (parts.Count > 1)
+            {
+                folderPath = "\\" + String.Join("\\", parts.GetRange(0, parts.Count - 1).ToArray());
+            }
+
+            object folder = null;
+            object task = null;
+            try
+            {
+                folder = service.GetType().InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { folderPath });
+                task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { taskName });
+                return "Exists";
+            }
+            catch (Exception ex)
+            {
+                Exception inner = ex;
+                if (inner is TargetInvocationException && inner.InnerException != null) inner = inner.InnerException;
+                int hr = inner.HResult;
+                string msg = inner.Message ?? String.Empty;
+                if (hr == -2147024894 || Regex.IsMatch(msg, @"(cannot find|not found|does not exist|0x80070002)", RegexOptions.IgnoreCase)) return "Missing";
+                if (hr == -2147024891 || Regex.IsMatch(msg, @"(access.*denied|unauthorized|0x80070005)", RegexOptions.IgnoreCase)) return "Unknown";
+            }
+            finally
+            {
+                try { if (task != null) Marshal.ReleaseComObject(task); } catch { }
+                try { if (folder != null) Marshal.ReleaseComObject(folder); } catch { }
+            }
+            return "Unknown";
+        }
+    }
+}
+
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private void ActiveXGetComServerProtectionClassification(
+            string cleanServerPath,
+            string rawServerPath,
+            string regPath,
+            string targetLabel,
+            out bool isProtected,
+            out string reason,
+            out string risk,
+            out string confidence)
+        {
+            string clean = ToPsString(cleanServerPath);
+            string raw = ToPsString(rawServerPath);
+            string reg = ToPsString(regPath);
+            string label = ToPsString(targetLabel);
+
+            bool isMachineClassStore =
+                Regex.IsMatch(reg, @"^(?i)(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Classes\\CLSID\\|HKCR:\\(WOW6432Node\\)?CLSID\\)", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(label, @"(?i)Machine classes|HKCR merged view", RegexOptions.IgnoreCase);
+            bool isMicrosoftSharedCom =
+                Regex.IsMatch(clean, @"(?i)\\Common Files\\Microsoft Shared\\DAO\\dao360\.dll$", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(clean, @"(?i)\\Common Files\\System\\Ole DB\\msdaora\.dll$", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(raw, @"(?i)%CommonProgramFiles%\\(Microsoft Shared\\DAO|System\\Ole DB)\\", RegexOptions.IgnoreCase);
+            bool isWindowsCrossDeviceCom =
+                Regex.IsMatch(clean, @"(?i)\\ProgramData\\CrossDevice\\CrossDevice\.Streaming\.Source\.dll$", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(raw, @"(?i)%PROGRAMDATA%\\CrossDevice\\CrossDevice\.Streaming\.Source\.dll", RegexOptions.IgnoreCase);
+
+            if (isMachineClassStore && (isMicrosoftSharedCom || isWindowsCrossDeviceCom))
+            {
+                isProtected = true;
+                if (isWindowsCrossDeviceCom)
+                {
+                    reason = "Windows CrossDevice machine COM registration. These entries are commonly ACL-protected and may be recreated by Windows components.";
+                }
+                else
+                {
+                    reason = "Legacy Microsoft DAO/OLE DB machine COM registration in the merged Classes store. These entries are often Windows/Office shared component registrations, ACL-protected, redirected between 32-bit/64-bit views, or recreated.";
+                }
+                risk = "Review";
+                confidence = "Medium";
+                return;
+            }
+
+            if (Regex.IsMatch(label, @"(?i)^HKCR merged view", RegexOptions.IgnoreCase) &&
+                Regex.IsMatch(reg, @"(?i)^HKCR:\\WOW6432Node\\CLSID\\", RegexOptions.IgnoreCase))
+            {
+                isProtected = true;
+                reason = "HKCR WOW6432Node is a merged/redirected COM view, not a simple writable cleanup location. WMT can report the stale reference, but automatic deletion through this alias has proven unreliable on this system.";
+                risk = "Review";
+                confidence = "Medium";
+                return;
+            }
+
+            isProtected = false;
+            reason = "";
+            risk = "Medium";
+            confidence = "High";
+        }
+
+        private void ActiveXAddMissingComServerFinding(
+            string clsid,
+            string serverSubKey,
+            string rawServerPath,
+            string regPath,
+            string targetLabel,
+            RegistryView registryView,
+            HashSet<string> seenComFindings)
+        {
+            string clsidText = ToPsString(clsid);
+            string serverSubKeyText = ToPsString(serverSubKey);
+            string rawPath = ToPsString(rawServerPath);
+            string reg = ToPsString(regPath);
+            string label = ToPsString(targetLabel);
+
+            if (String.IsNullOrWhiteSpace(clsidText) || String.IsNullOrWhiteSpace(rawPath)) return;
+
+            // Fast path: a plain value (no embedded quoting/arguments) that
+            // already resolves to an existing file cannot produce a finding.
+            // Exclude the Registry32 %ProgramFiles% remap cases so the 32-bit
+            // x86-only probe behavior below is preserved exactly.
+            bool fastCandidate = false;
+            if (rawPath.IndexOf('"') < 0)
+            {
+                if (rawPath.Length >= 3 && rawPath[1] == ':' && rawPath[2] == '\\')
+                {
+                    char rawDrive = rawPath[0];
+                    if ((rawDrive >= 'A' && rawDrive <= 'Z') || (rawDrive >= 'a' && rawDrive <= 'z'))
+                    {
+                        fastCandidate = true;
+                    }
+                }
+                else if (rawPath[0] == '%')
+                {
+                    fastCandidate = true;
+                }
+                else if (rawPath.StartsWith("\\SystemRoot\\", StringComparison.OrdinalIgnoreCase) ||
+                         rawPath.StartsWith("System32\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    fastCandidate = true;
+                }
+            }
+            if (fastCandidate)
+            {
+                bool skipFastProbe = RegistryIs64BitOS &&
+                    String.Equals(registryView.ToString(), "Registry32", StringComparison.OrdinalIgnoreCase) &&
+                    rawPath.IndexOf('%') >= 0 &&
+                    (rawPath.IndexOf("%CommonProgramFiles%", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     rawPath.IndexOf("%ProgramFiles%", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!skipFastProbe)
+                {
+                    if (TestPathExists(rawPath, registryView)) return;
+                }
+            }
+            if (TestIsWhitelisted(rawPath)) return;
+
+            if (String.Equals(serverSubKeyText, "LocalServer32", StringComparison.OrdinalIgnoreCase))
+            {
+                MalformedComCommand malformedCommand = GetWmtMalformedComServerCommandIssue(rawPath, registryView);
+                if (malformedCommand != null)
+                {
+                    string malformedRawCommand = ToPsString(malformedCommand.RawCommand);
+                    string malformedFixedCommand = ToPsString(malformedCommand.FixedCommand);
+                    string malformedExePath = ToPsString(malformedCommand.ExePath);
+
+                    // Dedupe per physical store, not just per CLSID: the
+                    // machine 64-bit, machine 32-bit and per-user
+                    // registrations are separate keys and each needs its
+                    // own finding or cleanup leaves a stale twin behind.
+                    string dedupeMalformedKey = reg + "\0MalformedAttachedArgument\0" + malformedRawCommand;
+                    if (!seenComFindings.Add(dedupeMalformedKey)) return;
+
+                    AddFinding(new RegistryFinding {
+                        Problem = "Invalid COM LocalServer Command",
+                        Data = malformedRawCommand,
+                        DisplayKey = clsidText + " (COM EXE, " + label + ")",
+                        RegPath = reg,
+                        ValueName = "",
+                        Type = "SetValue",
+                        NewData = malformedFixedCommand,
+                        SafeToFix = true,
+                        Risk = "Low",
+                        Confidence = "High",
+                        Details = "LocalServer32 has an argument attached directly to the executable path. Executable exists: " + malformedExePath + ". WMT will rewrite the default value to: " + malformedFixedCommand + ". Registry view/source: " + label + ". Raw value: " + rawPath
+                    });
+                    return;
+                }
+            }
+
+            string cleanServerPath = GetServiceImageExecutablePath(rawPath, registryView);
+            if (String.IsNullOrWhiteSpace(cleanServerPath)) cleanServerPath = GetRealExePath(rawPath);
+            if (String.IsNullOrWhiteSpace(cleanServerPath)) return;
+            if (!Regex.IsMatch(cleanServerPath, @"^(?i)[a-z]:\\", RegexOptions.IgnoreCase)) return;
+            if (TestIsWhitelisted(cleanServerPath)) return;
+            if (TestIsProtectedWindowsPath(cleanServerPath)) return;
+            if (TestPathExists(cleanServerPath, registryView)) return;
+
+            string dedupeKey = reg + "\0" + serverSubKeyText + "\0" + cleanServerPath;
+            if (!seenComFindings.Add(dedupeKey)) return;
+
+            string serverKind = String.Equals(serverSubKeyText, "InProcServer32", StringComparison.OrdinalIgnoreCase) ? "COM DLL" : "COM EXE";
+            bool isProtectedCom;
+            string protectionReason;
+            string protectionRisk;
+            string protectionConfidence;
+            ActiveXGetComServerProtectionClassification(cleanServerPath, rawPath, reg, label,
+                out isProtectedCom, out protectionReason, out protectionRisk, out protectionConfidence);
+            string findingProblem = isProtectedCom ? "Protected ActiveX Issue" : "ActiveX Issue";
+            string findingType = isProtectedCom ? "ReviewOnly" : "Key";
+            string findingRisk = isProtectedCom ? protectionRisk : "Review";
+            string findingConfidence = isProtectedCom ? protectionConfidence : "Medium";
+            string findingDetails;
+            if (isProtectedCom)
+            {
+                findingDetails = serverKind + " registration points to a missing file, but WMT will not select or delete it automatically because it appears to be a protected/merged Microsoft COM registration. " + protectionReason + " Registry view/source: " + label + ". Raw value: " + rawPath;
+            }
+            else
+            {
+                findingDetails = serverKind + " registration points to a missing file. Review before deleting because the other server values may still be valid and the file may be on temporarily unavailable media. Registry view/source: " + label + ". Raw value: " + rawPath;
+            }
+
+            AddFinding(new RegistryFinding {
+                Problem = findingProblem,
+                Data = cleanServerPath,
+                DisplayKey = clsidText + " (" + serverKind + ", " + label + ")",
+                RegPath = reg,
+                ValueName = null,
+                Type = findingType,
+                SafeToFix = false,
+                Risk = findingRisk,
+                Confidence = findingConfidence,
+                Details = findingDetails
+            });
+        }
+
+        private void ScanActiveX()
+        {
+            SetStatus("Scanning ActiveX/COM...");
+
+            HashSet<string> seenComFindings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<RegistryTarget> comTargets = new List<RegistryTarget>();
+
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                string viewLabel = GetWmtRegistryViewLabel(view);
+                AddWmtClassStoreScanTarget(comTargets, RegistryHive.LocalMachine, view,
+                    "SOFTWARE\\Classes\\CLSID",
+                    ConvertToWmtClassesViewPath("CLSID", view, true),
+                    "Machine classes, " + viewLabel);
+            }
+
+            AddWmtClassStoreScanTarget(comTargets, RegistryHive.CurrentUser, RegistryView.Default,
+                "Software\\Classes\\CLSID", "HKCU:\\Software\\Classes\\CLSID", "Current user classes");
+            if (Environment.Is64BitOperatingSystem)
+            {
+                AddWmtClassStoreScanTarget(comTargets, RegistryHive.CurrentUser, RegistryView.Default,
+                    "Software\\Classes\\WOW6432Node\\CLSID", "HKCU:\\Software\\Classes\\WOW6432Node\\CLSID", "Current user classes, 32-bit");
+            }
+
+            string currentSid = null;
+            try
+            {
+                currentSid = WindowsIdentity.GetCurrent().User.Value;
+            }
+            catch (ScanCanceledException) { throw; }
+            catch { }
+
+            RegistryKey usersRoot = null;
+            try
+            {
+                usersRoot = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Default);
+                foreach (string sid in usersRoot.GetSubKeyNames())
+                {
+                    if (!Regex.IsMatch(sid, @"^S-1-5-21-.+-\d+$", RegexOptions.IgnoreCase) ||
+                        Regex.IsMatch(sid, @"_Classes$", RegexOptions.IgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (!String.IsNullOrWhiteSpace(currentSid) &&
+                        String.Equals(sid, currentSid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    AddWmtClassStoreScanTarget(comTargets, RegistryHive.Users, RegistryView.Default,
+                        sid + "\\Software\\Classes\\CLSID",
+                        "HKU:\\" + sid + "\\Software\\Classes\\CLSID",
+                        "User classes, " + sid);
+                    if (Environment.Is64BitOperatingSystem)
+                    {
+                        AddWmtClassStoreScanTarget(comTargets, RegistryHive.Users, RegistryView.Default,
+                            sid + "\\Software\\Classes\\WOW6432Node\\CLSID",
+                            "HKU:\\" + sid + "\\Software\\Classes\\WOW6432Node\\CLSID",
+                            "User classes, " + sid + ", 32-bit");
+                    }
+                }
+            }
+            catch (ScanCanceledException) { throw; }
+            catch { }
+            finally
+            {
+                if (usersRoot != null) usersRoot.Close();
+            }
+
+            // HKCR is a merged view. Scan it as a final fallback because some orphaned COM registrations
+            // are visible to the PowerShell provider under HKCR even when they are not found through the
+            // machine-only Classes paths above. On 64-bit Windows, 32-bit COM entries can also appear under
+            // HKCR:\WOW6432Node\CLSID when viewed from the 64-bit registry provider.
+            AddWmtClassStoreScanTarget(comTargets, RegistryHive.ClassesRoot, RegistryView.Default,
+                "CLSID", "HKCR:\\CLSID", "HKCR merged view");
+            if (Environment.Is64BitOperatingSystem)
+            {
+                AddWmtClassStoreScanTarget(comTargets, RegistryHive.ClassesRoot, RegistryView.Default,
+                    "WOW6432Node\\CLSID", "HKCR:\\WOW6432Node\\CLSID", "HKCR merged view, 32-bit");
+            }
+
+            HashSet<string> seenComClsids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (RegistryTarget target in comTargets)
+            {
+                RegistryKey clsidKey = null;
+                try
+                {
+                    clsidKey = target.OpenSubKey();
+                    if (clsidKey == null) continue;
+
+                    string[] subKeys = clsidKey.GetSubKeyNames();
+                    int total = Math.Max(subKeys.Length, 1);
+                    int i = 0;
+                    // The HKCR targets are scanned last as a fallback for
+                    // entries only visible through the merged view. A CLSID
+                    // that a physical machine/user target already enumerated
+                    // must not be added again under HKCR: an HKCR finding
+                    // deletes from both class stores, so the duplicate could
+                    // remove a valid registration shadowed by a stale one in
+                    // the other store.
+                    bool isMergedComTarget = Regex.IsMatch(target.RegPathPrefix ?? String.Empty, @"^(?i)HKCR:", RegexOptions.IgnoreCase);
+                    RegistryView comProbeView = GetWmtClassStoreProbeView(target);
+
+                    foreach (string id in subKeys)
+                    {
+                        i++;
+                        if (isMergedComTarget)
+                        {
+                            if (!seenComClsids.Add(id)) continue;
+                        }
+                        else
+                        {
+                            seenComClsids.Add(id);
+                        }
+                        Tick("Scanning CLSID (" + target.Label + "): " + id, i, total);
+
+                        string[] serverSubKeys = new string[] { "InProcServer32", "LocalServer32" };
+                        foreach (string serverSubKey in serverSubKeys)
+                        {
+                            RegistryKey serverKey = null;
+                            try
+                            {
+                                serverKey = clsidKey.OpenSubKey(id + "\\" + serverSubKey, false);
+                                if (serverKey == null) continue;
+
+                                string rawServerPath = GetValueString(serverKey, null, true);
+                                if (String.IsNullOrWhiteSpace(rawServerPath)) continue;
+
+                                string regPath = (target.RegPathPrefix ?? String.Empty) + "\\" + id + "\\" + serverSubKey;
+                                ActiveXAddMissingComServerFinding(id, serverSubKey, rawServerPath, regPath, target.Label, comProbeView, seenComFindings);
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch { }
+                            finally
+                            {
+                                if (serverKey != null) serverKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch { }
+                finally
+                {
+                    if (clsidKey != null) clsidKey.Close();
+                }
+            }
+        }
+
+        private void ScanExt()
+        {
+            SetStatus("Scanning File Extensions...");
+            // Scan each physical class store. Deleting a merged HKCR
+            // extension key can remove a valid same-named registration
+            // from the other store, and the merged view hides the
+            // WOW6432Node stores entirely.
+            List<RegistryTarget> extTargets = new List<RegistryTarget>();
+            AddWmtPhysicalClassStoreTargets(extTargets, "", "File extensions");
+
+            foreach (RegistryTarget target in extTargets)
+            {
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root == null) continue;
+                    string[] names = root.GetSubKeyNames();
+                    int total = Math.Max(names.Length, 1);
+                    int i = 0;
+                    foreach (string ext in names)
+                    {
+                        i++;
+                        Tick("Scanning Ext (" + target.Label + "): " + ext, i, total);
+                        if (!ext.StartsWith(".")) continue;
+                        RegistryKey sub = null;
+                        try
+                        {
+                            sub = root.OpenSubKey(ext, false);
+                            if (sub == null) continue;
+                            if (sub.SubKeyCount == 0 && sub.ValueCount == 0 && sub.GetValue(null) == null)
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Unused Extension",
+                                    Data = ext,
+                                    DisplayKey = ext + " (" + target.Label + ")",
+                                    RegPath = (target.RegPathPrefix ?? String.Empty) + "\\" + ext,
+                                    ValueName = null,
+                                    Type = "Key"
+                                });
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch { }
+                        finally
+                        {
+                            if (sub != null) sub.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanFileExts()
+        {
+            SetStatus("Scanning User File Associations...");
+            string path = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts";
+            RegistryKey root = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, path, false);
+            if (root != null)
+            {
+                string[] names = root.GetSubKeyNames();
+                int total = Math.Max(names.Length, 1);
+                int i = 0;
+                foreach (string ext in names)
+                {
+                    i++;
+                    Tick("Scanning UserExt: " + ext, i, total);
+                    RegistryKey owl = root.OpenSubKey(ext + "\\OpenWithList");
+                    if (owl != null)
+                    {
+                        foreach (string valName in owl.GetValueNames())
+                        {
+                            if (Regex.IsMatch(valName, "^[a-z]$", RegexOptions.IgnoreCase))
+                            {
+                                object val = owl.GetValue(valName);
+                                if (Regex.IsMatch(ToPsString(val), @"^[a-zA-Z]:\\"))
+                                {
+                                    string cleanPath = GetRealExePath(val);
+                                    if (!TestPathExists(cleanPath))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid FileExt MRU",
+                                            Data = cleanPath,
+                                            DisplayKey = ext,
+                                            RegPath = "HKCU:\\" + path + "\\" + ext + "\\OpenWithList",
+                                            ValueName = valName,
+                                            Type = "Value",
+                                            SafeToFix = false,
+                                            Risk = "Review",
+                                            Confidence = "Medium",
+                                            Details = "This Open With list entry points to '" + cleanPath + "', which does not exist. Review before deleting because the file may be on temporarily unavailable media and deleting the value changes the user's Open With choices."
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        owl.Close();
+                    }
+                }
+                root.Close();
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private void ScanAppPaths()
+        {
+            SetStatus("Scanning App Paths...");
+            string key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths";
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                RegistryKey baseKey = null;
+                RegistryKey root = null;
+                try
+                {
+                    baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                    root = baseKey.OpenSubKey(key);
+                    if (root != null)
+                    {
+                        string viewLabel = GetWmtRegistryViewLabel(view);
+                        string[] names = root.GetSubKeyNames();
+                        int total = names.Length;
+                        int i = 0;
+                        foreach (string app in names)
+                        {
+                            i++;
+                            Tick("Scanning AppPath (" + viewLabel + "): " + app, i, total);
+                            RegistryKey sub = null;
+                            try
+                            {
+                                sub = root.OpenSubKey(app);
+                                if (sub == null) continue;
+                                string path = GetValueString(sub, null);
+                                if (!String.IsNullOrEmpty(path) && Regex.IsMatch(path, @"^[a-zA-Z]:\\") && !TestIsWhitelisted(path))
+                                {
+                                    string clean = GetRealExePath(path);
+                                    if (!TestIsProtectedWindowsPath(clean) && !TestPathExists(clean))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Missing App Path",
+                                            Data = clean,
+                                            DisplayKey = app + " (" + viewLabel + ")",
+                                            RegPath = ConvertToWmtHklmViewPath(key, view) + "\\" + app,
+                                            ValueName = null,
+                                            Type = "Key",
+                                            Details = "App Paths target is missing in the " + viewLabel + " registry view."
+                                        });
+                                    }
+                                }
+                                string pathValue = GetValueString(sub, "Path", true);
+                                List<string> missingSegments = GetWmtMissingPathSegments(pathValue, view);
+                                if (missingSegments.Count > 0)
+                                {
+                                    string newPath = GetWmtCleanedPathValue(pathValue, missingSegments);
+                                    string data = missingSegments[0];
+                                    if (missingSegments.Count > 1) data = data + " (" + missingSegments.Count + " missing App Paths entries)";
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid App Paths PATH Entry",
+                                        Data = data,
+                                        DisplayKey = app + " (" + viewLabel + ")",
+                                        RegPath = ConvertToWmtHklmViewPath(key, view) + "\\" + app,
+                                        ValueName = "Path",
+                                        Type = "SetValue",
+                                        NewData = newPath,
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "High",
+                                        Details = "This App Paths PATH value contains missing segment(s): " + String.Join("; ", missingSegments.ToArray()) + ". Review before rewriting because a disconnected drive or temporarily unavailable network share is not proof that the entry is obsolete."
+                                    });
+                                }
+                                sub.Close();
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally { if (sub != null) sub.Close(); }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                    if (baseKey != null) baseKey.Close();
+                }
+            }
+        }
+
+        private void ScanAppsAndProgIDs()
+        {
+            SetStatus("Scanning Apps & ProgIDs...");
+            List<RegistryTarget> appTargets = new List<RegistryTarget>();
+            if (ContainsScan("Apps")) AddWmtPhysicalClassStoreTargets(appTargets, "Applications", "Applications");
+            if (ContainsScan("ProgIDs")) AddWmtPhysicalClassStoreTargets(appTargets, "", "ProgIDs");
+
+            foreach (RegistryTarget target in appTargets)
+            {
+                RegistryKey root = null;
+                RegistryView probeView = GetWmtClassStoreProbeView(target);
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root == null) continue;
+                    string[] names = root.GetSubKeyNames();
+                    int total = names.Length;
+                    int i = 0;
+                    foreach (string app in names)
+                    {
+                        i++;
+                        Tick("Scanning App (" + target.Label + "): " + app, i, total);
+                        RegistryKey appKey = null;
+                        RegistryKey shellKey = null;
+                        try
+                        {
+                            appKey = root.OpenSubKey(app, false);
+                            if (appKey == null) continue;
+                            shellKey = appKey.OpenSubKey("shell", false);
+                            if (shellKey != null)
+                            {
+                                foreach (string verb in shellKey.GetSubKeyNames())
+                                {
+                                    RegistryKey cmdKey = null;
+                                    try
+                                    {
+                                        cmdKey = shellKey.OpenSubKey(verb + "\\command", false);
+                                        if (cmdKey != null)
+                                        {
+                                            string cmd = GetValueString(cmdKey, null);
+                                            if (!String.IsNullOrEmpty(cmd))
+                                            {
+                                                string clean = GetRealExePath(cmd);
+                                                if (!String.IsNullOrEmpty(clean) && Regex.IsMatch(clean, @"^[a-zA-Z]:\\") && !TestIsWhitelisted(clean))
+                                                {
+                                                    if (!TestIsProtectedWindowsPath(clean) && !TestPathExists(clean, probeView) && !Regex.IsMatch(clean, "%1"))
+                                                    {
+                                                        AddFinding(new RegistryFinding {
+                                                            Problem = "Invalid App Command (" + verb + ")",
+                                                            Data = clean,
+                                                            DisplayKey = app + " (" + target.Label + ")",
+                                                            RegPath = target.RegPathPrefix + "\\" + app + "\\shell\\" + verb + "\\command",
+                                                            ValueName = null,
+                                                            Type = "Key"
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    catch (ScanCanceledException) { throw; }
+                                    catch (Exception) { }
+                                    finally { if (cmdKey != null) cmdKey.Close(); }
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (shellKey != null) shellKey.Close();
+                            if (appKey != null) appKey.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanUninstall()
+        {
+            SetStatus("Scanning Uninstallers...");
+            List<RegistryTarget> uninstallTargets = new List<RegistryTarget>();
+            string uninstallPath = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                try
+                {
+                    RegistryKey probe = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                    if (probe != null)
+                    {
+                        probe.Close();
+                        uninstallTargets.Add(new RegistryTarget(RegistryHive.LocalMachine, view, uninstallPath, ConvertToWmtHklmViewPath(uninstallPath, view), String.Empty, "HKLM " + GetWmtRegistryViewLabel(view)));
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+            List<RegistryTarget> perUser = NewPerUserRegistryTargets("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+            foreach (RegistryTarget target in perUser)
+            {
+                uninstallTargets.Add(new RegistryTarget(target.Hive, target.View, target.SubPath, target.RegPrefix, String.Empty, target.Label));
+            }
+
+            int total = Math.Max(uninstallTargets.Count * 100, 1);
+            int i = 0;
+            foreach (RegistryTarget target in uninstallTargets)
+            {
+                RegistryKey rk = null;
+                try
+                {
+                    rk = target.OpenSubKey();
+                    if (rk != null)
+                    {
+                        foreach (string subName in rk.GetSubKeyNames())
+                        {
+                            i++;
+                            Tick("Scanning Uninstaller: " + subName, i, total);
+                            RegistryKey sub = null;
+                            try
+                            {
+                                sub = rk.OpenSubKey(subName);
+                                if (sub == null) continue;
+                                object uStringObj = sub.GetValue("UninstallString");
+                                string uString = ToPsString(uStringObj);
+                                string displayName = GetValueString(sub, "DisplayName");
+                                bool isWindowsInstaller = TestIsRegistryFlagEnabled(sub.GetValue("WindowsInstaller")) || TestIsWindowsInstallerCommand(uStringObj);
+                                bool isSystemComponent = TestIsRegistryFlagEnabled(sub.GetValue("SystemComponent"));
+                                bool isNoRemove = TestIsRegistryFlagEnabled(sub.GetValue("NoRemove"));
+                                if (uStringObj != null && !String.IsNullOrEmpty(uString) && !String.IsNullOrWhiteSpace(displayName) && !isWindowsInstaller && !isSystemComponent && !isNoRemove)
+                                {
+                                    string clean = GetUninstallExecutablePath(uStringObj);
+                                    if (!String.IsNullOrEmpty(clean) && !TestIsWhitelisted(clean) && !TestIsProtectedWindowsPath(clean) && !TestPathExists(clean))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Missing Uninstaller",
+                                            Data = clean,
+                                            DisplayKey = displayName + " (" + target.Label + ")",
+                                            RegPath = target.RegPrefix + "\\" + subName,
+                                            ValueName = null,
+                                            Type = "Key",
+                                            Details = "Uninstall command points to a missing executable."
+                                        });
+                                    }
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally { if (sub != null) sub.Close(); }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally { if (rk != null) rk.Close(); }
+            }
+        }
+
+        private void ScanMuiCache()
+        {
+            SetStatus("Scanning MuiCache...");
+            string key = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache";
+            RegistryKey root = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, key);
+            if (root != null)
+            {
+                try
+                {
+                    string[] names = root.GetValueNames();
+                    int total = names.Length;
+                    int i = 0;
+                    foreach (string valName in names)
+                    {
+                        i++;
+                        Tick("Scanning MuiCache: " + valName, i, total);
+                        string cleanPath = Regex.Replace(valName, @"\.(FriendlyAppName|ApplicationCompany)$", String.Empty, RegexOptions.IgnoreCase);
+                        if (Regex.IsMatch(cleanPath, @"^[a-zA-Z]:\\") && !TestIsWhitelisted(cleanPath))
+                        {
+                            if (!TestPathExists(cleanPath))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Obsolete MuiCache",
+                                    Data = cleanPath,
+                                    DisplayKey = "MuiCache",
+                                    RegPath = "HKCU:\\" + key,
+                                    ValueName = valName,
+                                    Type = "Value"
+                                });
+                            }
+                        }
+                    }
+                }
+                finally { root.Close(); }
+            }
+        }
+
+        private void ScanAppCompat()
+        {
+            SetStatus("Scanning Compatibility Store...");
+            string key = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store";
+            RegistryKey root = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, key);
+            if (root != null)
+            {
+                try
+                {
+                    string[] names = root.GetValueNames();
+                    int total = names.Length;
+                    int i = 0;
+                    foreach (string valName in names)
+                    {
+                        i++;
+                        Tick("Scanning AppCompat: " + valName, i, total);
+                        if (Regex.IsMatch(valName, @"^[a-zA-Z]:\\") && !TestIsWhitelisted(valName))
+                        {
+                            if (!TestPathExists(valName))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Obsolete Compatibility Ref",
+                                    Data = valName,
+                                    DisplayKey = "AppCompat",
+                                    RegPath = "HKCU:\\" + key,
+                                    ValueName = valName,
+                                    Type = "Value"
+                                });
+                            }
+                        }
+                    }
+                }
+                finally { root.Close(); }
+            }
+        }
+
+        private void ScanAppCompatLayers()
+        {
+            SetStatus("Scanning AppCompat Layers...");
+            List<RegistryTarget> layerTargets = new List<RegistryTarget>();
+            string layerPath = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                try
+                {
+                    RegistryKey probe = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                    if (probe != null)
+                    {
+                        probe.Close();
+                        layerTargets.Add(new RegistryTarget(RegistryHive.LocalMachine, view, layerPath, ConvertToWmtHklmViewPath(layerPath, view), String.Empty, "HKLM " + GetWmtRegistryViewLabel(view) + " AppCompat Layers"));
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+            List<RegistryTarget> perUser = NewPerUserRegistryTargets("Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", "HKCU\\AppCompat Layers");
+            foreach (RegistryTarget target in perUser)
+            {
+                layerTargets.Add(new RegistryTarget(target.Hive, target.View, target.SubPath, target.RegPrefix, String.Empty, target.Label));
+            }
+
+            int total = Math.Max(layerTargets.Count, 1);
+            int i = 0;
+            foreach (RegistryTarget target in layerTargets)
+            {
+                i++;
+                Tick("Scanning AppCompat Layers: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string valName in root.GetValueNames())
+                        {
+                            if (Regex.IsMatch(valName, @"^(?i)([a-z]:\\|\\\\)") && !TestIsWhitelisted(valName) && !TestIsProtectedWindowsPath(valName) && !TestPathExists(valName))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Obsolete AppCompat Layer",
+                                    Data = valName,
+                                    DisplayKey = target.Label,
+                                    RegPath = target.RegPrefix,
+                                    ValueName = valName,
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "High",
+                                    Details = "Compatibility layer value points to a missing executable. Review before deleting because the executable may be on temporarily unavailable media and the shim may still be needed."
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally { if (root != null) root.Close(); }
+            }
+        }
+
+        private void ScanUserMru()
+        {
+            SetStatus("Scanning User MRU Caches...");
+            string[][] mruDefinitions = new string[][] {
+                new string[] { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs", "Recent documents", "Low" },
+                new string[] { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ComDlg32\\OpenSavePidlMRU", "Open/save dialog history", "Low" },
+                new string[] { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ComDlg32\\LastVisitedPidlMRU", "Last visited dialog history", "Low" },
+                new string[] { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2", "Mounted device/network location cache", "Medium" }
+            };
+            int total = Math.Max(mruDefinitions.Length, 1);
+            int i = 0;
+            foreach (string[] definition in mruDefinitions)
+            {
+                i++;
+                Tick("Scanning MRU cache: " + definition[1], i, total);
+                foreach (RegistryTarget target in NewPerUserRegistryTargets(definition[0], "HKCU\\" + definition[1]))
+                {
+                    RegistryKey root = null;
+                    try
+                    {
+                        root = target.OpenSubKey();
+                        if (root != null && (root.SubKeyCount > 0 || root.ValueCount > 0))
+                        {
+                            AddFinding(new RegistryFinding {
+                                Problem = "User MRU Cache",
+                                Data = definition[1],
+                                DisplayKey = target.Label,
+                                RegPath = target.RegPrefix,
+                                ValueName = null,
+                                Type = "Key",
+                                SafeToFix = false,
+                                Risk = definition[2],
+                                Confidence = "High",
+                                Details = "Per-user history/cache key. Windows recreates it as needed; cleanup removes stored MRU entries under this key."
+                            });
+                        }
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                    finally { if (root != null) root.Close(); }
+                }
+            }
+        }
+
+        private void ScanNotifyIcons()
+        {
+            SetStatus("Scanning Notification Area Icons...");
+            List<RegistryTarget> notifyTargets = NewPerUserRegistryTargets("Control Panel\\NotifyIconSettings", "HKCU\\Control Panel\\NotifyIconSettings");
+            int total = Math.Max(notifyTargets.Count, 1);
+            int i = 0;
+            foreach (RegistryTarget target in notifyTargets)
+            {
+                i++;
+                Tick("Scanning Notify Icons: " + target.Label, i, total);
+                try
+                {
+                    RegistryKey root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        try
+                        {
+                            foreach (string entry in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    RegistryKey sub = root.OpenSubKey(entry);
+                                    if (sub != null)
+                                    {
+                                        try
+                                        {
+                                            string exePath = GetValueString(sub, "ExecutablePath");
+                                            if (!String.IsNullOrWhiteSpace(exePath))
+                                            {
+                                                string clean = GetServiceImageExecutablePath(exePath);
+                                                if (!String.IsNullOrEmpty(clean) && !TestIsWhitelisted(clean) && !TestIsProtectedWindowsPath(clean) && !TestPathExists(clean))
+                                                {
+                                                    AddFinding(new RegistryFinding {
+                                                        Problem = "Obsolete Notify Icon",
+                                                        Data = clean,
+                                                        DisplayKey = target.Label + "\\" + entry,
+                                                        RegPath = target.RegPrefix + "\\" + entry,
+                                                        ValueName = null,
+                                                        Type = "Key",
+                                                        SafeToFix = false,
+                                                        Risk = "Review",
+                                                        Confidence = "Medium",
+                                                        Details = "Notification icon settings reference '" + clean + "', which does not exist. Review before deleting because the key also stores the user's tray icon preferences and the executable may be on temporarily unavailable media."
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        finally { sub.Close(); }
+                                    }
+                                }
+                                catch (ScanCanceledException) { throw; }
+                                catch (Exception) { }
+                            }
+                        }
+                        finally { root.Close(); }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+        }
+
+        private void ScanAppModules()
+        {
+            SetStatus("Scanning App Module Caches...");
+            List<RegistryTarget> softwareTargets = NewPerUserRegistryTargets("Software", "HKCU\\Software");
+            int total = Math.Max(softwareTargets.Count, 1);
+            int i = 0;
+            foreach (RegistryTarget target in softwareTargets)
+            {
+                i++;
+                Tick("Scanning App Modules: " + target.Label, i, total);
+                try
+                {
+                    RegistryKey softwareRoot = target.OpenSubKey();
+                    if (softwareRoot != null)
+                    {
+                        try
+                        {
+                            foreach (string appName in softwareRoot.GetSubKeyNames())
+                            {
+                                if (TestIsUserSoftwareKeyExcluded(appName)) continue;
+                                try
+                                {
+                                    RegistryKey appKey = softwareRoot.OpenSubKey(appName);
+                                    if (appKey == null) continue;
+                                    try
+                                    {
+                                        RegistryKey modulesKey = appKey.OpenSubKey("Modules");
+                                        if (modulesKey != null)
+                                        {
+                                            try
+                                            {
+                                                List<string> modulePaths = new List<string>();
+                                                bool hasValidPath = false;
+                                                foreach (string moduleName in modulesKey.GetSubKeyNames())
+                                                {
+                                                    try
+                                                    {
+                                                        RegistryKey moduleKey = modulesKey.OpenSubKey(moduleName);
+                                                        if (moduleKey != null)
+                                                        {
+                                                            try
+                                                            {
+                                                                foreach (string valueName in new string[] { "path_x64", "path_x86" })
+                                                                {
+                                                                    string modulePath = GetValueString(moduleKey, valueName);
+                                                                    if (!String.IsNullOrWhiteSpace(modulePath))
+                                                                    {
+                                                                        modulePaths.Add(modulePath);
+                                                                        if (TestPathExists(modulePath)) hasValidPath = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                            finally { moduleKey.Close(); }
+                                                        }
+                                                    }
+                                                    catch (ScanCanceledException) { throw; }
+                                                    catch (Exception) { }
+                                                }
+                                                if (modulePaths.Count > 0 && !hasValidPath)
+                                                {
+                                                    string data = modulePaths[0];
+                                                    if (modulePaths.Count > 1) data = data + " (" + modulePaths.Count + " missing module paths)";
+                                                    string details = "All populated module path_x64/path_x86 values under " + target.RegPrefix + "\\" + appName + "\\Modules are missing. Cleanup removes only the app's Modules cache key.";
+                                                    AddFinding(new RegistryFinding {
+                                                        Problem = "Obsolete App Module Cache",
+                                                        Data = data,
+                                                        DisplayKey = appName + " (Modules cache)",
+                                                        RegPath = target.RegPrefix + "\\" + appName + "\\Modules",
+                                                        ValueName = null,
+                                                        Type = "Key",
+                                                        Details = details
+                                                    });
+                                                }
+                                            }
+                                            finally { modulesKey.Close(); }
+                                        }
+                                    }
+                                    finally { appKey.Close(); }
+                                }
+                                catch (ScanCanceledException) { throw; }
+                                catch (Exception) { }
+                            }
+                        }
+                        finally { softwareRoot.Close(); }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+        }
+
+        private void ScanEmptyUserSoftware()
+        {
+            SetStatus("Scanning User Software Keys...");
+            List<RegistryTarget> softwareTargets = NewPerUserRegistryTargets("Software", "HKCU\\Software");
+            int total = Math.Max(softwareTargets.Count, 1);
+            int i = 0;
+            foreach (RegistryTarget target in softwareTargets)
+            {
+                i++;
+                Tick("Scanning User Software: " + target.Label, i, total);
+                try
+                {
+                    RegistryKey softwareRoot = target.OpenSubKey();
+                    if (softwareRoot != null)
+                    {
+                        try
+                        {
+                            foreach (string appName in softwareRoot.GetSubKeyNames())
+                            {
+                                if (TestIsUserSoftwareKeyExcluded(appName)) continue;
+                                RegistryKey appKey = null;
+                                try
+                                {
+                                    appKey = softwareRoot.OpenSubKey(appName);
+                                    if (appKey == null) continue;
+                                    if (appKey.SubKeyCount == 0 && appKey.ValueCount == 0)
+                                    {
+                                        string details = "Direct child of " + target.RegPrefix + " has no values and no subkeys.";
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Empty User Software Key",
+                                            Data = "(empty registry key)",
+                                            DisplayKey = appName + " (empty user software key)",
+                                            RegPath = target.RegPrefix + "\\" + appName,
+                                            ValueName = null,
+                                            Type = "Key",
+                                            Details = details
+                                        });
+                                        continue;
+                                    }
+                                }
+                                catch (ScanCanceledException) { throw; }
+                                catch (Exception) { }
+                                finally { if (appKey != null) appKey.Close(); }
+                            }
+                        }
+                        finally { softwareRoot.Close(); }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private void ScanShellExtensions()
+        {
+            SetStatus("Scanning Shell Extensions...");
+            string[] handlerRoots = new string[] {
+                "*\\shellex\\ContextMenuHandlers",
+                "*\\shellex\\PropertySheetHandlers",
+                "AllFilesystemObjects\\shellex\\ContextMenuHandlers",
+                "Directory\\shellex\\ContextMenuHandlers",
+                "Directory\\Background\\shellex\\ContextMenuHandlers",
+                "Directory\\shellex\\CopyHookHandlers",
+                "Directory\\shellex\\DragDropHandlers",
+                "Drive\\shellex\\ContextMenuHandlers",
+                "Drive\\shellex\\DragDropHandlers",
+                "Folder\\shellex\\ColumnHandlers",
+                "Folder\\shellex\\ContextMenuHandlers",
+                "Folder\\shellex\\PropertySheetHandlers",
+                "LibraryFolder\\shellex\\ContextMenuHandlers",
+                "lnkfile\\shellex\\ContextMenuHandlers",
+                "exefile\\shellex\\ContextMenuHandlers"
+            };
+            List<RegistryTarget> handlerTargets = new List<RegistryTarget>();
+            List<RegistryTarget> directHandlerTargets = new List<RegistryTarget>();
+            foreach (string handlerRootPath in handlerRoots)
+            {
+                AddWmtPhysicalClassStoreTargets(handlerTargets, handlerRootPath, "Shell extensions");
+            }
+            string[] directHandlerPaths = new string[] {
+                "exefile\\shellex\\IconHandler",
+                "lnkfile\\shellex\\IconHandler"
+            };
+            foreach (string directHandlerPath in directHandlerPaths)
+            {
+                AddWmtPhysicalClassStoreTargets(directHandlerTargets, directHandlerPath, "Shell icon handlers");
+            }
+
+            int total = PathExistsTotal(handlerTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in handlerTargets)
+            {
+                i++;
+                Tick("Scanning Shell Extensions (" + target.Label + "): " + target.SubPath, i, total);
+                RegistryKey handlerRoot = null;
+                try
+                {
+                    handlerRoot = target.OpenSubKey();
+                    if (handlerRoot != null)
+                    {
+                        foreach (string handlerName in handlerRoot.GetSubKeyNames())
+                        {
+                            RegistryKey handlerKey = null;
+                            try
+                            {
+                                handlerKey = handlerRoot.OpenSubKey(handlerName, false);
+                                if (handlerKey == null) continue;
+
+                                string clsid = ConvertToWmtClsid(GetValueString(handlerKey, null));
+                                if (String.IsNullOrEmpty(clsid)) clsid = ConvertToWmtClsid(handlerName);
+                                if (String.IsNullOrEmpty(clsid)) continue;
+
+                                ClsidReferenceIssue issue = GetWmtClsidReferenceIssue(clsid);
+                                if (issue != null && issue.IsBroken)
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid Shell Extension",
+                                        Data = issue.Data,
+                                        DisplayKey = target.SubPath + "\\" + handlerName + " (" + target.Label + ")",
+                                        RegPath = target.RegPathPrefix + "\\" + handlerName,
+                                        ValueName = null,
+                                        Type = "Key",
+                                        Details = issue.Details
+                                    });
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (handlerKey != null) handlerKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (handlerRoot != null) handlerRoot.Close();
+                }
+            }
+
+            foreach (RegistryTarget target in directHandlerTargets)
+            {
+                RegistryKey handlerKey = null;
+                try
+                {
+                    handlerKey = target.OpenSubKey();
+                    if (handlerKey != null)
+                    {
+                        string clsid = ConvertToWmtClsid(GetValueString(handlerKey, null));
+                        ClsidReferenceIssue issue = GetWmtClsidReferenceIssue(clsid);
+                        if (issue != null && issue.IsBroken)
+                        {
+                            AddFinding(new RegistryFinding {
+                                Problem = "Invalid Shell Extension",
+                                Data = issue.Data,
+                                DisplayKey = target.SubPath + " (" + target.Label + ")",
+                                RegPath = target.RegPathPrefix,
+                                ValueName = null,
+                                Type = "Key",
+                                Details = issue.Details
+                            });
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (handlerKey != null) handlerKey.Close();
+                }
+            }
+        }
+
+        private void ScanExplorerNamespace()
+        {
+            SetStatus("Scanning Explorer Namespace Entries...");
+            List<RegistryTarget> namespaceTargets = new List<RegistryTarget>();
+            string[] machinePaths = new string[] {
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace",
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace",
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace",
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace",
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ControlPanel\\NameSpace",
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ControlPanel\\NameSpace"
+            };
+            foreach (string path in machinePaths)
+            {
+                string regPath = "HKLM:\\" + path;
+                namespaceTargets.Add(new RegistryTarget(RegistryHive.LocalMachine, RegistryView.Default, path, regPath, String.Empty, regPath));
+            }
+            string[] userPaths = new string[] {
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ControlPanel\\NameSpace"
+            };
+            foreach (string userPath in userPaths)
+            {
+                foreach (RegistryTarget target in NewPerUserRegistryTargets(userPath, "HKCU\\" + userPath))
+                {
+                    namespaceTargets.Add(target);
+                }
+            }
+
+            int total = PathExistsTotal(namespaceTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in namespaceTargets)
+            {
+                i++;
+                Tick("Scanning Namespace: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string entry in root.GetSubKeyNames())
+                        {
+                            string clsid = ConvertToWmtClsid(entry);
+                            if (!String.IsNullOrEmpty(clsid) && !TestWmtClsidExistsForTarget(clsid, target))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Invalid Explorer Namespace",
+                                    Data = clsid,
+                                    DisplayKey = target.Label + "\\" + entry,
+                                    RegPath = target.RegPrefix + "\\" + entry,
+                                    ValueName = null,
+                                    Type = "Key",
+                                    Details = "Explorer namespace entry references missing CLSID " + clsid + "."
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanFonts()
+        {
+            SetStatus("Scanning Font Registry Entries...");
+            List<RegistryTarget> fontTargets = new List<RegistryTarget>();
+            string fontSubPath = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+            fontTargets.Add(new RegistryTarget(
+                RegistryHive.LocalMachine,
+                RegistryView.Default,
+                fontSubPath,
+                "HKLM:\\" + fontSubPath,
+                String.Empty,
+                "Machine Fonts"));
+            foreach (RegistryTarget target in NewPerUserRegistryTargets(
+                "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+                "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"))
+            {
+                fontTargets.Add(target);
+            }
+
+            string fontDir = SafeCombinePath(Environment.GetEnvironmentVariable("windir"), "Fonts");
+            int total = PathExistsTotal(fontTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in fontTargets)
+            {
+                i++;
+                Tick("Scanning Fonts: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string valueName in root.GetValueNames())
+                        {
+                            string fontValue = GetValueString(root, valueName, true);
+                            if (String.IsNullOrWhiteSpace(fontValue)) continue;
+
+                            string fontPath = fontValue.Trim('"');
+                            if (!Regex.IsMatch(fontPath, @"^(?i)([a-z]:\\|\\\\|%[^%]+%\\)"))
+                            {
+                                fontPath = SafeCombinePath(fontDir, fontPath);
+                            }
+
+                            if (!TestIsProtectedWindowsPath(fontPath) && !TestPathExists(fontPath))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Invalid Font Entry",
+                                    Data = fontPath,
+                                    DisplayKey = valueName,
+                                    RegPath = target.RegPrefix,
+                                    ValueName = valueName,
+                                    Type = "Value",
+                                    Details = "Font registry value points to a missing font file."
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanAppAliases()
+        {
+            SetStatus("Scanning App Execution Aliases...");
+            List<RegistryTarget> aliasTargets = NewPerUserRegistryTargets(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths");
+            int total = PathExistsTotal(aliasTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in aliasTargets)
+            {
+                i++;
+                Tick("Scanning App Aliases: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string aliasName in root.GetSubKeyNames())
+                        {
+                            RegistryKey aliasKey = null;
+                            try
+                            {
+                                aliasKey = root.OpenSubKey(aliasName, false);
+                                if (aliasKey == null) continue;
+
+                                string rawTarget = GetValueString(aliasKey, null);
+                                string targetPath = GetServiceImageExecutablePath(rawTarget);
+                                if (!String.IsNullOrEmpty(targetPath) &&
+                                    !TestIsWhitelisted(targetPath) &&
+                                    !TestIsProtectedWindowsPath(targetPath) &&
+                                    !TestPathExists(targetPath))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid App Execution Alias",
+                                        Data = targetPath,
+                                        DisplayKey = aliasName,
+                                        RegPath = target.RegPrefix + "\\" + aliasName,
+                                        ValueName = null,
+                                        Type = "Key",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "Per-user App Paths alias target is missing. Review before deleting because the key may contain additional values or the target may be on temporarily unavailable media."
+                                    });
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (aliasKey != null) aliasKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanTaskCache()
+        {
+            SetStatus("Scanning Scheduled Task Cache...");
+            string treePath = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree";
+            string tasksPath = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tasks";
+            RegistryKey treeRoot = null;
+            RegistryKey tasksRoot = null;
+            try
+            {
+                treeRoot = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, treePath, false);
+                tasksRoot = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, tasksPath, false);
+                if (treeRoot != null && tasksRoot != null)
+                {
+                    List<TaskTreeEntry> treeEntries = GetWmtTaskTreeEntries(treeRoot, "");
+                    HashSet<string> treeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (TaskTreeEntry entry in treeEntries)
+                    {
+                        string entryId = ToPsString(entry.Id);
+                        if (!String.IsNullOrWhiteSpace(entryId)) treeIds.Add(entryId);
+                    }
+
+                    string[] taskIds = new string[0];
+                    HashSet<string> taskIdsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    bool canEnumerateTaskIds = false;
+                    try
+                    {
+                        taskIds = tasksRoot.GetSubKeyNames();
+                        foreach (string taskId in taskIds) taskIdsSet.Add(taskId);
+                        canEnumerateTaskIds = true;
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception)
+                    {
+                        canEnumerateTaskIds = false;
+                    }
+
+                    int total = PathExistsTotal(treeEntries.Count);
+                    int i = 0;
+                    foreach (TaskTreeEntry entry in treeEntries)
+                    {
+                        i++;
+                        Tick("Scanning TaskCache Tree: " + entry.RelativePath, i, total);
+                        if (TestWmtProtectedSystemTaskPath(entry.RelativePath)) continue;
+
+                        string taskFile = GetWmtTaskFilePath(entry.RelativePath);
+                        string taskGuidState;
+                        if (canEnumerateTaskIds)
+                        {
+                            taskGuidState = taskIdsSet.Contains(ToPsString(entry.Id)) ? "Exists" : "Missing";
+                        }
+                        else
+                        {
+                            taskGuidState = "Unknown";
+                        }
+                        string registeredTaskState = GetWmtScheduledTaskState(entry.RelativePath);
+                        string taskFileState = GetWmtPathState(taskFile, "Leaf");
+
+                        if (String.Equals(taskGuidState, "Missing", StringComparison.OrdinalIgnoreCase) &&
+                            String.Equals(registeredTaskState, "Missing", StringComparison.OrdinalIgnoreCase) &&
+                            String.Equals(taskFileState, "Missing", StringComparison.OrdinalIgnoreCase))
+                        {
+                            AddFinding(new RegistryFinding {
+                                Problem = "Orphaned TaskCache Tree Entry",
+                                Data = taskFile,
+                                DisplayKey = entry.RelativePath,
+                                RegPath = "HKLM:\\" + treePath + "\\" + entry.RelativePath,
+                                ValueName = null,
+                                Type = "Key",
+                                Details = "TaskCache Tree entry has no matching Tasks GUID key, Task Scheduler cannot find the task, and the task file is definitely missing."
+                            });
+                        }
+                    }
+
+                    total = PathExistsTotal(taskIds.Length);
+                    i = 0;
+                    foreach (string taskId in taskIds)
+                    {
+                        i++;
+                        Tick("Scanning TaskCache Tasks: " + taskId, i, total);
+                        RegistryKey taskKey = null;
+                        try
+                        {
+                            taskKey = tasksRoot.OpenSubKey(taskId, false);
+                            if (taskKey == null) continue;
+
+                            string taskPathValue = GetValueString(taskKey, "Path");
+                            if (String.IsNullOrWhiteSpace(taskPathValue)) continue;
+                            if (TestWmtProtectedSystemTaskPath(taskPathValue)) continue;
+
+                            string taskFile = GetWmtTaskFilePath(taskPathValue);
+                            string registeredTaskState = GetWmtScheduledTaskState(taskPathValue);
+                            string taskFileState = GetWmtPathState(taskFile, "Leaf");
+                            string treeGuidState = treeIds.Contains(taskId) ? "Exists" : "Missing";
+
+                            if (String.Equals(treeGuidState, "Missing", StringComparison.OrdinalIgnoreCase) &&
+                                String.Equals(registeredTaskState, "Missing", StringComparison.OrdinalIgnoreCase) &&
+                                String.Equals(taskFileState, "Missing", StringComparison.OrdinalIgnoreCase))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Orphaned TaskCache Task Entry",
+                                    Data = taskFile,
+                                    DisplayKey = taskPathValue,
+                                    RegPath = "HKLM:\\" + tasksPath + "\\" + taskId,
+                                    ValueName = null,
+                                    Type = "Key",
+                                    Details = "TaskCache Tasks GUID key has no matching Tree entry, Task Scheduler cannot find the task, and the task file is definitely missing."
+                                });
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (taskKey != null) taskKey.Close();
+                        }
+                    }
+                }
+            }
+            catch (ScanCanceledException) { throw; }
+            catch (Exception) { }
+            finally
+            {
+                if (treeRoot != null) treeRoot.Close();
+                if (tasksRoot != null) tasksRoot.Close();
+            }
+        }
+
+        private void ScanTaskActions()
+        {
+            SetStatus("Scanning Scheduled Task Actions...");
+            string taskRootPath = SafeCombinePath(SafeCombinePath(Environment.GetEnvironmentVariable("windir"), "System32"), "Tasks");
+            List<string> taskFiles = new List<string>();
+            if (Directory.Exists(taskRootPath))
+            {
+                Stack<string> pendingDirs = new Stack<string>();
+                pendingDirs.Push(taskRootPath);
+                while (pendingDirs.Count > 0)
+                {
+                    string dir = pendingDirs.Pop();
+                    try
+                    {
+                        foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            taskFiles.Add(file);
+                        }
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                    try
+                    {
+                        foreach (string childDir in Directory.EnumerateDirectories(dir, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            pendingDirs.Push(childDir);
+                        }
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                }
+            }
+
+            int total = PathExistsTotal(taskFiles.Count);
+            int i = 0;
+            foreach (string taskFile in taskFiles)
+            {
+                i++;
+                Tick("Scanning Task Action: " + taskFile, i, total);
+                string relativeTask = taskFile.Substring(taskRootPath.Length).TrimStart('\\');
+                if (TestWmtProtectedSystemTaskPath(relativeTask)) continue;
+                try
+                {
+                    System.Xml.XmlDocument taskXml = new System.Xml.XmlDocument();
+                    taskXml.Load(taskFile);
+                    System.Xml.XmlNodeList execNodes = taskXml.SelectNodes("//*[local-name()='Exec']");
+                    foreach (System.Xml.XmlNode execNode in execNodes)
+                    {
+                        System.Xml.XmlNode commandNode = execNode.SelectSingleNode("*[local-name()='Command']");
+                        if (commandNode == null) continue;
+
+                        string command = ToPsString(commandNode.InnerText);
+                        string commandPath = GetServiceImageExecutablePath(command);
+                        if (String.IsNullOrWhiteSpace(commandPath)) continue;
+                        if (TestIsWhitelisted(commandPath)) continue;
+                        if (TestIsProtectedWindowsPath(commandPath)) continue;
+                        if (TestPathExists(commandPath)) continue;
+
+                        System.Xml.XmlNode argumentNode = execNode.SelectSingleNode("*[local-name()='Arguments']");
+                        string argumentText = argumentNode != null ? ToPsString(argumentNode.InnerText) : "";
+                        AddFinding(new RegistryFinding {
+                            Problem = "Broken Scheduled Task Action",
+                            Data = commandPath,
+                            DisplayKey = "\\" + relativeTask,
+                            RegPath = taskFile,
+                            ValueName = null,
+                            Type = "ReviewOnly",
+                            SafeToFix = false,
+                            Risk = "Review",
+                            Confidence = "High",
+                            Details = "Scheduled task Exec action points to a missing command. Command: " + command + " Arguments: " + argumentText + ". Review or edit the task in Task Scheduler."
+                        });
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private void ScanUninstallMetadata()
+        {
+            SetStatus("Scanning Uninstall Metadata...");
+            List<RegistryTarget> uninstallTargets = new List<RegistryTarget>();
+            string uninstallPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                RegistryKey baseKey = null;
+                try
+                {
+                    baseKey = OpenBaseKeySafe(RegistryHive.LocalMachine, view);
+                    string regPrefix = ConvertToWmtHklmViewPath(uninstallPath, view);
+                    uninstallTargets.Add(new RegistryTarget(
+                        RegistryHive.LocalMachine,
+                        view,
+                        uninstallPath,
+                        regPrefix,
+                        String.Empty,
+                        "HKLM " + GetWmtRegistryViewLabel(view)));
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (baseKey != null) baseKey.Close();
+                }
+            }
+            foreach (RegistryTarget target in NewPerUserRegistryTargets(
+                @"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall"))
+            {
+                uninstallTargets.Add(target);
+            }
+
+            string[] metadataValues = new string[] {
+                "DisplayIcon", "InstallLocation", "InstallSource", "ModifyPath",
+                "QuietUninstallString", "Readme", "HelpLink", "URLInfoAbout"
+            };
+            int total = PathExistsTotal(uninstallTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in uninstallTargets)
+            {
+                i++;
+                Tick("Scanning Uninstall Metadata: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string appKeyName in root.GetSubKeyNames())
+                        {
+                            RegistryKey appKey = null;
+                            try
+                            {
+                                appKey = root.OpenSubKey(appKeyName, false);
+                                if (appKey == null) { continue; }
+
+                                string displayName = GetValueString(appKey, "DisplayName");
+                                if (String.IsNullOrWhiteSpace(displayName)) { displayName = appKeyName; }
+
+                                foreach (string valueName in metadataValues)
+                                {
+                                    string rawValue = GetValueString(appKey, valueName, true);
+                                    if (String.IsNullOrWhiteSpace(rawValue)) { continue; }
+                                    if (Regex.IsMatch(rawValue, @"^(https?|mailto):", RegexOptions.IgnoreCase)) { continue; }
+
+                                    string candidate;
+                                    if (valueName == "ModifyPath" || valueName == "QuietUninstallString")
+                                    {
+                                        candidate = GetServiceImageExecutablePath(rawValue);
+                                    }
+                                    else if (valueName == "DisplayIcon")
+                                    {
+                                        candidate = GetRealExePath(rawValue);
+                                    }
+                                    else
+                                    {
+                                        candidate = Environment.ExpandEnvironmentVariables(rawValue.Trim('"'));
+                                    }
+                                    if (String.IsNullOrWhiteSpace(candidate)) { continue; }
+                                    if (!Regex.IsMatch(candidate, @"^([a-z]:\\|\\\\)", RegexOptions.IgnoreCase)) { continue; }
+                                    if (TestIsWhitelisted(candidate)) { continue; }
+                                    if (TestIsProtectedWindowsPath(candidate)) { continue; }
+                                    if (TestPathExists(candidate)) { continue; }
+
+                                    bool isCommandMetadata = (valueName == "ModifyPath" || valueName == "QuietUninstallString");
+                                    string details;
+                                    if (isCommandMetadata)
+                                    {
+                                        details = "Uninstall command metadata points to a missing executable. Review before deleting because the app may still be installed and the media may be temporarily unavailable.";
+                                    }
+                                    else
+                                    {
+                                        details = "Uninstall metadata points to a missing local path used for repair or uninstall. Review before deleting because the source may be temporarily unavailable.";
+                                    }
+
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid Uninstall Metadata",
+                                        Data = candidate,
+                                        DisplayKey = displayName + " [" + valueName + "]",
+                                        RegPath = target.RegPrefix + "\\" + appKeyName,
+                                        ValueName = valueName,
+                                        Type = "Value",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = details
+                                    });
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (appKey != null) appKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanEnvPath()
+        {
+            SetStatus("Scanning Environment PATH Entries...");
+            List<RegistryTarget> envTargets = new List<RegistryTarget>();
+            string machineEnvPath = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+            envTargets.Add(new RegistryTarget(
+                RegistryHive.LocalMachine,
+                RegistryView.Default,
+                machineEnvPath,
+                @"HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                String.Empty,
+                "Machine PATH"));
+            foreach (RegistryTarget target in NewPerUserRegistryTargets("Environment", @"HKCU\Environment"))
+            {
+                envTargets.Add(new RegistryTarget(
+                    target.Hive,
+                    target.View,
+                    target.SubPath,
+                    target.RegPrefix,
+                    target.RegPathPrefix,
+                    target.Label + " PATH"));
+            }
+
+            int total = PathExistsTotal(envTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in envTargets)
+            {
+                i++;
+                Tick("Scanning PATH: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        string pathValue = GetValueString(root, "Path", true);
+                        List<string> missingSegments = GetWmtMissingPathSegments(pathValue);
+                        if (missingSegments.Count > 0)
+                        {
+                            string newPath = GetWmtCleanedPathValue(pathValue, missingSegments);
+                            if (String.IsNullOrWhiteSpace(newPath))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Invalid PATH Entry",
+                                    Data = "Every PATH entry is missing: " + String.Join("; ", missingSegments.ToArray()),
+                                    DisplayKey = target.Label,
+                                    RegPath = target.RegPrefix,
+                                    ValueName = "Path",
+                                    Type = "ReviewOnly",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "High",
+                                    Details = "WMT will not rewrite PATH to an empty value because that would remove every search path. Repair PATH manually or reinstall the missing software."
+                                });
+                                continue;
+                            }
+
+                            string data = missingSegments[0];
+                            if (missingSegments.Count > 1)
+                            {
+                                data = data + " (" + missingSegments.Count + " missing PATH entries)";
+                            }
+                            AddFinding(new RegistryFinding {
+                                Problem = "Invalid PATH Entry",
+                                Data = data,
+                                DisplayKey = target.Label,
+                                RegPath = target.RegPrefix,
+                                ValueName = "Path",
+                                Type = "SetValue",
+                                NewData = newPath,
+                                SafeToFix = false,
+                                Risk = "Review",
+                                Confidence = "High",
+                                Details = "PATH contains missing segment(s): " + String.Join("; ", missingSegments.ToArray()) + ". Review before rewriting because a disconnected drive or temporarily unavailable network share is not proof that the entry is obsolete."
+                            });
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanUserShellCommands()
+        {
+            SetStatus("Scanning Per-User Shell Commands...");
+            List<RegistryTarget> classTargets = new List<RegistryTarget>();
+            foreach (RegistryTarget target in NewPerUserRegistryTargets(
+                @"Software\Classes",
+                @"HKCU\Software\Classes"))
+            {
+                classTargets.Add(target);
+            }
+            if (Environment.Is64BitOperatingSystem)
+            {
+                foreach (RegistryTarget target in NewPerUserRegistryTargets(
+                    @"Software\Classes\WOW6432Node",
+                    @"HKCU\Software\Classes\WOW6432Node"))
+                {
+                    classTargets.Add(target);
+                }
+            }
+
+            int total = PathExistsTotal(classTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in classTargets)
+            {
+                i++;
+                Tick("Scanning User Shell Commands: " + target.Label, i, total);
+                RegistryKey root = null;
+                RegistryView probeView = GetWmtClassStoreProbeView(target);
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string className in root.GetSubKeyNames())
+                        {
+                            RegistryKey classKey = null;
+                            try
+                            {
+                                classKey = root.OpenSubKey(className, false);
+                                if (classKey == null) { continue; }
+
+                                RegistryKey shellKey = classKey.OpenSubKey("shell", false);
+                                if (shellKey != null)
+                                {
+                                    try
+                                    {
+                                        foreach (string verb in shellKey.GetSubKeyNames())
+                                        {
+                                            RegistryKey cmdKey = null;
+                                            try
+                                            {
+                                                cmdKey = shellKey.OpenSubKey(verb + "\\command", false);
+                                                if (cmdKey == null) { continue; }
+
+                                                string cmd = GetValueString(cmdKey, null);
+                                                string clean = GetServiceImageExecutablePath(cmd, probeView);
+                                                if (!String.IsNullOrEmpty(clean) &&
+                                                    !TestIsWhitelisted(clean) &&
+                                                    !TestIsProtectedWindowsPath(clean) &&
+                                                    !TestPathExists(clean, probeView))
+                                                {
+                                                    AddFinding(new RegistryFinding {
+                                                        Problem = "Invalid User Shell Command",
+                                                        Data = clean,
+                                                        DisplayKey = className + "\\" + verb,
+                                                        RegPath = target.RegPrefix + "\\" + className + "\\shell\\" + verb + "\\command",
+                                                        ValueName = null,
+                                                        Type = "Key",
+                                                        Details = "Per-user file association command points to a missing executable."
+                                                    });
+                                                }
+                                            }
+                                            catch (ScanCanceledException) { throw; }
+                                            catch (Exception) { }
+                                            finally
+                                            {
+                                                if (cmdKey != null) cmdKey.Close();
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        shellKey.Close();
+                                    }
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (classKey != null) classKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        private void ScanIFEO()
+        {
+            SetStatus("Scanning Image File Execution Options...");
+            string ifeoPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+            string silentPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit";
+
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                RegistryKey baseKey = null;
+                RegistryKey ifeoRoot = null;
+                RegistryKey silentRoot = null;
+                try
+                {
+                    baseKey = OpenBaseKeySafe(RegistryHive.LocalMachine, view);
+                    string viewLabel = GetWmtRegistryViewLabel(view);
+                    string ifeoRegPrefix = ConvertToWmtHklmViewPath(ifeoPath, view);
+                    string silentRegPrefix = ConvertToWmtHklmViewPath(silentPath, view);
+
+                    ifeoRoot = baseKey.OpenSubKey(ifeoPath, false);
+                    if (ifeoRoot != null)
+                    {
+                        string[] names = ifeoRoot.GetSubKeyNames();
+                        int total = PathExistsTotal(names.Length);
+                        int i = 0;
+                        foreach (string imageName in names)
+                        {
+                            i++;
+                            Tick("Scanning IFEO (" + viewLabel + "): " + imageName, i, total);
+                            RegistryKey imageKey = null;
+                            try
+                            {
+                                imageKey = ifeoRoot.OpenSubKey(imageName, false);
+                                if (imageKey == null) { continue; }
+
+                                string debugger = GetValueString(imageKey, "Debugger", true);
+                                string debuggerPath = GetServiceImageExecutablePath(debugger, view);
+                                if (!String.IsNullOrEmpty(debuggerPath) &&
+                                    !TestIsWhitelisted(debuggerPath) &&
+                                    !TestIsProtectedWindowsPath(debuggerPath) &&
+                                    !TestPathExists(debuggerPath, view))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid IFEO Debugger",
+                                        Data = debuggerPath,
+                                        DisplayKey = imageName + " (" + viewLabel + ")",
+                                        RegPath = ifeoRegPrefix + "\\" + imageName,
+                                        ValueName = "Debugger",
+                                        Type = "Value",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "Image File Execution Options Debugger points to a missing executable. Review before deleting because IFEO can be intentionally configured."
+                                    });
+                                }
+
+                                string verifierDlls = GetValueString(imageKey, "VerifierDlls", true);
+                                foreach (string dllPath in verifierDlls.Split(new char[] { ';' }))
+                                {
+                                    string candidate = GetServiceImageExecutablePath(dllPath, view);
+                                    if (!String.IsNullOrEmpty(candidate) &&
+                                        Regex.IsMatch(candidate, @"^([a-z]:\\|\\\\)", RegexOptions.IgnoreCase) &&
+                                        !TestIsWhitelisted(candidate) &&
+                                        !TestIsProtectedWindowsPath(candidate) &&
+                                        !TestPathExists(candidate, view))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid IFEO Verifier DLL",
+                                            Data = candidate,
+                                            DisplayKey = imageName + " (" + viewLabel + ")",
+                                            RegPath = ifeoRegPrefix + "\\" + imageName,
+                                            ValueName = "VerifierDlls",
+                                            Type = "ReviewOnly",
+                                            SafeToFix = false,
+                                            Risk = "Review",
+                                            Confidence = "Medium",
+                                            Details = "IFEO VerifierDlls references a missing DLL: " + candidate + ". The value can contain several DLLs separated by semicolons; edit it manually to remove only the missing entry."
+                                        });
+                                    }
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (imageKey != null) imageKey.Close();
+                            }
+                        }
+                    }
+
+                    silentRoot = baseKey.OpenSubKey(silentPath, false);
+                    if (silentRoot != null)
+                    {
+                        string[] names = silentRoot.GetSubKeyNames();
+                        int total = PathExistsTotal(names.Length);
+                        int i = 0;
+                        foreach (string imageName in names)
+                        {
+                            i++;
+                            Tick("Scanning SilentProcessExit (" + viewLabel + "): " + imageName, i, total);
+                            RegistryKey imageKey = null;
+                            try
+                            {
+                                imageKey = silentRoot.OpenSubKey(imageName, false);
+                                if (imageKey == null) { continue; }
+
+                                string monitor = GetValueString(imageKey, "MonitorProcess", true);
+                                string monitorPath = GetServiceImageExecutablePath(monitor, view);
+                                if (!String.IsNullOrEmpty(monitorPath) &&
+                                    !TestIsWhitelisted(monitorPath) &&
+                                    !TestIsProtectedWindowsPath(monitorPath) &&
+                                    !TestPathExists(monitorPath, view))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid SilentProcessExit Monitor",
+                                        Data = monitorPath,
+                                        DisplayKey = imageName + " (" + viewLabel + ")",
+                                        RegPath = silentRegPrefix + "\\" + imageName,
+                                        ValueName = "MonitorProcess",
+                                        Type = "Value",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "SilentProcessExit monitor points to a missing executable. Review before deleting because process-monitor settings can be intentional."
+                                    });
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (imageKey != null) imageKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (ifeoRoot != null) ifeoRoot.Close();
+                    if (silentRoot != null) silentRoot.Close();
+                    if (baseKey != null) baseKey.Close();
+                }
+            }
+        }
+
+        private void ScanFirewall()
+        {
+            SetStatus("Scanning Firewall Rules...");
+            string key = @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+            using (RegistryKey root = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, key, false))
+            {
+                if (root != null)
+                {
+                    string[] names = root.GetValueNames();
+                    int total = PathExistsTotal(names.Length);
+                    int i = 0;
+                    foreach (string valName in names)
+                    {
+                        i++;
+                        Tick("Scanning Firewall: " + valName, i, total);
+                        object data = root.GetValue(valName);
+                        Match appMatch = null;
+                        string dataString = data as string;
+                        if (dataString != null)
+                        {
+                            Match m = Regex.Match(dataString, @"App=([^|]+)", RegexOptions.IgnoreCase);
+                            if (m.Success) appMatch = m;
+                        }
+                        else if (data is IEnumerable && !(data is byte[]))
+                        {
+                            foreach (object item in (IEnumerable)data)
+                            {
+                                Match m = Regex.Match(ToPsString(item), @"App=([^|]+)", RegexOptions.IgnoreCase);
+                                if (m.Success) appMatch = m;
+                            }
+                        }
+                        else
+                        {
+                            Match m = Regex.Match(ToPsString(data), @"App=([^|]+)", RegexOptions.IgnoreCase);
+                            if (m.Success) appMatch = m;
+                        }
+
+                        if (appMatch != null)
+                        {
+                            string appPath = appMatch.Groups[1].Value;
+                            string expanded = Environment.ExpandEnvironmentVariables(appPath);
+                            if (Regex.IsMatch(expanded, @"^[a-zA-Z]:\\") && !TestIsWhitelisted(expanded))
+                            {
+                                if (!TestIsProtectedWindowsPath(expanded) && !TestPathExists(expanded))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid Firewall Rule",
+                                        Data = expanded,
+                                        DisplayKey = valName,
+                                        RegPath = "HKLM:\\" + key,
+                                        ValueName = valName,
+                                        Type = "Value",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "Firewall rule application path '" + expanded + "' does not exist. Review before deleting because the path may be on temporarily unavailable media and removing the rule discards the user's firewall configuration."
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ScanServices()
+        {
+            SetStatus("Scanning Services...");
+            List<string> serviceRoots = new List<string>();
+            RegistryKey systemRoot = null;
+            try
+            {
+                systemRoot = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, "SYSTEM", false);
+                if (systemRoot != null)
+                {
+                    foreach (string controlSet in systemRoot.GetSubKeyNames())
+                    {
+                        if (Regex.IsMatch(controlSet, @"^ControlSet\d{3}$", RegexOptions.IgnoreCase))
+                        {
+                            serviceRoots.Add("SYSTEM\\" + controlSet + "\\Services");
+                        }
+                    }
+                    systemRoot.Close();
+                    systemRoot = null;
+                }
+            }
+            catch (ScanCanceledException) { throw; }
+            catch (Exception) { }
+            finally
+            {
+                if (systemRoot != null) systemRoot.Close();
+            }
+            if (serviceRoots.Count == 0)
+            {
+                serviceRoots.Add(@"SYSTEM\CurrentControlSet\Services");
+            }
+
+            foreach (string key in serviceRoots)
+            {
+                using (RegistryKey root = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, key, false))
+                {
+                    if (root != null)
+                    {
+                        string[] names = root.GetSubKeyNames();
+                        int total = PathExistsTotal(names.Length);
+                        int i = 0;
+                        foreach (string svc in names)
+                        {
+                            i++;
+                            Tick("Scanning Service: " + svc, i, total);
+                            RegistryKey sub = null;
+                            try
+                            {
+                                sub = root.OpenSubKey(svc);
+                                string img = GetValueString(sub, "ImagePath");
+                                if (!String.IsNullOrEmpty(img) && !Regex.IsMatch(img, @"\\drivers\\", RegexOptions.IgnoreCase))
+                                {
+                                    string clean = GetServiceImageExecutablePath(img);
+                                    if (!String.IsNullOrEmpty(clean) &&
+                                        !TestIsWhitelisted(clean) &&
+                                        !TestIsProtectedWindowsPath(clean) &&
+                                        !TestPathExists(clean))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Orphaned Service",
+                                            Data = clean,
+                                            DisplayKey = key + "\\" + svc,
+                                            RegPath = "HKLM:\\" + key + "\\" + svc,
+                                            ValueName = null,
+                                            Type = "Key"
+                                        });
+                                    }
+                                }
+                                if (sub != null) sub.Close();
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ScanTypeLib()
+        {
+            SetStatus("Scanning Type Libraries...");
+            List<RegistryTarget> typeLibTargets = new List<RegistryTarget>();
+            AddWmtPhysicalClassStoreTargets(typeLibTargets, "TypeLib", "TypeLib");
+
+            foreach (RegistryTarget target in typeLibTargets)
+            {
+                RegistryKey tlKey = null;
+                try
+                {
+                    tlKey = target.OpenSubKey();
+                    if (tlKey != null)
+                    {
+                        string viewLabel = target.Label;
+                        RegistryView probeView = GetWmtClassStoreProbeView(target);
+                        string[] names = tlKey.GetSubKeyNames();
+                        int total = PathExistsTotal(names.Length);
+                        int i = 0;
+                        foreach (string guid in names)
+                        {
+                            i++;
+                            Tick("Scanning TypeLib (" + viewLabel + "): " + guid, i, total);
+                            RegistryKey verKey = null;
+                            try
+                            {
+                                verKey = tlKey.OpenSubKey(guid);
+                                if (verKey != null)
+                                {
+                                    foreach (string ver in verKey.GetSubKeyNames())
+                                    {
+                                        RegistryKey numKey = null;
+                                        try
+                                        {
+                                            numKey = verKey.OpenSubKey(ver);
+                                            if (numKey == null) { continue; }
+
+                                            object helpDirValue = numKey.GetValue("HELPDIR", null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                            string missingHelpDir = GetWmtMissingRegistryPathTarget(helpDirValue, probeView);
+                                            if (!String.IsNullOrEmpty(missingHelpDir))
+                                            {
+                                                AddFinding(new RegistryFinding {
+                                                    Problem = "Missing HelpDir",
+                                                    Data = missingHelpDir,
+                                                    DisplayKey = guid + "\\" + ver + " (" + viewLabel + ")",
+                                                    RegPath = target.RegPathPrefix + "\\" + guid + "\\" + ver,
+                                                    ValueName = "HELPDIR",
+                                                    Type = "Value",
+                                                    Details = "Type library HELPDIR value points to a missing path in " + viewLabel + "."
+                                                });
+                                            }
+
+                                            RegistryKey helpKey = null;
+                                            try
+                                            {
+                                                helpKey = numKey.OpenSubKey("HELPDIR", false);
+                                                if (helpKey != null)
+                                                {
+                                                    object helpDir = helpKey.GetValue(null, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                                    missingHelpDir = GetWmtMissingRegistryPathTarget(helpDir, probeView);
+                                                    if (!String.IsNullOrEmpty(missingHelpDir))
+                                                    {
+                                                        AddFinding(new RegistryFinding {
+                                                            Problem = "Missing HelpDir",
+                                                            Data = missingHelpDir,
+                                                            DisplayKey = guid + "\\" + ver + "\\HELPDIR (" + viewLabel + ")",
+                                                            RegPath = target.RegPathPrefix + "\\" + guid + "\\" + ver + "\\HELPDIR",
+                                                            ValueName = null,
+                                                            Type = "Key",
+                                                            Details = "Type library HELPDIR default path points to a missing path in " + viewLabel + "."
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            catch (ScanCanceledException) { throw; }
+                                            catch (Exception) { }
+                                            finally
+                                            {
+                                                if (helpKey != null) helpKey.Close();
+                                            }
+
+                                            foreach (string locale in numKey.GetSubKeyNames())
+                                            {
+                                                if (String.Equals(locale, "HELPDIR", StringComparison.OrdinalIgnoreCase)) { continue; }
+
+                                                RegistryKey localeKey = null;
+                                                try
+                                                {
+                                                    localeKey = numKey.OpenSubKey(locale, false);
+                                                    if (localeKey == null) { continue; }
+
+                                                    foreach (string platform in localeKey.GetSubKeyNames())
+                                                    {
+                                                        if (!Regex.IsMatch(platform, @"^win", RegexOptions.IgnoreCase)) { continue; }
+
+                                                        RegistryKey platformKey = null;
+                                                        try
+                                                        {
+                                                            platformKey = localeKey.OpenSubKey(platform, false);
+                                                            if (platformKey == null) { continue; }
+
+                                                            object typeLibPath = platformKey.GetValue(null, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                                            string missingTypeLibPath = GetWmtMissingRegistryPathTarget(typeLibPath, probeView);
+                                                            if (!String.IsNullOrEmpty(missingTypeLibPath))
+                                                            {
+                                                                AddFinding(new RegistryFinding {
+                                                                    Problem = "Missing TypeLib Path",
+                                                                    Data = missingTypeLibPath,
+                                                                    DisplayKey = guid + "\\" + ver + "\\" + locale + "\\" + platform + " (" + viewLabel + ")",
+                                                                    RegPath = target.RegPathPrefix + "\\" + guid + "\\" + ver + "\\" + locale + "\\" + platform,
+                                                                    ValueName = null,
+                                                                    Type = "Key",
+                                                                    Details = "Type library " + platform + " default path points to a missing file or folder in " + viewLabel + "."
+                                                                });
+                                                            }
+                                                        }
+                                                        catch (ScanCanceledException) { throw; }
+                                                        catch (Exception) { }
+                                                        finally
+                                                        {
+                                                            if (platformKey != null) platformKey.Close();
+                                                        }
+                                                    }
+                                                }
+                                                catch (ScanCanceledException) { throw; }
+                                                catch (Exception) { }
+                                                finally
+                                                {
+                                                    if (localeKey != null) localeKey.Close();
+                                                }
+                                            }
+                                        }
+                                        catch (ScanCanceledException) { throw; }
+                                        catch (Exception) { }
+                                        finally
+                                        {
+                                            if (numKey != null) numKey.Close();
+                                        }
+                                    }
+                                    verKey.Close();
+                                    verKey = null;
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (tlKey != null) tlKey.Close();
+                }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private static bool IconsIsTruthy(object value)
+        {
+            if (value == null) return false;
+            string text = value as string;
+            if (text != null) return text.Length > 0;
+            IEnumerable enumerable = value as IEnumerable;
+            if (enumerable != null)
+            {
+                object only = null;
+                int count = 0;
+                foreach (object item in enumerable)
+                {
+                    count++;
+                    if (count == 1) only = item;
+                    else return true;
+                }
+                if (count == 0) return false;
+                return IconsIsTruthy(only);
+            }
+            TypeCode code = Type.GetTypeCode(value.GetType());
+            switch (code)
+            {
+                case TypeCode.Boolean: return (bool)value;
+                case TypeCode.Byte: return (byte)value != 0;
+                case TypeCode.SByte: return (sbyte)value != 0;
+                case TypeCode.Int16: return (short)value != 0;
+                case TypeCode.UInt16: return (ushort)value != 0;
+                case TypeCode.Int32: return (int)value != 0;
+                case TypeCode.UInt32: return (uint)value != 0;
+                case TypeCode.Int64: return (long)value != 0;
+                case TypeCode.UInt64: return (ulong)value != 0;
+                case TypeCode.Single: return (float)value != 0f;
+                case TypeCode.Double: return (double)value != 0d;
+                case TypeCode.Decimal: return (decimal)value != 0m;
+                case TypeCode.Char: return (char)value != '\0';
+            }
+            return true;
+        }
+
+        // 13. DEFAULT ICONS
+        private void ScanIcons()
+        {
+            SetStatus("Scanning Default Icons...");
+            // Physical class stores only. A merged DefaultIcon finding
+            // can delete the other store's valid icon registration.
+            List<RegistryTarget> iconTargets = new List<RegistryTarget>();
+            AddWmtPhysicalClassStoreTargets(iconTargets, "", "Default icons");
+
+            foreach (RegistryTarget target in iconTargets)
+            {
+                RegistryKey root = null;
+                RegistryView probeView = GetWmtClassStoreProbeView(target);
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root == null) continue;
+                    string[] names = root.GetSubKeyNames();
+                    int total = names.Length;
+                    int i = 0;
+                    foreach (string ext in names)
+                    {
+                        i++;
+                        Tick("Scanning Icon (" + target.Label + "): " + ext, i, total);
+                        RegistryKey iconKey = null;
+                        try
+                        {
+                            iconKey = root.OpenSubKey(ext + "\\DefaultIcon", false);
+                            if (iconKey != null)
+                            {
+                                object val = iconKey.GetValue(null);
+                                if (IconsIsTruthy(val))
+                                {
+                                    string cleanPath = GetRealExePath(val);
+                                    if (cleanPath != null &&
+                                        Regex.IsMatch(cleanPath, @"^[a-zA-Z]:\\") &&
+                                        !TestIsWhitelisted(cleanPath) &&
+                                        !TestIsProtectedWindowsPath(cleanPath) &&
+                                        !TestPathExists(cleanPath, probeView) &&
+                                        !Regex.IsMatch(cleanPath, "%1", RegexOptions.IgnoreCase))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid Default Icon",
+                                            Data = cleanPath,
+                                            DisplayKey = ext + " (" + target.Label + ")",
+                                            RegPath = target.RegPathPrefix + "\\" + ext + "\\DefaultIcon",
+                                            ValueName = null,
+                                            Type = "Key",
+                                            Details = "DefaultIcon path is missing in " + target.Label + "."
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (iconKey != null) iconKey.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        // 14. SHARED DLLs
+        private void ScanSharedDLLs()
+        {
+            SetStatus("Scanning Shared DLLs...");
+            string key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDlls";
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                RegistryKey baseKey = null;
+                RegistryKey rk = null;
+                try
+                {
+                    baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                    rk = baseKey.OpenSubKey(key, false);
+                    if (rk != null)
+                    {
+                        string viewLabel = GetWmtRegistryViewLabel(view);
+                        string[] names = rk.GetValueNames();
+                        int total = names.Length;
+                        int i = 0;
+                        foreach (string val in names)
+                        {
+                            i++;
+                            Tick("Scanning DLL (" + viewLabel + "): " + val, i, total);
+                            if (Regex.IsMatch(val, @"^[a-zA-Z]:\\") &&
+                                !TestIsProtectedWindowsPath(val) &&
+                                !TestPathExists(val, view))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Missing Shared Ref",
+                                    Data = val,
+                                    DisplayKey = "SharedDlls (" + viewLabel + ")",
+                                    RegPath = ConvertToWmtHklmViewPath(key, view),
+                                    ValueName = val,
+                                    Type = "Value",
+                                    Details = "SharedDlls value points to a missing path in the " + viewLabel + " registry view."
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (rk != null) rk.Close();
+                    if (baseKey != null) baseKey.Close();
+                }
+            }
+        }
+
+        // 15. STARTUP
+        private void ScanStartup()
+        {
+            SetStatus("Scanning Startup Items...");
+            string[] paths = new string[] {
+                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"
+            };
+            foreach (string p in paths)
+            {
+                RegistryHive hive;
+                string subPath;
+                if (p.StartsWith("HKCU:\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    hive = RegistryHive.CurrentUser;
+                    subPath = p.Substring(6);
+                }
+                else
+                {
+                    hive = RegistryHive.LocalMachine;
+                    subPath = p.Substring(6);
+                }
+                using (RegistryKey rk = OpenSubKeySafe(hive, RegistryView.Default, subPath, false))
+                {
+                    if (rk == null) continue;
+                    string[] rawNames = rk.GetValueNames();
+                    string[] extraNames = new string[] { "PSPath", "PSParentPath", "PSChildName", "PSDrive", "PSProvider" };
+                    int actualCount = rawNames.Length;
+                    string[] names = new string[actualCount + extraNames.Length];
+                    for (int k = 0; k < actualCount; k++)
+                    {
+                        names[k] = rawNames[k].Length == 0 ? "(default)" : rawNames[k];
+                    }
+                    for (int k = 0; k < extraNames.Length; k++)
+                    {
+                        names[actualCount + k] = extraNames[k];
+                    }
+                    int total = names.Length;
+                    int i = 0;
+                    foreach (string n in names)
+                    {
+                        i++;
+                        Tick("Scanning Startup: " + n, i, total);
+                        if (i > actualCount) continue;
+                        string rawName = rawNames[i - 1];
+                        object v = rawName.Length == 0 ? rk.GetValue(null) : rk.GetValue(rawName);
+                        string vText = v as string;
+                        if (vText != null && Regex.IsMatch(vText, @"^[a-zA-Z]:\\"))
+                        {
+                            string cleanExe = GetRealExePath(vText);
+                            if (!TestIsProtectedWindowsPath(cleanExe) && !TestPathExists(cleanExe))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Broken Startup",
+                                    Data = cleanExe,
+                                    DisplayKey = n,
+                                    RegPath = p,
+                                    ValueName = n,
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "Medium",
+                                    Details = "Run value points to '" + cleanExe + "', which does not exist. Review before deleting because the executable may be installed on temporarily unavailable media or restored by reinstalling the app."
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 15B. RUNONCE AND POLICY STARTUP
+        private void ScanStartupExtended()
+        {
+            SetStatus("Scanning RunOnce and Policy Startup...");
+            List<RegistryTarget> startupTargets = new List<RegistryTarget>();
+            string[] startupSubPaths = new string[] {
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
+            };
+            foreach (string subPath in startupSubPaths)
+            {
+                foreach (RegistryView view in GetWmtRegistryViews())
+                {
+                    RegistryKey baseKey = null;
+                    try
+                    {
+                        baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                        baseKey.Close();
+                        baseKey = null;
+                        startupTargets.Add(new RegistryTarget(
+                            RegistryHive.LocalMachine,
+                            view,
+                            subPath,
+                            ConvertToWmtHklmViewPath(subPath, view),
+                            String.Empty,
+                            "HKLM " + GetWmtRegistryViewLabel(view) + "\\" + subPath));
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                    finally
+                    {
+                        if (baseKey != null) baseKey.Close();
+                    }
+                }
+                string userSubPath = Regex.Replace(subPath, @"^SOFTWARE\\", "Software\\", RegexOptions.IgnoreCase);
+                foreach (RegistryTarget userTarget in NewPerUserRegistryTargets(userSubPath, "HKCU\\" + userSubPath))
+                {
+                    startupTargets.Add(userTarget);
+                }
+            }
+
+            int total = Math.Max(startupTargets.Count, 1);
+            int i = 0;
+            foreach (RegistryTarget target in startupTargets)
+            {
+                i++;
+                Tick("Scanning Startup Extension: " + target.Label, i, total);
+                RegistryKey root = null;
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root != null)
+                    {
+                        foreach (string valName in root.GetValueNames())
+                        {
+                            string rawValue = GetValueString(root, valName, true);
+                            string cleanExe = GetServiceImageExecutablePath(rawValue);
+                            if (!String.IsNullOrEmpty(cleanExe) &&
+                                !TestIsWhitelisted(cleanExe) &&
+                                !TestIsProtectedWindowsPath(cleanExe) &&
+                                !TestPathExists(cleanExe))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Broken Startup Extension",
+                                    Data = cleanExe,
+                                    DisplayKey = target.Label + "\\" + valName,
+                                    RegPath = target.RegPrefix,
+                                    ValueName = valName,
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "Medium",
+                                    Details = "RunOnce or policy startup value points to a missing executable. Review before deleting because the executable may be on temporarily unavailable media or restored by reinstalling the app."
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        // 15. INSTALLER FOLDERS
+        private void ScanInstaller()
+        {
+            SetStatus("Scanning Installer Folders...");
+            string k = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\Folders";
+            using (RegistryKey rk = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, k, false))
+            {
+                if (rk != null)
+                {
+                    string[] names = rk.GetValueNames();
+                    int total = names.Length;
+                    int i = 0;
+                    foreach (string val in names)
+                    {
+                        i++;
+                        Tick("Scanning Installer: " + val, i, total);
+                        if (Regex.IsMatch(val, @"^[a-zA-Z]:\\") &&
+                            !TestIsProtectedWindowsPath(val) &&
+                            !TestPathExists(val))
+                        {
+                            AddFinding(new RegistryFinding {
+                                Problem = "Missing Installer Folder",
+                                Data = val,
+                                DisplayKey = "Installer",
+                                RegPath = "HKLM:\\" + k,
+                                ValueName = val,
+                                Type = "Value",
+                                SafeToFix = false,
+                                Risk = "Review",
+                                Confidence = "Medium",
+                                Details = "Windows Installer recorded this cached source folder, which now appears missing. Review before deleting because an offline or disconnected source may be temporarily unavailable and the entry supports repair or uninstall."
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 21. CONTEXT MENU HANDLERS (shell\ext\* and shell\registercommands\*)
+        private void ScanContextMenu()
+        {
+            SetStatus("Scanning Context Menu Handlers...");
+            // Physical class-store scan: an HKCR command-key deletion
+            // would also remove a valid same-named handler from the
+            // other store, and merged HKCR hides the 32-bit stores.
+            List<RegistryTarget> contextTargets = new List<RegistryTarget>();
+            AddWmtPhysicalClassStoreTargets(contextTargets, "", "Context menus");
+
+            foreach (RegistryTarget target in contextTargets)
+            {
+                RegistryKey root = null;
+                RegistryView probeView = GetWmtClassStoreProbeView(target);
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root == null) continue;
+                    string[] names = root.GetSubKeyNames();
+                    int total = Math.Max(names.Length, 1);
+                    int i = 0;
+                    foreach (string ext in names)
+                    {
+                        i++;
+                        Tick("Scanning Context Menu (" + target.Label + "): " + ext, i, total);
+                        RegistryKey extKey = null;
+                        try
+                        {
+                            extKey = root.OpenSubKey(ext, false);
+                            if (extKey == null) continue;
+                            RegistryKey shellKey = extKey.OpenSubKey("shell", false);
+                            if (shellKey != null)
+                            {
+                                try
+                                {
+                                    foreach (string verb in shellKey.GetSubKeyNames())
+                                    {
+                                        RegistryKey verbKey = null;
+                                        try
+                                        {
+                                            verbKey = shellKey.OpenSubKey(verb, false);
+                                            if (verbKey == null) continue;
+
+                                            RegistryKey commandKey = verbKey.OpenSubKey("command", false);
+                                            if (commandKey != null)
+                                            {
+                                                try
+                                                {
+                                                    string cmd = GetValueString(commandKey, null);
+                                                    string clean = GetServiceImageExecutablePath(cmd, probeView);
+                                                    if (!String.IsNullOrEmpty(clean) &&
+                                                        !TestIsWhitelisted(clean) &&
+                                                        !TestIsProtectedWindowsPath(clean) &&
+                                                        !TestPathExists(clean, probeView))
+                                                    {
+                                                        AddFinding(new RegistryFinding {
+                                                            Problem = "Invalid Context Menu Command",
+                                                            Data = clean,
+                                                            DisplayKey = ext + "\\shell\\" + verb + " (" + target.Label + ")",
+                                                            RegPath = target.RegPathPrefix + "\\" + ext + "\\shell\\" + verb + "\\command",
+                                                            ValueName = null,
+                                                            Type = "Key",
+                                                            Details = "Context menu handler command points to a missing executable."
+                                                        });
+                                                    }
+                                                }
+                                                finally
+                                                {
+                                                    commandKey.Close();
+                                                }
+                                            }
+
+                                            string delegateExec = GetValueString(verbKey, "DelegateExecute");
+                                            if (!String.IsNullOrWhiteSpace(delegateExec))
+                                            {
+                                                string normalized = ConvertToWmtClsid(delegateExec);
+                                                if (!String.IsNullOrEmpty(normalized) && !TestWmtClsidExists(normalized))
+                                                {
+                                                    AddFinding(new RegistryFinding {
+                                                        Problem = "Orphaned Context Menu Delegate",
+                                                        Data = delegateExec,
+                                                        DisplayKey = ext + "\\shell\\" + verb + " (" + target.Label + ")",
+                                                        RegPath = target.RegPathPrefix + "\\" + ext + "\\shell\\" + verb,
+                                                        ValueName = "DelegateExecute",
+                                                        Type = "Value",
+                                                        Details = "Context menu DelegateExecute CLSID is not registered."
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        catch (ScanCanceledException) { throw; }
+                                        catch (Exception) { }
+                                        finally
+                                        {
+                                            if (verbKey != null) verbKey.Close();
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    shellKey.Close();
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (extKey != null) extKey.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        // 22. URL PROTOCOL HANDLERS
+        private void ScanUrlProtocols()
+        {
+            SetStatus("Scanning URL Protocol Handlers...");
+            // Physical class stores only: a merged HKCR finding would
+            // delete both the machine and per-user protocol handler.
+            List<RegistryTarget> urlTargets = new List<RegistryTarget>();
+            AddWmtPhysicalClassStoreTargets(urlTargets, "", "URL protocols");
+
+            foreach (RegistryTarget target in urlTargets)
+            {
+                RegistryKey root = null;
+                RegistryView probeView = GetWmtClassStoreProbeView(target);
+                try
+                {
+                    root = target.OpenSubKey();
+                    if (root == null) continue;
+                    string[] names = root.GetSubKeyNames();
+                    int total = Math.Max(names.Length, 1);
+                    int i = 0;
+                    foreach (string name in names)
+                    {
+                        i++;
+                        Tick("Scanning Protocol (" + target.Label + "): " + name, i, total);
+                        if (!Regex.IsMatch(name, @"^(?i)[a-z][a-z0-9+._-]*(?::|$)", RegexOptions.IgnoreCase)) continue;
+
+                        RegistryKey protoKey = null;
+                        try
+                        {
+                            protoKey = root.OpenSubKey(name, false);
+                            if (protoKey == null) continue;
+
+                            RegistryKey shellKey = protoKey.OpenSubKey("shell\\open\\command", false);
+                            if (shellKey != null)
+                            {
+                                try
+                                {
+                                    string cmd = GetValueString(shellKey, null);
+                                    string clean = GetServiceImageExecutablePath(cmd, probeView);
+                                    if (!String.IsNullOrEmpty(clean) &&
+                                        !TestIsWhitelisted(clean) &&
+                                        !TestIsProtectedWindowsPath(clean) &&
+                                        !TestPathExists(clean, probeView))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid Protocol Handler",
+                                            Data = clean,
+                                            DisplayKey = name + " (" + target.Label + ")",
+                                            RegPath = target.RegPathPrefix + "\\" + name + "\\shell\\open\\command",
+                                            ValueName = null,
+                                            Type = "Key",
+                                            Details = "URL protocol handler command points to a missing executable."
+                                        });
+                                    }
+                                }
+                                finally
+                                {
+                                    shellKey.Close();
+                                }
+                            }
+
+                            string urlProtoVal = GetValueString(protoKey, "URL Protocol");
+                            if (String.IsNullOrWhiteSpace(urlProtoVal))
+                            {
+                                string clsidVal = GetValueString(protoKey, "CLSID");
+                                if (!String.IsNullOrEmpty(clsidVal))
+                                {
+                                    string normalized = ConvertToWmtClsid(clsidVal);
+                                    if (!String.IsNullOrEmpty(normalized) && !TestWmtClsidExists(normalized))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Orphaned Protocol CLSID",
+                                            Data = clsidVal,
+                                            DisplayKey = name + " (" + target.Label + ")",
+                                            RegPath = target.RegPathPrefix + "\\" + name,
+                                            ValueName = "CLSID",
+                                            Type = "Value",
+                                            Details = "Protocol handler CLSID is not registered."
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (protoKey != null) protoKey.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private static bool CategoriesFFileExistsLeaf(string path)
+        {
+            try
+            {
+                return File.Exists(path);
+            }
+            catch { return false; }
+        }
+
+        private static bool CategoriesFApplicationCommandExists(string name)
+        {
+            if (String.IsNullOrWhiteSpace(name)) return false;
+            string pathValue = Environment.GetEnvironmentVariable("PATH");
+            if (pathValue == null) return false;
+
+            List<string> namesToTry = new List<string>();
+            namesToTry.Add(name);
+            if (!Regex.IsMatch(name, @"\.[^\\/]+$"))
+            {
+                string pathExt = Environment.GetEnvironmentVariable("PATHEXT");
+                if (!String.IsNullOrWhiteSpace(pathExt))
+                {
+                    foreach (string ext in pathExt.Split(';'))
+                    {
+                        string trimmedExt = ext.Trim();
+                        if (trimmedExt.Length > 0) namesToTry.Add(name + trimmedExt);
+                    }
+                }
+            }
+
+            bool hasSeparator = name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0;
+            if (hasSeparator)
+            {
+                string direct = Environment.ExpandEnvironmentVariables(name.Trim().Trim('"'));
+                foreach (string candidateName in namesToTry)
+                {
+                    string candidate = candidateName;
+                    if (!Path.IsPathRooted(candidate))
+                    {
+                        try { candidate = SafeCombinePath(Environment.CurrentDirectory, candidate); }
+                        catch { continue; }
+                    }
+                    if (CategoriesFFileExistsLeaf(candidate)) return true;
+                }
+                return false;
+            }
+
+            foreach (string rawDir in pathValue.Split(';'))
+            {
+                string dir = rawDir.Trim().Trim('"');
+                if (dir.Length == 0) continue;
+                dir = Environment.ExpandEnvironmentVariables(dir);
+                foreach (string candidateName in namesToTry)
+                {
+                    string candidate;
+                    try { candidate = SafeCombinePath(dir, candidateName); }
+                    catch { continue; }
+                    if (CategoriesFFileExistsLeaf(candidate)) return true;
+                }
+            }
+            return false;
+        }
+
+        // 23. ORPHANED CLSID SERVERS
+        private void ScanOrphanedClsids()
+        {
+            SetStatus("Scanning Orphaned CLSID Servers...");
+            string[] serverSubkeys = new string[] { "InprocServer32", "LocalServer32", "LocalServer" };
+            List<RegistryTarget> orphanClsidTargets = new List<RegistryTarget>();
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                AddWmtClassStoreScanTarget(orphanClsidTargets, RegistryHive.LocalMachine, view,
+                    "SOFTWARE\\Classes\\CLSID",
+                    ConvertToWmtClassesViewPath("CLSID", view, true),
+                    "Machine classes, " + GetWmtRegistryViewLabel(view));
+            }
+            AddWmtClassStoreScanTarget(orphanClsidTargets, RegistryHive.CurrentUser, RegistryView.Default,
+                "Software\\Classes\\CLSID", "HKCU:\\Software\\Classes\\CLSID", "Current user classes");
+            if (Environment.Is64BitOperatingSystem)
+            {
+                AddWmtClassStoreScanTarget(orphanClsidTargets, RegistryHive.CurrentUser, RegistryView.Default,
+                    "Software\\Classes\\WOW6432Node\\CLSID", "HKCU:\\Software\\Classes\\WOW6432Node\\CLSID",
+                    "Current user classes, 32-bit");
+            }
+
+            foreach (RegistryTarget target in orphanClsidTargets)
+            {
+                RegistryKey clsidRoot = null;
+                RegistryView probeView = GetWmtClassStoreProbeView(target);
+                try
+                {
+                    clsidRoot = target.OpenSubKey();
+                    if (clsidRoot != null)
+                    {
+                        string[] names = clsidRoot.GetSubKeyNames();
+                        int total = PathExistsTotal(names.Length);
+                        int i = 0;
+                        foreach (string clsid in names)
+                        {
+                            i++;
+                            Tick("Scanning CLSID (" + target.Label + "): " + clsid, i, total);
+                            RegistryKey clsidKey = null;
+                            try
+                            {
+                                clsidKey = clsidRoot.OpenSubKey(clsid, false);
+                                if (clsidKey == null) continue;
+
+                                foreach (string serverType in serverSubkeys)
+                                {
+                                    RegistryKey serverKey = clsidKey.OpenSubKey(serverType, false);
+                                    if (serverKey == null) continue;
+                                    try
+                                    {
+                                        string serverPath = GetValueString(serverKey, null, true);
+                                        bool fastCandidate = false;
+                                        if (!String.IsNullOrEmpty(serverPath) &&
+                                            serverPath.IndexOf('"') < 0 &&
+                                            !Regex.IsMatch(serverPath, @",\s*-?\d+\s*$"))
+                                        {
+                                            if (serverPath.Length >= 3 && serverPath[1] == ':' && serverPath[2] == '\\')
+                                            {
+                                                char rawDrive = serverPath[0];
+                                                if ((rawDrive >= 'A' && rawDrive <= 'Z') || (rawDrive >= 'a' && rawDrive <= 'z')) fastCandidate = true;
+                                            }
+                                            else if (serverPath[0] == '%')
+                                            {
+                                                fastCandidate = true;
+                                            }
+                                            else if (serverPath.StartsWith("\\SystemRoot\\", StringComparison.OrdinalIgnoreCase) ||
+                                                     serverPath.StartsWith("System32\\", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                fastCandidate = true;
+                                            }
+                                        }
+                                        if (fastCandidate &&
+                                            !(RegistryIs64BitOS && probeView == RegistryView.Registry32 &&
+                                              serverPath.IndexOf('%') >= 0 &&
+                                              (serverPath.IndexOf("%CommonProgramFiles%", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                               serverPath.IndexOf("%ProgramFiles%", StringComparison.OrdinalIgnoreCase) >= 0)))
+                                        {
+                                            if (TestPathExists(serverPath, probeView)) continue;
+                                        }
+
+                                        string clean = GetRealExePath(serverPath);
+                                        if (!String.IsNullOrEmpty(clean) &&
+                                            Regex.IsMatch(clean, @"^[a-zA-Z]:\\") &&
+                                            !TestIsWhitelisted(clean) &&
+                                            !TestIsProtectedWindowsPath(clean) &&
+                                            !TestPathExists(clean, probeView))
+                                        {
+                                            string missingPath = GetWmtMissingRegistryPathTarget(serverPath, probeView);
+                                            if (!String.IsNullOrEmpty(missingPath))
+                                            {
+                                                AddFinding(new RegistryFinding {
+                                                    Problem = "Orphaned " + serverType,
+                                                    Data = missingPath,
+                                                    DisplayKey = clsid + " (" + target.Label + ")",
+                                                    RegPath = target.RegPathPrefix + "\\" + clsid + "\\" + serverType,
+                                                    ValueName = null,
+                                                    Type = "Key",
+                                                    Details = "COM server " + serverType + " points to a missing file in " + target.Label + "."
+                                                });
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        serverKey.Close();
+                                    }
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (clsidKey != null) clsidKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (clsidRoot != null) clsidRoot.Close();
+                }
+            }
+        }
+
+        // 24. APPPATH EXECUTABLE VALIDATION
+        private void ScanAppPathIcons()
+        {
+            SetStatus("Scanning AppPath Executables...");
+            foreach (RegistryView view in GetWmtRegistryViews())
+            {
+                RegistryKey root = null;
+                try
+                {
+                    root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                    string viewLabel = GetWmtRegistryViewLabel(view);
+                    RegistryKey appPathRoot = root.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", false);
+                    if (appPathRoot != null)
+                    {
+                        try
+                        {
+                            string[] names = appPathRoot.GetSubKeyNames();
+                            int total = PathExistsTotal(names.Length);
+                            int i = 0;
+                            foreach (string app in names)
+                            {
+                                i++;
+                                Tick("Scanning AppPath (" + viewLabel + "): " + app, i, total);
+                                RegistryKey appKey = null;
+                                try
+                                {
+                                    appKey = appPathRoot.OpenSubKey(app, false);
+                                    if (appKey == null) continue;
+
+                                    string defaultExe = GetValueString(appKey, null);
+                                    if (!String.IsNullOrEmpty(defaultExe))
+                                    {
+                                        string clean = GetServiceImageExecutablePath(defaultExe);
+                                        if (!String.IsNullOrEmpty(clean) &&
+                                            !TestIsWhitelisted(clean) &&
+                                            !TestIsProtectedWindowsPath(clean) &&
+                                            !TestPathExists(clean, view))
+                                        {
+                                            AddFinding(new RegistryFinding {
+                                                Problem = "Missing AppPath Executable",
+                                                Data = clean,
+                                                DisplayKey = app + " (" + viewLabel + ")",
+                                                RegPath = ConvertToWmtHklmViewPath("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + app, view),
+                                                ValueName = null,
+                                                Type = "Key",
+                                                Details = "App Paths default executable is missing in the " + viewLabel + " registry view."
+                                            });
+                                        }
+                                    }
+                                }
+                                catch (ScanCanceledException) { throw; }
+                                catch (Exception) { }
+                                finally
+                                {
+                                    if (appKey != null) appKey.Close();
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            appPathRoot.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        // 25. GHOSTED USB/DRIVE ENTRIES
+        private void ScanGhostDevices()
+        {
+            SetStatus("Scanning Ghosted USB Devices...");
+            int ghostedCount = 0;
+            try
+            {
+                string setupDevKey = "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses";
+                using (RegistryKey classesRoot = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, setupDevKey, false))
+                {
+                    if (classesRoot != null)
+                    {
+                    }
+                }
+
+                string usbKey = "SYSTEM\\CurrentControlSet\\Enum\\USBSTOR";
+                RegistryKey usbRoot = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, usbKey, false);
+                if (usbRoot != null)
+                {
+                    try
+                    {
+                        string[] classNames = usbRoot.GetSubKeyNames();
+                        int total = PathExistsTotal(classNames.Length);
+                        int i = 0;
+                        foreach (string className in classNames)
+                        {
+                            i++;
+                            Tick("Scanning USB Ghost: " + className, i, total);
+                            RegistryKey classKey = usbRoot.OpenSubKey(className, false);
+                            if (classKey != null)
+                            {
+                                try
+                                {
+                                    foreach (string instanceId in classKey.GetSubKeyNames())
+                                    {
+                                        RegistryKey instanceKey = classKey.OpenSubKey(instanceId, false);
+                                        if (instanceKey == null) continue;
+                                        try
+                                        {
+                                            string friendlyName = GetValueString(instanceKey, "FriendlyName");
+                                            string deviceDesc = !String.IsNullOrEmpty(friendlyName) ? friendlyName : instanceId;
+
+                                            RegistryKey hwKey = instanceKey.OpenSubKey("Hardware", false);
+                                            bool isGhost = hwKey == null;
+                                            if (hwKey != null) hwKey.Close();
+
+                                            if (isGhost)
+                                            {
+                                                ghostedCount++;
+                                                string regPath = "HKLM:\\" + usbKey + "\\" + className + "\\" + instanceId;
+                                                AddFinding(new RegistryFinding {
+                                                    Problem = "Ghosted USB Device",
+                                                    Data = deviceDesc,
+                                                    DisplayKey = className + "\\" + instanceId,
+                                                    RegPath = regPath,
+                                                    ValueName = null,
+                                                    Type = "ReviewOnly",
+                                                    SafeToFix = false,
+                                                    Risk = "Review",
+                                                    Confidence = "Medium",
+                                                    Details = "USB mass storage device has no hardware present. This is a ghosted entry from a previously connected device. Device: " + deviceDesc + ". Remove only if you no longer need this device's settings."
+                                                });
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            instanceKey.Close();
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    classKey.Close();
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        usbRoot.Close();
+                    }
+                }
+            }
+            catch (ScanCanceledException) { throw; }
+            catch (Exception) { }
+        }
+
+        // 26. INVALID DRIVE LETTERS IN PATHS
+        private void ScanDriveLetters()
+        {
+            SetStatus("Scanning Invalid Drive Letter References...");
+            HashSet<string> liveDrives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (DriveInfo driveInfo in DriveInfo.GetDrives())
+                {
+                    if (driveInfo == null || String.IsNullOrWhiteSpace(driveInfo.Name)) continue;
+                    Match driveMatch = Regex.Match(driveInfo.Name, @"^(?i)([a-z]):\\");
+                    if (driveMatch.Success)
+                    {
+                        liveDrives.Add(driveMatch.Groups[1].Value + ":");
+                    }
+                }
+            }
+            catch (ScanCanceledException) { throw; }
+            catch (Exception) { }
+
+            List<RegistryTarget> driveLetterTargets = new List<RegistryTarget>();
+            driveLetterTargets.Add(new RegistryTarget(RegistryHive.LocalMachine, RegistryView.Default, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", String.Empty, String.Empty, "HKLM Uninstall"));
+            driveLetterTargets.Add(new RegistryTarget(RegistryHive.CurrentUser, RegistryView.Default, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", String.Empty, String.Empty, "HKCU Uninstall"));
+            driveLetterTargets.Add(new RegistryTarget(RegistryHive.CurrentUser, RegistryView.Default, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs", String.Empty, String.Empty, "HKCU RecentDocs"));
+            driveLetterTargets.Add(new RegistryTarget(RegistryHive.CurrentUser, RegistryView.Default, "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths", String.Empty, String.Empty, "HKCU App Paths"));
+
+            string[] pathValueNames = new string[] { "InstallLocation", "InstallSource", "DisplayIcon", "ModifyPath", "QuietUninstallString", "UninstallString" };
+            int total = PathExistsTotal(driveLetterTargets.Count);
+            int i = 0;
+            foreach (RegistryTarget target in driveLetterTargets)
+            {
+                i++;
+                Tick("Scanning Drive Letters: " + target.Label, i, total);
+                RegistryKey root = null;
+                RegistryKey rk = null;
+                try
+                {
+                    root = RegistryKey.OpenBaseKey(target.Hive, RegistryView.Default);
+                    rk = root.OpenSubKey(target.SubPath, false);
+                    if (rk == null) continue;
+
+                    foreach (string subName in rk.GetSubKeyNames())
+                    {
+                        RegistryKey sub = null;
+                        try
+                        {
+                            sub = rk.OpenSubKey(subName, false);
+                            if (sub == null) continue;
+
+                            string[] valuesToCheck = pathValueNames;
+                            if (Regex.IsMatch(target.Label, "App Paths", RegexOptions.IgnoreCase))
+                            {
+                                sub.GetValue(null, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                valuesToCheck = new string[] { null };
+                            }
+
+                            foreach (string vn in valuesToCheck)
+                            {
+                                object rawObj = sub.GetValue(vn, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                string rawVal = ToPsString(rawObj);
+                                if (String.IsNullOrWhiteSpace(rawVal)) continue;
+                                string expanded = Environment.ExpandEnvironmentVariables(rawVal);
+
+                                Match driveRefMatch = Regex.Match(expanded, @"^(?i)([a-z]):\\");
+                                if (driveRefMatch.Success)
+                                {
+                                    string driveRef = driveRefMatch.Groups[1].Value + ":";
+                                    if (!liveDrives.Contains(driveRef))
+                                    {
+                                        string valLabel = !String.IsNullOrEmpty(vn) ? vn : "(Default)";
+                                        string regPrefix = target.Hive == RegistryHive.LocalMachine ? "HKLM:" : "HKCU:";
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid Drive Letter Reference",
+                                            Data = expanded,
+                                            DisplayKey = subName + " (" + target.Label + ")",
+                                            RegPath = regPrefix + "\\" + target.SubPath + "\\" + subName,
+                                            ValueName = valLabel,
+                                            Type = "Value",
+                                            SafeToFix = false,
+                                            Risk = "Review",
+                                            Confidence = "Medium",
+                                            Details = "Path references drive " + driveRef + " which does not exist on this system. Value: " + valLabel + " = " + rawVal
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (sub != null) sub.Close();
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (rk != null) rk.Close();
+                    if (root != null) root.Close();
+                }
+            }
+        }
+
+        // 27. EVENT LOG MESSAGE DLL ENTRIES
+        private void ScanEventLogDlls()
+        {
+            SetStatus("Scanning Event Log Message DLLs...");
+            string eventLogRoot = "SYSTEM\\CurrentControlSet\\Services\\EventLog";
+            RegistryKey root = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, eventLogRoot, false);
+            if (root != null)
+            {
+                try
+                {
+                    string[] sourceNames = root.GetSubKeyNames();
+                    int total = PathExistsTotal(sourceNames.Length);
+                    int i = 0;
+                    foreach (string sourceName in sourceNames)
+                    {
+                        i++;
+                        Tick("Scanning EventLog: " + sourceName, i, total);
+                        RegistryKey sourceKey = null;
+                        try
+                        {
+                            sourceKey = root.OpenSubKey(sourceName, false);
+                            if (sourceKey == null) continue;
+
+                            string msgFile = GetValueString(sourceKey, "EventMessageFile", true);
+                            if (!String.IsNullOrEmpty(msgFile))
+                            {
+                                string expanded = Environment.ExpandEnvironmentVariables(msgFile);
+                                foreach (string dllPart in expanded.Split(';'))
+                                {
+                                    string candidate = dllPart.Trim();
+                                    if (String.IsNullOrWhiteSpace(candidate)) continue;
+                                    if (!Regex.IsMatch(candidate, @"^(?i)[a-z]:\\")) continue;
+                                    if (TestIsProtectedWindowsPath(candidate)) continue;
+                                    if (TestIsWhitelisted(candidate)) continue;
+                                    if (TestPathExists(candidate)) continue;
+
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid EventLog Message DLL",
+                                        Data = candidate,
+                                        DisplayKey = sourceName,
+                                        RegPath = "HKLM:\\" + eventLogRoot + "\\" + sourceName,
+                                        ValueName = "EventMessageFile",
+                                        Type = "ReviewOnly",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "High",
+                                        Details = "Event log source '" + sourceName + "' references a missing message DLL: " + candidate + ". EventMessageFile can contain several DLLs separated by semicolons; edit the value manually to remove only the missing entry."
+                                    });
+                                }
+                            }
+
+                            string catMsgFile = GetValueString(sourceKey, "CategoryMessageFile", true);
+                            if (!String.IsNullOrEmpty(catMsgFile))
+                            {
+                                string catExpanded = Environment.ExpandEnvironmentVariables(catMsgFile);
+                                foreach (string dllPart in catExpanded.Split(';'))
+                                {
+                                    string candidate = dllPart.Trim();
+                                    if (String.IsNullOrWhiteSpace(candidate)) continue;
+                                    if (!Regex.IsMatch(candidate, @"^(?i)[a-z]:\\")) continue;
+                                    if (TestIsProtectedWindowsPath(candidate)) continue;
+                                    if (TestIsWhitelisted(candidate)) continue;
+                                    if (TestPathExists(candidate)) continue;
+
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid EventLog Category DLL",
+                                        Data = candidate,
+                                        DisplayKey = sourceName,
+                                        RegPath = "HKLM:\\" + eventLogRoot + "\\" + sourceName,
+                                        ValueName = "CategoryMessageFile",
+                                        Type = "ReviewOnly",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "High",
+                                        Details = "Event log source '" + sourceName + "' references a missing category message DLL: " + candidate + ". CategoryMessageFile can contain several DLLs separated by semicolons; edit the value manually to remove only the missing entry."
+                                    });
+                                }
+                            }
+
+                            string paramFile = GetValueString(sourceKey, "ParameterMessageFile", true);
+                            if (!String.IsNullOrEmpty(paramFile))
+                            {
+                                string paramExpanded = Environment.ExpandEnvironmentVariables(paramFile);
+                                foreach (string dllPart in paramExpanded.Split(';'))
+                                {
+                                    string candidate = dllPart.Trim();
+                                    if (String.IsNullOrWhiteSpace(candidate)) continue;
+                                    if (!Regex.IsMatch(candidate, @"^(?i)[a-z]:\\")) continue;
+                                    if (TestIsProtectedWindowsPath(candidate)) continue;
+                                    if (TestIsWhitelisted(candidate)) continue;
+                                    if (TestPathExists(candidate)) continue;
+
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid EventLog Parameter DLL",
+                                        Data = candidate,
+                                        DisplayKey = sourceName,
+                                        RegPath = "HKLM:\\" + eventLogRoot + "\\" + sourceName,
+                                        ValueName = "ParameterMessageFile",
+                                        Type = "ReviewOnly",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "High",
+                                        Details = "Event log source '" + sourceName + "' references a missing parameter message DLL: " + candidate + ". ParameterMessageFile can contain several DLLs separated by semicolons; edit the value manually to remove only the missing entry."
+                                    });
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (sourceKey != null) sourceKey.Close();
+                        }
+                    }
+                }
+                finally
+                {
+                    root.Close();
+                }
+            }
+        }
+
+        // 28. ORPHANED APPIDs
+        private void ScanOrphanedAppIDs()
+        {
+            SetStatus("Scanning Orphaned AppIDs...");
+            List<RegistryTarget> appIdTargets = new List<RegistryTarget>();
+            AddWmtPhysicalClassStoreTargets(appIdTargets, "AppID", "AppID");
+            foreach (RegistryTarget target in appIdTargets)
+            {
+                RegistryKey appIdRoot = null;
+                try
+                {
+                    appIdRoot = target.OpenSubKey();
+                    string viewLabel = target.Label;
+                    if (appIdRoot != null)
+                    {
+                        string[] names = appIdRoot.GetSubKeyNames();
+                        int total = PathExistsTotal(names.Length);
+                        int i = 0;
+                        foreach (string appIdName in names)
+                        {
+                            i++;
+                            Tick("Scanning AppID (" + viewLabel + "): " + appIdName, i, total);
+                            RegistryKey appIdKey = null;
+                            try
+                            {
+                                appIdKey = appIdRoot.OpenSubKey(appIdName, false);
+                                if (appIdKey == null) continue;
+
+                                bool dcomSkip = false;
+                                foreach (string dcomValName in new string[] { "RunAs", "LocalService", "RemoteServerName", "ServiceParameters" })
+                                {
+                                    if (appIdKey.GetValue(dcomValName, null) != null)
+                                    {
+                                        dcomSkip = true;
+                                        break;
+                                    }
+                                }
+                                if (dcomSkip) continue;
+
+                                if (Regex.IsMatch(appIdName, @"(?i)\.(exe|dll|ocx|sys|scr)$"))
+                                {
+                                    string binaryName = appIdName;
+                                    bool binaryFound = false;
+
+                                    string sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                                    string sysX86 = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
+                                    string winRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                                    foreach (string dir in new string[] { sysRoot, sysX86, winRoot })
+                                    {
+                                        if (!String.IsNullOrEmpty(dir) && !binaryFound)
+                                        {
+                                            try
+                                            {
+                                                if (CategoriesFFileExistsLeaf(SafeCombinePath(dir, binaryName))) binaryFound = true;
+                                            }
+                                            catch (ScanCanceledException) { throw; }
+                                            catch (Exception) { }
+                                        }
+                                    }
+
+                                    if (!binaryFound)
+                                    {
+                                        string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                                        string pf32 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                                        foreach (string pfDir in new string[] { pf64, pf32 })
+                                        {
+                                            if (!String.IsNullOrEmpty(pfDir) && !binaryFound)
+                                            {
+                                                try
+                                                {
+                                                    string directPath = SafeCombinePath(pfDir, binaryName);
+                                                    if (CategoriesFFileExistsLeaf(directPath)) binaryFound = true;
+                                                }
+                                                catch (ScanCanceledException) { throw; }
+                                                catch (Exception) { }
+                                            }
+                                        }
+                                    }
+
+                                    if (!binaryFound)
+                                    {
+                                        if (appIdKey.GetValue("DllSurrogate", null) != null) continue;
+                                    }
+
+                                    if (!binaryFound)
+                                    {
+                                        if (appIdKey.GetValueNames().Length > 0 || appIdKey.GetSubKeyNames().Length > 0) continue;
+                                    }
+
+                                    if (!binaryFound)
+                                    {
+                                        try
+                                        {
+                                            if (Environment.GetEnvironmentVariable("PATH") != null)
+                                            {
+                                                if (CategoriesFApplicationCommandExists(binaryName)) binaryFound = true;
+                                            }
+                                        }
+                                        catch (ScanCanceledException) { throw; }
+                                        catch (Exception) { }
+                                    }
+
+                                    if (!binaryFound)
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Orphaned AppID",
+                                            Data = appIdName,
+                                            DisplayKey = appIdName + " (" + viewLabel + ")",
+                                            RegPath = target.RegPathPrefix + "\\" + appIdName,
+                                            ValueName = null,
+                                            Type = "Key",
+                                            SafeToFix = false,
+                                            Risk = "Review",
+                                            Confidence = "Low",
+                                            Details = "AppID named '" + appIdName + "' but the binary was not found in system directories, Program Files, or system PATH. The file may have been uninstalled."
+                                        });
+                                    }
+                                    continue;
+                                }
+
+                                string clsidRef = ConvertToWmtClsid(appIdName);
+                                if (!String.IsNullOrEmpty(clsidRef))
+                                {
+                                    string[] subNames = appIdKey.GetSubKeyNames();
+                                    string[] valNames = appIdKey.GetValueNames();
+                                    bool hasContent = (subNames.Length > 0) || (valNames.Length > 0);
+                                    if (!hasContent)
+                                    {
+                                        if (!TestWmtClsidExists(clsidRef))
+                                        {
+                                            AddFinding(new RegistryFinding {
+                                                Problem = "Orphaned AppID",
+                                                Data = clsidRef,
+                                                DisplayKey = appIdName + " (" + viewLabel + ")",
+                                                RegPath = target.RegPathPrefix + "\\" + appIdName,
+                                                ValueName = null,
+                                                Type = "Key",
+                                                SafeToFix = false,
+                                                Risk = "Review",
+                                                Confidence = "Medium",
+                                                Details = "Empty GUID-named AppID " + clsidRef + " has no subkeys, no values, and no corresponding CLSID key in the registry."
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (appIdKey != null) appIdKey.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (appIdRoot != null) appIdRoot.Close();
+                }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private static string CategoriesGJoinPath(string parent, string child)
+        {
+            parent = parent ?? String.Empty;
+            child = child ?? String.Empty;
+            bool parentHasTrailing = parent.EndsWith("\\", StringComparison.Ordinal);
+            bool childHasLeading = child.StartsWith("\\", StringComparison.Ordinal);
+            if (parentHasTrailing && childHasLeading)
+            {
+                return parent + child.Substring(1);
+            }
+            if (parentHasTrailing || childHasLeading)
+            {
+                return parent + child;
+            }
+            return parent + "\\" + child;
+        }
+
+        private bool WindowPlacementAddFinding(string exePath, string regPath, string valueName, string details)
+        {
+            if (!TestIsProtectedWindowsPath(exePath) && !TestPathExists(exePath))
+            {
+                // PowerShell [string] parameters convert $null to an empty string.
+                if (valueName == null) valueName = String.Empty;
+                string fixType = valueName == null ? "Key" : "Value";
+                AddFinding(new RegistryFinding {
+                    Problem = "Invalid Window Placement",
+                    Data = "Executable no longer exists: " + exePath,
+                    DisplayKey = exePath,
+                    RegPath = regPath,
+                    ValueName = valueName,
+                    Type = fixType,
+                    SafeToFix = false,
+                    Risk = "Review",
+                    Confidence = "Medium",
+                    Details = details
+                });
+                return true;
+            }
+            return false;
+        }
+
+        private void ScanSoundSchemes()
+        {
+            SetStatus("Scanning Sound Scheme References...");
+            string appEventsRoot = "AppEvents\\EventLabels";
+            string schemesRoot = "AppEvents\\Schemes\\Apps";
+
+            RegistryKey labelRoot = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, appEventsRoot, false);
+            RegistryKey appsRoot = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, schemesRoot, false);
+            if (appsRoot != null)
+            {
+                string[] appNames = appsRoot.GetSubKeyNames();
+                int total = Math.Max(appNames.Length, 1);
+                int i = 0;
+                foreach (string appName in appNames)
+                {
+                    i++;
+                    Tick("Scanning Sound Scheme: " + appName, i, total);
+                    RegistryKey appKey = null;
+                    try
+                    {
+                        appKey = appsRoot.OpenSubKey(appName, false);
+                        if (appKey == null) continue;
+
+                        string[] eventNames = appKey.GetSubKeyNames();
+                        foreach (string eventName in eventNames)
+                        {
+                            RegistryKey eventKey = null;
+                            try
+                            {
+                                eventKey = appKey.OpenSubKey(eventName, false);
+                                if (eventKey == null) continue;
+
+                                string wavFile = GetValueString(eventKey, null);
+                                if (String.IsNullOrWhiteSpace(wavFile)) continue;
+
+                                string expanded = Environment.ExpandEnvironmentVariables(wavFile);
+                                expanded = expanded.Trim();
+
+                                if (Regex.IsMatch(expanded, @"^(?i)\(%SystemRoot%\\Media\\)", RegexOptions.IgnoreCase) ||
+                                    expanded.Length == 0 ||
+                                    !Regex.IsMatch(expanded, @"^(?i)[a-z]:\\", RegexOptions.IgnoreCase))
+                                {
+                                    if (Regex.IsMatch(expanded, @"^(?i)\(%(?<var>.+)%\\(?<rest>.+)$", RegexOptions.IgnoreCase))
+                                    {
+                                        expanded = Environment.ExpandEnvironmentVariables(expanded);
+                                    }
+                                }
+
+                                if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\.*\.wav$", RegexOptions.IgnoreCase) &&
+                                    !TestIsProtectedWindowsPath(expanded) &&
+                                    !TestPathExists(expanded))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Missing Sound File",
+                                        Data = expanded,
+                                        DisplayKey = appName + "\\" + eventName,
+                                        RegPath = "HKCU:\\" + schemesRoot + "\\" + appName + "\\" + eventName,
+                                        ValueName = "(Default)",
+                                        Type = "Value",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "High",
+                                        Details = "Sound event references a missing .wav file: " + expanded + ". Review before removing the value because custom sounds may be stored on temporarily unavailable media."
+                                    });
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (eventKey != null) eventKey.Close();
+                            }
+                        }
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                    finally
+                    {
+                        if (appKey != null) appKey.Close();
+                    }
+                }
+                appsRoot.Close();
+            }
+            if (labelRoot != null) labelRoot.Close();
+        }
+
+        private void ScanMicPermissions()
+        {
+            SetStatus("Scanning Microphone Privacy Permissions...");
+
+            // Part A: NonPackaged entries (HKCU) referencing missing executables
+            string micNonPackedRoot = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged";
+            RegistryKey micHKCU = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, micNonPackedRoot, false);
+            if (micHKCU != null)
+            {
+                string[] entries = micHKCU.GetSubKeyNames();
+                int total = Math.Max(entries.Length, 1);
+                int i = 0;
+                foreach (string entry in entries)
+                {
+                    i++;
+                    Tick("Scanning Mic Permission: " + entry, i, total);
+                    RegistryKey entryKey = null;
+                    try
+                    {
+                        entryKey = micHKCU.OpenSubKey(entry, false);
+                        if (entryKey == null) continue;
+
+                        string expandedEntry = Environment.ExpandEnvironmentVariables(entry);
+                        expandedEntry = expandedEntry.Trim();
+
+                        if (Regex.IsMatch(expandedEntry, @"^(?i)[a-z]:\\", RegexOptions.IgnoreCase))
+                        {
+                            if (!TestIsProtectedWindowsPath(expandedEntry) && !TestPathExists(expandedEntry))
+                            {
+                                if (Regex.IsMatch(expandedEntry, @"\.(?:exe|msi|bat|cmd|ps1|com)$", RegexOptions.IgnoreCase))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid Mic Permission Package",
+                                        Data = "NonPackaged app path does not exist: " + expandedEntry,
+                                        DisplayKey = entry,
+                                        RegPath = "HKCU:\\" + micNonPackedRoot + "\\" + entry,
+                                        ValueName = null,
+                                        Type = "Key",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "CapabilityAccessManager references a non-packaged app '" + expandedEntry + "' for microphone permission, but the executable does not exist. Review before deleting because the app may be installed on temporarily unavailable media and the key contains the user's consent state."
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                    finally
+                    {
+                        if (entryKey != null) entryKey.Close();
+                    }
+                }
+                micHKCU.Close();
+            }
+
+            // Part B: Packaged entries (HKLM) referencing uninstalled AppX packages
+            string micPackedRoot = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\Packaged";
+            RegistryKey micHKLM = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, micPackedRoot, false);
+            if (micHKLM != null)
+            {
+                string[] entries = micHKLM.GetSubKeyNames();
+                AppxPackageFamilyInventory micPackageInventory = GetAppxPackageFamilyInventory();
+                int total = Math.Max(entries.Length, 1);
+                int i = 0;
+                foreach (string entry in entries)
+                {
+                    i++;
+                    Tick("Scanning Mic Package Permission: " + entry, i, total);
+
+                    if (TestWmtAppxPackageFamilyMissing(entry, micPackageInventory.Families, micPackageInventory.MachineWide))
+                    {
+                        AddFinding(new RegistryFinding {
+                            Problem = "Invalid Mic Permission Package",
+                            Data = "Packaged app no longer installed: " + entry,
+                            DisplayKey = entry,
+                            RegPath = "HKLM:\\" + micPackedRoot + "\\" + entry,
+                            ValueName = null,
+                            Type = "Key",
+                            SafeToFix = false,
+                            Risk = "Review",
+                            Confidence = "Medium",
+                            Details = "CapabilityAccessManager holds a microphone permission entry for package family '" + entry + "', but the machine-wide AppX package inventory does not contain it for any user. Review before deleting because the inventory can lag package registration and the key contains the user's consent state."
+                        });
+                    }
+                }
+                micHKLM.Close();
+            }
+        }
+
+        private void ScanWindowPlacements()
+        {
+            SetStatus("Scanning Window Placement Entries...");
+
+            HashSet<string> wpSkipVendors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] skipVendors = new string[] { "Microsoft", "Classes", "Policies", "OEM", "RegisteredApplications", "Google" };
+            foreach (string skip in skipVendors)
+            {
+                wpSkipVendors.Add(skip);
+            }
+
+            // Part A: HKCU\Software scan
+            RegistryKey wpRoot = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, "Software", false);
+            if (wpRoot != null)
+            {
+                string[] topKeys = wpRoot.GetSubKeyNames();
+                int total = Math.Max(topKeys.Length, 1);
+                int i = 0;
+                foreach (string topKey in topKeys)
+                {
+                    i++;
+                    Tick("Scanning Window Placement: " + topKey, i, total);
+                    try
+                    {
+                        RegistryKey swKey = wpRoot.OpenSubKey(topKey, false);
+                        if (swKey == null) continue;
+
+                        object wpValue = swKey.GetValue("WindowPlacement");
+                        if (wpValue != null && wpValue is byte[] && ((byte[])wpValue).Length >= 8)
+                        {
+                            if (Regex.IsMatch(topKey, @"^(?i)[a-z]:\\.*\.(?:exe|msi|bat|cmd|com)$", RegexOptions.IgnoreCase))
+                            {
+                                WindowPlacementAddFinding(topKey, "HKCU:\\Software\\" + topKey, "WindowPlacement", "WindowPlacement entry at HKCU\\Software\\" + topKey + " references '" + topKey + "' which no longer exists. Windows will recreate placement data when the app is launched again.");
+                            }
+                        }
+
+                        if (wpSkipVendors.Contains(topKey)) { swKey.Close(); continue; }
+
+                        string[] subKeys = swKey.GetSubKeyNames();
+                        List<string> exeSubKeys = new List<string>();
+                        foreach (string subKey in subKeys)
+                        {
+                            if (Regex.IsMatch(subKey, @"^(?i)[a-z]:\\.*\.(?:exe|msi|bat|cmd|com)$", RegexOptions.IgnoreCase))
+                            {
+                                exeSubKeys.Add(subKey);
+                            }
+                        }
+                        foreach (string subKey in exeSubKeys)
+                        {
+                            try
+                            {
+                                RegistryKey targetKey = swKey.OpenSubKey(subKey, false);
+                                if (targetKey == null) continue;
+
+                                object wpVal = targetKey.GetValue("WindowPlacement");
+                                if (wpVal != null && wpVal is byte[] && ((byte[])wpVal).Length >= 8)
+                                {
+                                    WindowPlacementAddFinding(subKey, "HKCU:\\Software\\" + topKey + "\\" + subKey, "WindowPlacement", "WindowPlacement entry under HKCU\\Software\\" + topKey + "\\" + subKey + " references '" + subKey + "' which no longer exists. Windows will recreate placement data when the app is launched again.");
+                                }
+
+                                string appIdVal = GetValueString(targetKey, "AppID");
+                                if (!String.IsNullOrWhiteSpace(appIdVal) && Regex.IsMatch(appIdVal, @"^(?i)[a-z]:\\.*\.(?:exe|msi|bat|cmd|com)$", RegexOptions.IgnoreCase))
+                                {
+                                    WindowPlacementAddFinding(appIdVal, "HKCU:\\Software\\" + topKey + "\\" + subKey, "AppID", "AppID value under HKCU\\Software\\" + topKey + "\\" + subKey + " references '" + appIdVal + "' which no longer exists.");
+                                }
+
+                                targetKey.Close();
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                        }
+
+                        swKey.Close();
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                }
+                wpRoot.Close();
+            }
+
+            // Part B: Explorer\WindowPos
+            string wpPosRoot = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\WindowPos";
+            RegistryKey wpPosKey = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, wpPosRoot, false);
+            if (wpPosKey != null)
+            {
+                string[] posEntries = wpPosKey.GetSubKeyNames();
+                int total = Math.Max(posEntries.Length, 1);
+                int i = 0;
+                foreach (string posEntry in posEntries)
+                {
+                    i++;
+                    Tick("Scanning WindowPos: " + posEntry, i, total);
+                    try
+                    {
+                        RegistryKey peKey = wpPosKey.OpenSubKey(posEntry, false);
+                        if (peKey == null) continue;
+
+                        if (Regex.IsMatch(posEntry, @"^(?i)[a-z]:\\.*\.(?:exe|msi|bat|cmd|com)$", RegexOptions.IgnoreCase))
+                        {
+                            WindowPlacementAddFinding(posEntry, "HKCU:\\" + wpPosRoot + "\\" + posEntry, null, "WindowPos entry '" + posEntry + "' references a missing executable.");
+                        }
+
+                        string[] valueNames = new string[] { "Application", "Command" };
+                        foreach (string valName in valueNames)
+                        {
+                            string appVal = GetValueString(peKey, valName);
+                            if (!String.IsNullOrWhiteSpace(appVal) && Regex.IsMatch(appVal, @"^(?i)[a-z]:\\.*\.(?:exe|msi|bat|cmd|com)$", RegexOptions.IgnoreCase))
+                            {
+                                WindowPlacementAddFinding(appVal, "HKCU:\\" + wpPosRoot + "\\" + posEntry, valName, "WindowPos '" + posEntry + "' " + valName + " value references '" + appVal + "' which no longer exists.");
+                            }
+                        }
+
+                        peKey.Close();
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                }
+                wpPosKey.Close();
+            }
+        }
+
+        private void ScanPrintMonitors()
+        {
+            SetStatus("Scanning Print Monitors & Processors...");
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+
+            // Part A: Print Monitors
+            string monRoot = "SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors";
+            RegistryKey monKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, monRoot, false);
+            if (monKey != null)
+            {
+                string[] monitors = monKey.GetSubKeyNames();
+                int total = Math.Max(monitors.Length, 1);
+                int i = 0;
+                foreach (string mon in monitors)
+                {
+                    i++;
+                    Tick("Scanning Print Monitor: " + mon, i, total);
+                    try
+                    {
+                        RegistryKey mk = monKey.OpenSubKey(mon, false);
+                        if (mk == null) continue;
+
+                        string driver = GetValueString(mk, "Driver");
+                        if (!String.IsNullOrWhiteSpace(driver))
+                        {
+                            string dllPath = driver;
+                            if (!Regex.IsMatch(driver, @"^(?i)[a-z]:\\", RegexOptions.IgnoreCase))
+                            {
+                                if (!Regex.IsMatch(driver, @"\.dll$", RegexOptions.IgnoreCase))
+                                {
+                                    dllPath = driver + ".dll";
+                                }
+                                dllPath = CategoriesGJoinPath(winDir, dllPath);
+                            }
+                            string expanded = Environment.ExpandEnvironmentVariables(dllPath);
+                            if (!TestIsProtectedWindowsPath(expanded) && !TestPathExists(expanded))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Invalid Print Monitor DLL",
+                                    Data = "Driver DLL not found: " + expanded,
+                                    DisplayKey = mon,
+                                    RegPath = "HKLM:\\" + monRoot + "\\" + mon,
+                                    ValueName = "Driver",
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "High",
+                                    Details = "Print monitor '" + mon + "' references driver DLL '" + expanded + "' which does not exist. Stale print monitors can cause print spooler issues. Review before deleting because the driver may be restored by an optional component or driver update."
+                                });
+                            }
+                        }
+                        mk.Close();
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                }
+                monKey.Close();
+            }
+
+            // Part B: Print Processors
+            string procRoot = "SYSTEM\\CurrentControlSet\\Control\\Print\\Print Processors";
+            RegistryKey procKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, procRoot, false);
+            if (procKey != null)
+            {
+                string[] processors = procKey.GetSubKeyNames();
+                int total = Math.Max(processors.Length, 1);
+                int i = 0;
+                foreach (string proc in processors)
+                {
+                    i++;
+                    Tick("Scanning Print Processor: " + proc, i, total);
+                    try
+                    {
+                        RegistryKey pk = procKey.OpenSubKey(proc, false);
+                        if (pk == null) continue;
+
+                        string driver = GetValueString(pk, "Driver");
+                        if (!String.IsNullOrWhiteSpace(driver))
+                        {
+                            string dllPath = driver;
+                            if (!Regex.IsMatch(driver, @"^(?i)[a-z]:\\", RegexOptions.IgnoreCase))
+                            {
+                                if (!Regex.IsMatch(driver, @"\.dll$", RegexOptions.IgnoreCase))
+                                {
+                                    dllPath = driver + ".dll";
+                                }
+                                dllPath = CategoriesGJoinPath(winDir, dllPath);
+                            }
+                            string expanded = Environment.ExpandEnvironmentVariables(dllPath);
+                            if (!TestIsProtectedWindowsPath(expanded) && !TestPathExists(expanded))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Invalid Print Processor DLL",
+                                    Data = "Driver DLL not found: " + expanded,
+                                    DisplayKey = proc,
+                                    RegPath = "HKLM:\\" + procRoot + "\\" + proc,
+                                    ValueName = "Driver",
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "High",
+                                    Details = "Print processor '" + proc + "' references driver DLL '" + expanded + "' which does not exist. Stale print processors can cause print spooler issues. Review before deleting because the driver may be restored by an optional component or driver update."
+                                });
+                            }
+                        }
+                        pk.Close();
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                }
+                procKey.Close();
+            }
+        }
+
+        private void ScanLSAPackages()
+        {
+            SetStatus("Scanning LSA Packages...");
+            string lsaRoot = "SYSTEM\\CurrentControlSet\\Control\\Lsa";
+            RegistryKey lsaKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, lsaRoot, false);
+            if (lsaKey != null)
+            {
+                string[] valueNames = new string[] { "Security Packages", "Authentication Packages" };
+                int total = Math.Max(valueNames.Length, 1);
+                int i = 0;
+                foreach (string valName in valueNames)
+                {
+                    i++;
+                    Tick("Scanning LSA: " + valName, i, total);
+                    try
+                    {
+                        object dllNames = lsaKey.GetValue(valName);
+                        if (dllNames != null)
+                        {
+                            List<string> dllList = new List<string>();
+                            string[] dllArray = dllNames as string[];
+                            if (dllArray != null)
+                            {
+                                dllList.AddRange(dllArray);
+                            }
+                            else if (dllNames is string)
+                            {
+                                dllList.Add((string)dllNames);
+                            }
+                            foreach (string dllName in dllList)
+                            {
+                                if (String.IsNullOrWhiteSpace(dllName)) continue;
+                                string expanded = Environment.ExpandEnvironmentVariables(dllName);
+                                if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\", RegexOptions.IgnoreCase))
+                                {
+                                    if (!TestIsProtectedWindowsPath(expanded) && !TestPathExists(expanded))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid LSA Security Package DLL",
+                                            Data = "DLL not found: " + expanded,
+                                            DisplayKey = dllName,
+                                            RegPath = "HKLM:\\" + lsaRoot,
+                                            ValueName = valName,
+                                            Type = "ReviewOnly",
+                                            SafeToFix = false,
+                                            Risk = "High",
+                                            Confidence = "Medium",
+                                            Details = "LSA '" + valName + "' multi-string value contains '" + dllName + "' which resolves to a non-existent file. This is loaded by LSASS during logon \u2014 do NOT remove this entry yourself unless you know what you are doing. Stale entries from uninstalled security software can delay or break logon."
+                                        });
+                                    }
+                                }
+                                else
+                                {
+                                    string winSystem = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                                    string sysPath = CategoriesGJoinPath(winSystem, expanded);
+                                    bool found = TestPathExists(sysPath);
+                                    if (!found && !Regex.IsMatch(expanded, @"\.", RegexOptions.IgnoreCase))
+                                    {
+                                        string sysPathDotDll = CategoriesGJoinPath(winSystem, expanded + ".dll");
+                                        found = TestPathExists(sysPathDotDll);
+                                        if (found) sysPath = sysPathDotDll;
+                                    }
+                                    if (!found)
+                                    {
+                                        string[] knownPackages = new string[] { "msv1_0", "wdigest", "tspkg", "pku2u", "cloudAP", "Kerberos", "NTLM", "Negotiate", "Schannel", "CoreCtx", "Livessp", "wusa", "NegoExtender", "CredPack", "DPAPI", "AppLocker", "apphelp", "sbsbsrv" };
+                                        string bareName = SafeGetFileNameWithoutExtension(expanded);
+                                        bool isKnownPackage = false;
+                                        foreach (string known in knownPackages)
+                                        {
+                                            if (String.Equals(bareName, known, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                isKnownPackage = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!isKnownPackage)
+                                        {
+                                            AddFinding(new RegistryFinding {
+                                                Problem = "Invalid Authentication Package DLL",
+                                                Data = "DLL not found in System32: " + sysPath,
+                                                DisplayKey = dllName,
+                                                RegPath = "HKLM:\\" + lsaRoot,
+                                                ValueName = valName,
+                                                Type = "ReviewOnly",
+                                                SafeToFix = false,
+                                                Risk = "High",
+                                                Confidence = "Low",
+                                                Details = "LSA '" + valName + "' contains bare DLL name '" + dllName + "' which was not found in System32. If this is from uninstalled security software, it can slow logon. Verify carefully before removing \u2014 this value is loaded by LSASS."
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { }
+                }
+                lsaKey.Close();
+            }
+        }
+
+        private void ScanBamEntries()
+        {
+            SetStatus("Scanning BAM/DAM Activity Entries...");
+
+            string[] svcNames = new string[] { "BAM", "BAM", "DAM", "DAM" };
+            string[] layoutNames = new string[] { "State", "Legacy", "State", "Legacy" };
+            string[] svcRoots = new string[] {
+                "SYSTEM\\CurrentControlSet\\Services\\bam\\State\\UserSettings",
+                "SYSTEM\\CurrentControlSet\\Services\\bam\\UserSettings",
+                "SYSTEM\\CurrentControlSet\\Services\\dam\\State\\UserSettings",
+                "SYSTEM\\CurrentControlSet\\Services\\dam\\UserSettings"
+            };
+
+            for (int r = 0; r < svcRoots.Length; r++)
+            {
+                string svcName = svcNames[r];
+                string layoutName = layoutNames[r];
+                string svcRoot = svcRoots[r];
+
+                RegistryKey rootKey = null;
+                try
+                {
+                    rootKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, svcRoot, false);
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { continue; }
+                if (rootKey == null) continue;
+
+                try
+                {
+                    string[] sids = rootKey.GetSubKeyNames();
+                    int total = Math.Max(sids.Length, 1);
+                    int i = 0;
+
+                    foreach (string sid in sids)
+                    {
+                        i++;
+                        Tick("Scanning " + svcName + " (" + layoutName + ") SID: " + sid.Substring(0, Math.Min(sid.Length, 20)), i, total);
+
+                        RegistryKey sidKey = null;
+                        try
+                        {
+                            sidKey = rootKey.OpenSubKey(sid, false);
+                            if (sidKey == null) continue;
+
+                            string[] valueNames = sidKey.GetValueNames();
+                            foreach (string entryName in valueNames)
+                            {
+                                try
+                                {
+                                    if (String.IsNullOrWhiteSpace(entryName)) continue;
+
+                                    string originalEntryName = entryName;
+                                    string cleanPath = originalEntryName;
+
+                                    if (Regex.IsMatch(cleanPath, @"^\\Device\\", RegexOptions.IgnoreCase))
+                                    {
+                                        string dosPath = ConvertBamNtToDos(cleanPath);
+                                        if (dosPath != null)
+                                        {
+                                            cleanPath = dosPath;
+                                        }
+                                        else
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        Match m = Regex.Match(cleanPath, @"^\\\?\?\\(.+)$", RegexOptions.IgnoreCase);
+                                        if (m.Success)
+                                        {
+                                            cleanPath = m.Groups[1].Value;
+                                        }
+                                    }
+
+                                    string expanded = Environment.ExpandEnvironmentVariables(cleanPath);
+                                    if (!Regex.IsMatch(expanded, @"^(?i)[a-z]:\\.*\.(?:exe|msi|bat|cmd|com)$", RegexOptions.IgnoreCase)) continue;
+                                    if (TestIsProtectedWindowsPath(expanded)) continue;
+                                    if (TestPathExists(expanded)) continue;
+
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Stale BAM/DAM Entry",
+                                        Data = "App no longer exists: " + expanded,
+                                        DisplayKey = svcName + " (" + layoutName + ")\\" + sid + "\\" + originalEntryName,
+                                        RegPath = "HKLM:\\" + svcRoot + "\\" + sid,
+                                        ValueName = originalEntryName,
+                                        Type = "Value",
+                                        SafeToFix = true,
+                                        Risk = "Low",
+                                        Confidence = "High",
+                                        Details = svcName + " activity tracking contains a value for '" + expanded + "', but the executable no longer exists. Cleanup removes only this stale activity value and leaves the SID key and all other BAM/DAM records intact."
+                                    });
+                                }
+                                catch (ScanCanceledException) { throw; }
+                                catch (Exception) { }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (sidKey != null) sidKey.Close();
+                        }
+                    }
+                }
+                finally
+                {
+                    if (rootKey != null) rootKey.Close();
+                }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private static bool CategoriesHWildcardMatch(string fileName, string pattern)
+        {
+            StringBuilder regex = new StringBuilder("^");
+            foreach (char ch in pattern)
+            {
+                if (ch == '*') regex.Append(".*");
+                else if (ch == '?') regex.Append('.');
+                else regex.Append(Regex.Escape(ch.ToString()));
+            }
+            regex.Append("$");
+            return Regex.IsMatch(fileName, regex.ToString(), RegexOptions.IgnoreCase);
+        }
+
+        private bool CategoriesHFindFileInTree(string root, string fileNamePattern, int maxDepth)
+        {
+            if (String.IsNullOrWhiteSpace(root)) return false;
+            if (!Directory.Exists(root)) return false;
+            Queue<KeyValuePair<string, int>> pending = new Queue<KeyValuePair<string, int>>();
+            pending.Enqueue(new KeyValuePair<string, int>(root, 0));
+            while (pending.Count > 0)
+            {
+                if (IsCancelRequested()) throw new ScanCanceledException();
+                KeyValuePair<string, int> current = pending.Dequeue();
+                string dir = current.Key;
+                int depth = current.Value;
+                string[] files = null;
+                try { files = Directory.GetFiles(dir); }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { files = null; }
+                if (files != null)
+                {
+                    foreach (string file in files)
+                    {
+                        string name = null;
+                        try { name = Path.GetFileName(file); }
+                        catch (Exception) { name = null; }
+                        if (name != null && CategoriesHWildcardMatch(name, fileNamePattern)) return true;
+                    }
+                }
+                if (depth < maxDepth)
+                {
+                    string[] subdirs = null;
+                    try { subdirs = Directory.GetDirectories(dir); }
+                    catch (ScanCanceledException) { throw; }
+                    catch (Exception) { subdirs = null; }
+                    if (subdirs != null)
+                    {
+                        foreach (string subdir in subdirs)
+                        {
+                            try
+                            {
+                                FileAttributes attrs = File.GetAttributes(subdir);
+                                if ((attrs & FileAttributes.ReparsePoint) == 0)
+                                {
+                                    pending.Enqueue(new KeyValuePair<string, int>(subdir, depth + 1));
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool CategoriesHApplicationCommandExists(string name)
+        {
+            if (String.IsNullOrWhiteSpace(name)) return false;
+            string pathValue = Environment.GetEnvironmentVariable("PATH");
+            if (pathValue == null) return false;
+
+            List<string> namesToTry = new List<string>();
+            namesToTry.Add(name);
+            if (!Regex.IsMatch(name, @"\.[^\\/]+$"))
+            {
+                string pathExt = Environment.GetEnvironmentVariable("PATHEXT");
+                if (!String.IsNullOrWhiteSpace(pathExt))
+                {
+                    foreach (string ext in pathExt.Split(';'))
+                    {
+                        string trimmedExt = ext.Trim();
+                        if (trimmedExt.Length > 0) namesToTry.Add(name + trimmedExt);
+                    }
+                }
+            }
+
+            bool hasSeparator = name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0;
+            if (hasSeparator)
+            {
+                string direct = Environment.ExpandEnvironmentVariables(name.Trim().Trim('"'));
+                foreach (string candidateName in namesToTry)
+                {
+                    string candidate = candidateName;
+                    if (!Path.IsPathRooted(candidate))
+                    {
+                        try { candidate = SafeCombinePath(Environment.CurrentDirectory, candidate); }
+                        catch { continue; }
+                    }
+                    try
+                    {
+                        if (File.Exists(candidate)) return true;
+                    }
+                    catch (Exception) { }
+                }
+                return false;
+            }
+
+            foreach (string rawDir in pathValue.Split(';'))
+            {
+                string dir = rawDir.Trim().Trim('"');
+                if (dir.Length == 0) continue;
+                dir = Environment.ExpandEnvironmentVariables(dir);
+                foreach (string candidateName in namesToTry)
+                {
+                    string candidate;
+                    try { candidate = SafeCombinePath(dir, candidateName); }
+                    catch { continue; }
+                    try
+                    {
+                        if (File.Exists(candidate)) return true;
+                    }
+                    catch (Exception) { }
+                }
+            }
+            return false;
+        }
+
+        // 35. WINDOWS DEFENDER EXCLUSION PATH VALIDATION
+        private void ScanDefenderExclusions()
+        {
+            SetStatus("Scanning Defender Exclusions...");
+
+            string defRoot = "SOFTWARE\\Microsoft\\Windows Defender\\Exclusions";
+            foreach (string defHive in new string[] { "HKLM", "HKCU" })
+            {
+                RegistryKey defBaseKey;
+                if (defHive == "HKLM")
+                {
+                    defBaseKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, defRoot, false);
+                }
+                else
+                {
+                    defBaseKey = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, defRoot, false);
+                }
+                if (defBaseKey != null)
+                {
+                    try
+                    {
+                        string[] exclusionTypes = defBaseKey.GetSubKeyNames();
+                        int total = PathExistsTotal(exclusionTypes.Length);
+                        int i = 0;
+                        foreach (string exType in exclusionTypes)
+                        {
+                            i++;
+                            Tick("Scanning " + defHive + " Defender Exclusions: " + exType, i, total);
+                            try
+                            {
+                                RegistryKey typeKey = defBaseKey.OpenSubKey(exType, false);
+                                if (typeKey == null) continue;
+                                try
+                                {
+                                    string hivePrefix = defHive == "HKLM" ? "HKLM:" : "HKCU:";
+
+                                    foreach (string valName in typeKey.GetValueNames())
+                                    {
+                                        string expanded = valName;
+                                        if (expanded.Length < 2) continue;
+                                        expanded = Environment.ExpandEnvironmentVariables(expanded);
+
+                                        if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\"))
+                                        {
+                                            if (!TestPathExists(expanded))
+                                            {
+                                                AddFinding(new RegistryFinding {
+                                                    Problem = "Invalid Defender Exclusion",
+                                                    Data = "Excluded path does not exist: " + expanded,
+                                                    DisplayKey = expanded,
+                                                    RegPath = hivePrefix + "\\" + defRoot + "\\" + exType,
+                                                    ValueName = valName,
+                                                    DefenderExclusionType = exType,
+                                                    DefenderExclusionValue = valName,
+                                                    Type = "Value",
+                                                    SafeToFix = false,
+                                                    Risk = "Review",
+                                                    Confidence = "High",
+                                                    Details = "Windows Defender exclusion (" + defHive + ") '" + expanded + "' references a path that no longer exists. Review before deleting because the path may be on temporarily unavailable media and removing the exclusion changes Defender policy."
+                                                });
+                                            }
+                                        }
+                                        else if (String.Equals(exType, "Processes", StringComparison.OrdinalIgnoreCase) &&
+                                                 !Regex.IsMatch(expanded, @"^(?i)\*"))
+                                        {
+                                            string procName = expanded.Trim();
+                                            if (Regex.IsMatch(procName, @"\.(?:exe|com)$", RegexOptions.IgnoreCase))
+                                            {
+                                                bool found = false;
+                                                string[] searchDirs = new string[] {
+                                                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                                                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                                                    Environment.GetEnvironmentVariable("ProgramFiles"),
+                                                    Environment.GetEnvironmentVariable("ProgramFiles(x86)")
+                                                };
+                                                foreach (string searchDir in searchDirs)
+                                                {
+                                                    if (String.IsNullOrEmpty(searchDir)) throw new ArgumentException("Search directory is empty.");
+                                                    string candidate = SafeCombinePath(searchDir, procName);
+                                                    if (TestPathExists(candidate))
+                                                    {
+                                                        found = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!found)
+                                                {
+                                                    string[] userDirs = new string[] {
+                                                        Environment.GetEnvironmentVariable("LOCALAPPDATA"),
+                                                        Environment.GetEnvironmentVariable("APPDATA")
+                                                    };
+                                                    foreach (string searchDir in userDirs)
+                                                    {
+                                                        if (!String.IsNullOrWhiteSpace(searchDir) && TestPathExists(searchDir))
+                                                        {
+                                                            try
+                                                            {
+                                                                if (CategoriesHFindFileInTree(searchDir, procName, 3))
+                                                                {
+                                                                    found = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            catch (ScanCanceledException) { throw; }
+                                                            catch (Exception) { }
+                                                        }
+                                                    }
+                                                }
+                                                if (!found)
+                                                {
+                                                    try
+                                                    {
+                                                        if (CategoriesHApplicationCommandExists(procName)) found = true;
+                                                    }
+                                                    catch (ScanCanceledException) { throw; }
+                                                    catch (Exception) { }
+                                                }
+                                                if (!found)
+                                                {
+                                                    AddFinding(new RegistryFinding {
+                                                        Problem = "Invalid Defender Exclusion",
+                                                        Data = "Excluded process not found: " + procName,
+                                                        DisplayKey = procName,
+                                                        RegPath = hivePrefix + "\\" + defRoot + "\\" + exType,
+                                                        ValueName = valName,
+                                                        DefenderExclusionType = exType,
+                                                        DefenderExclusionValue = valName,
+                                                        Type = "Value",
+                                                        SafeToFix = false,
+                                                        Risk = "Review",
+                                                        Confidence = "Medium",
+                                                        Details = "Windows Defender process exclusion (" + defHive + ") '" + procName + "' was not found on the system. Review before deleting because the process may be installed outside the searched folders and removing the exclusion changes Defender policy."
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    foreach (string exName in typeKey.GetSubKeyNames())
+                                    {
+                                        try
+                                        {
+                                            RegistryKey exSubKey = typeKey.OpenSubKey(exName, false);
+                                            if (exSubKey == null) continue;
+                                            string val = GetValueString(exSubKey, "");
+                                            if (!String.IsNullOrWhiteSpace(val))
+                                            {
+                                                string expanded = Environment.ExpandEnvironmentVariables(val);
+                                                if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\") && !TestPathExists(expanded))
+                                                {
+                                                    AddFinding(new RegistryFinding {
+                                                        Problem = "Invalid Defender Exclusion",
+                                                        Data = "Excluded path does not exist: " + expanded,
+                                                        DisplayKey = exName,
+                                                        RegPath = hivePrefix + "\\" + defRoot + "\\" + exType + "\\" + exName,
+                                                        ValueName = "",
+                                                        DefenderExclusionType = exType,
+                                                        DefenderExclusionValue = val,
+                                                        Type = "Value",
+                                                        SafeToFix = false,
+                                                        Risk = "Review",
+                                                        Confidence = "High",
+                                                        Details = "Windows Defender exclusion (" + defHive + ") '" + expanded + "' references a path that no longer exists. Review before deleting because the path may be on temporarily unavailable media and removing the exclusion changes Defender policy."
+                                                    });
+                                                }
+                                            }
+                                            exSubKey.Close();
+                                        }
+                                        catch (ScanCanceledException) { throw; }
+                                        catch (Exception) { }
+                                    }
+                                }
+                                finally
+                                {
+                                    typeKey.Close();
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                        }
+                    }
+                    finally
+                    {
+                        defBaseKey.Close();
+                    }
+                }
+            }
+        }
+
+        // 36. INVALID IME / KEYBOARD LAYOUT DLLs
+        private void ScanKeyboardLayouts()
+        {
+            SetStatus("Scanning Keyboard Layout DLLs...");
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+
+            string kbRoot = "SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts";
+            RegistryKey kbKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, kbRoot, false);
+            if (kbKey != null)
+            {
+                try
+                {
+                    string[] layouts = kbKey.GetSubKeyNames();
+                    int total = PathExistsTotal(layouts.Length);
+                    int i = 0;
+                    foreach (string layout in layouts)
+                    {
+                        i++;
+                        Tick("Scanning Keyboard Layout: " + layout, i, total);
+                        RegistryKey lk = null;
+                        try
+                        {
+                            lk = kbKey.OpenSubKey(layout, false);
+                            if (lk == null) continue;
+
+                            foreach (string dllValue in new string[] { "Layout File", "Layout DLL", "IME File" })
+                            {
+                                string dllName = GetValueString(lk, dllValue);
+                                if (String.IsNullOrWhiteSpace(dllName)) continue;
+
+                                string dllPath = dllName;
+                                if (!Regex.IsMatch(dllName, @"^(?i)[a-z]:\\"))
+                                {
+                                    dllPath = SafeCombinePath(winDir, dllName);
+                                    if (!Regex.IsMatch(dllName, @"\."))
+                                    {
+                                        string dllPathDll = SafeCombinePath(winDir, dllName + ".dll");
+                                        if (TestPathExists(dllPathDll) && !TestPathExists(dllPath))
+                                        {
+                                            dllPath = dllPathDll;
+                                        }
+                                    }
+                                }
+                                string expanded = Environment.ExpandEnvironmentVariables(dllPath);
+                                if (!TestIsProtectedWindowsPath(expanded) && !TestPathExists(expanded))
+                                {
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Invalid Keyboard Layout DLL",
+                                        Data = "DLL not found: " + expanded,
+                                        DisplayKey = layout + " (" + dllValue + ")",
+                                        RegPath = "HKLM:\\" + kbRoot + "\\" + layout,
+                                        ValueName = dllValue,
+                                        Type = "Value",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "High",
+                                        Details = "Keyboard layout '" + layout + "' references " + dllValue + " '" + expanded + "' which does not exist. This can cause issues with input language switching. Review before deleting because optional language features can restore the DLL."
+                                    });
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (lk != null) lk.Close();
+                        }
+                    }
+                }
+                finally
+                {
+                    kbKey.Close();
+                }
+            }
+        }
+
+        // 37. INVALID APPLICATION RECOVERY / RESTART ENTRIES
+        private void ScanAppRecovery()
+        {
+            SetStatus("Scanning App Recovery/Restart Entries...");
+
+            string arRoot = "Software\\Microsoft\\Windows NT\\CurrentVersion";
+            foreach (string arType in new string[] { "ApplicationRecovery", "ApplicationRestart" })
+            {
+                RegistryKey arKey = OpenSubKeySafe(RegistryHive.CurrentUser, RegistryView.Default, arRoot + "\\" + arType, false);
+                if (arKey != null)
+                {
+                    try
+                    {
+                        string[] entries = arKey.GetSubKeyNames();
+                        int total = PathExistsTotal(entries.Length);
+                        int i = 0;
+                        foreach (string entry in entries)
+                        {
+                            i++;
+                            Tick("Scanning App " + arType + " : " + entry, i, total);
+                            RegistryKey ek = null;
+                            try
+                            {
+                                ek = arKey.OpenSubKey(entry, false);
+                                if (ek == null) continue;
+
+                                string exeVal = GetValueString(ek, "ApplicationRecoveryExe");
+                                if (String.IsNullOrWhiteSpace(exeVal))
+                                {
+                                    exeVal = GetValueString(ek, "ApplicationRestartCmd");
+                                }
+                                string cmdVal = GetValueString(ek, "Command");
+
+                                foreach (string exePath in new string[] { exeVal, cmdVal })
+                                {
+                                    if (String.IsNullOrWhiteSpace(exePath)) continue;
+                                    string cleanExe = exePath.Trim('"').Trim();
+                                    Match exeMatch = Regex.Match(cleanExe, @"^(?i)([a-z]:\\[^\s""]+\.(?:exe|msi|bat|cmd|com))");
+                                    if (exeMatch.Success)
+                                    {
+                                        cleanExe = exeMatch.Groups[1].Value;
+                                    }
+                                    else if (!Regex.IsMatch(cleanExe, @"^(?i)[a-z]:\\"))
+                                    {
+                                        continue;
+                                    }
+
+                                    string expanded = Environment.ExpandEnvironmentVariables(cleanExe);
+                                    if (!TestIsProtectedWindowsPath(expanded) && !TestPathExists(expanded))
+                                    {
+                                        AddFinding(new RegistryFinding {
+                                            Problem = "Invalid App Recovery Entry",
+                                            Data = "Executable no longer exists: " + expanded,
+                                            DisplayKey = entry,
+                                            RegPath = "HKCU:\\" + arRoot + "\\" + arType + "\\" + entry,
+                                            ValueName = null,
+                                            Type = "Key",
+                                            SafeToFix = false,
+                                            Risk = "Review",
+                                            Confidence = "Medium",
+                                            Details = "Application " + arType + " entry '" + entry + "' references '" + expanded + "' which no longer exists. Windows uses this to restart/recover apps after crashes. Review before deleting because the key can hold other recovery values and the executable may be on temporarily unavailable media."
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (ek != null) ek.Close();
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        arKey.Close();
+                    }
+                }
+            }
+        }
+
+        // 38. BROKEN AUTOPLAY / AUTORUN HANDLERS
+        private void ScanAutoplayHandlers()
+        {
+            SetStatus("Scanning Autoplay Handlers...");
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+
+            string apRoot = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\AutoplayHandlers\\Handlers";
+            RegistryKey apKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, apRoot, false);
+            if (apKey != null)
+            {
+                try
+                {
+                    string[] handlers = apKey.GetSubKeyNames();
+                    int total = PathExistsTotal(handlers.Length);
+                    int i = 0;
+                    foreach (string handler in handlers)
+                    {
+                        i++;
+                        Tick("Scanning Autoplay Handler: " + handler, i, total);
+                        RegistryKey hk = null;
+                        try
+                        {
+                            hk = apKey.OpenSubKey(handler, false);
+                            if (hk == null) continue;
+
+                            bool missingExecutable = false;
+                            bool missingIcon = false;
+                            string iconPath = null;
+
+                            string exePath = GetValueString(hk, "ProviderExePath");
+                            if (!String.IsNullOrWhiteSpace(exePath))
+                            {
+                                string providerPath = GetServiceImageExecutablePath(exePath);
+                                if (!String.IsNullOrEmpty(providerPath) &&
+                                    Regex.IsMatch(providerPath, @"^(?i)[a-z]:\\") &&
+                                    !TestIsProtectedWindowsPath(providerPath) &&
+                                    !TestPathExists(providerPath))
+                                {
+                                    missingExecutable = true;
+                                }
+                            }
+
+                            if (!missingExecutable)
+                            {
+                                string progId = GetValueString(hk, "ProgId");
+                                if (!String.IsNullOrWhiteSpace(progId))
+                                {
+                                    RegistryKey clsidKey = null;
+                                    try
+                                    {
+                                        clsidKey = OpenSubKeySafe(RegistryHive.ClassesRoot, RegistryView.Default, progId + "\\CLSID", false);
+                                        if (clsidKey == null)
+                                        {
+                                            string clsidVal = GetValueString(hk, "CLSID");
+                                            if (!String.IsNullOrWhiteSpace(clsidVal))
+                                            {
+                                                clsidKey = OpenSubKeySafe(RegistryHive.ClassesRoot, RegistryView.Default, "CLSID\\" + clsidVal, false);
+                                            }
+                                        }
+                                        if (clsidKey != null)
+                                        {
+                                            foreach (string svrKey in new string[] { "InprocServer32", "LocalServer32" })
+                                            {
+                                                RegistryKey svr = null;
+                                                try
+                                                {
+                                                    svr = clsidKey.OpenSubKey(svrKey, false);
+                                                    if (svr != null)
+                                                    {
+                                                        string bin = GetValueString(svr, "");
+                                                        if (!String.IsNullOrWhiteSpace(bin))
+                                                        {
+                                                            string binClean = bin.Trim('"').Trim();
+                                                            string binPath = GetServiceImageExecutablePath(bin);
+                                                            if (!String.IsNullOrWhiteSpace(binPath))
+                                                            {
+                                                                if (!TestIsProtectedWindowsPath(binPath) && !TestPathExists(binPath))
+                                                                {
+                                                                    missingExecutable = true;
+                                                                }
+                                                            }
+                                                            else if (binClean.Length >= 4 &&
+                                                                     !Regex.IsMatch(binClean, @"[\\/:]") &&
+                                                                     !Regex.IsMatch(binClean, @"\s"))
+                                                            {
+                                                                string sysPath = SafeCombinePath(winDir, binClean);
+                                                                if (!Regex.IsMatch(binClean, @"\.")) sysPath = sysPath + ".dll";
+                                                                sysPath = Environment.ExpandEnvironmentVariables(sysPath);
+                                                                if (!TestIsProtectedWindowsPath(sysPath) && !TestPathExists(sysPath))
+                                                                {
+                                                                    missingExecutable = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                finally
+                                                {
+                                                    if (svr != null) svr.Close();
+                                                }
+                                                if (missingExecutable) break;
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (clsidKey != null) clsidKey.Close();
+                                    }
+                                }
+                            }
+
+                            if (!missingExecutable)
+                            {
+                                string iconVal = GetValueString(hk, "DefaultIcon");
+                                if (!String.IsNullOrWhiteSpace(iconVal))
+                                {
+                                    iconPath = iconVal.Split(',')[0].Trim('"').Trim();
+                                    if (Regex.IsMatch(iconPath, @"^(?i)[a-z]:\\"))
+                                    {
+                                        if (!TestIsProtectedWindowsPath(iconPath) && !TestPathExists(iconPath))
+                                        {
+                                            missingIcon = true;
+                                        }
+                                    }
+                                    else if (iconPath.Length >= 4 && !Regex.IsMatch(iconPath, @"[\\/:]"))
+                                    {
+                                        string iconSysPath = SafeCombinePath(winDir, iconPath);
+                                        if (!Regex.IsMatch(iconPath, @"\.")) iconSysPath = iconSysPath + ".dll";
+                                        if (!TestIsProtectedWindowsPath(iconSysPath) && !TestPathExists(iconSysPath))
+                                        {
+                                            missingIcon = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (missingExecutable)
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Broken Autoplay Handler",
+                                    Data = "Handler references missing files",
+                                    DisplayKey = handler,
+                                    RegPath = "HKLM:\\" + apRoot + "\\" + handler,
+                                    ValueName = null,
+                                    Type = "Key",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "Medium",
+                                    Details = "Autoplay handler '" + handler + "' references executables or DLLs that do not exist. Review before deleting because another registration path or temporarily unavailable media may still make the handler usable."
+                                });
+                            }
+                            else if (missingIcon)
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Missing Autoplay Handler Icon",
+                                    Data = "DefaultIcon path does not exist: " + iconPath,
+                                    DisplayKey = handler,
+                                    RegPath = "HKLM:\\" + apRoot + "\\" + handler,
+                                    ValueName = "DefaultIcon",
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Low",
+                                    Confidence = "High",
+                                    Details = "Autoplay handler '" + handler + "' points its DefaultIcon value at '" + iconPath + "', which no longer exists. The handler can still run; only its icon registration is stale. Removing the value makes Windows fall back to a generic icon."
+                                });
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (hk != null) hk.Close();
+                        }
+                    }
+                }
+                finally
+                {
+                    apKey.Close();
+                }
+            }
+        }
+
+        // 39. PENDING FILE RENAME OPERATIONS (INVALID DRIVES)
+        private sealed class CategoriesHPendingRemovedPair
+        {
+            public string Source { get; set; }
+            public string Destination { get; set; }
+            public string[] Drives { get; set; }
+        }
+
+        private const string CategoriesHPendingSessionManagerSubKey = "SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+        private const uint CategoriesHPendingRegMultiSz = 7;
+        private const int CategoriesHPendingErrorSuccess = 0;
+        private const int CategoriesHPendingErrorFileNotFound = 2;
+        private const int CategoriesHPendingErrorMoreData = 234;
+        private const int CategoriesHPendingKeyQueryValue = 0x0001;
+        private static readonly UIntPtr CategoriesHPendingHklm = new UIntPtr(0x80000002u);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int CategoriesHPendingRegOpenKeyEx(
+            UIntPtr hKey,
+            string subKey,
+            uint options,
+            int samDesired,
+            out UIntPtr phkResult);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int CategoriesHPendingRegQueryValueEx(
+            UIntPtr hKey,
+            string valueName,
+            IntPtr reserved,
+            out uint type,
+            byte[] data,
+            ref uint dataSize);
+
+        [DllImport("advapi32.dll")]
+        private static extern int CategoriesHPendingRegCloseKey(UIntPtr hKey);
+
+        private static string[] CategoriesHPendingReadPairs(string valueName)
+        {
+            UIntPtr key = UIntPtr.Zero;
+            int openResult = CategoriesHPendingRegOpenKeyEx(
+                CategoriesHPendingHklm,
+                CategoriesHPendingSessionManagerSubKey,
+                0,
+                CategoriesHPendingKeyQueryValue,
+                out key);
+
+            if (openResult == CategoriesHPendingErrorFileNotFound) return null;
+            if (openResult != CategoriesHPendingErrorSuccess) throw new System.ComponentModel.Win32Exception(openResult);
+
+            try
+            {
+                uint type;
+                uint size = 0;
+                int queryResult = CategoriesHPendingRegQueryValueEx(
+                    key,
+                    valueName,
+                    IntPtr.Zero,
+                    out type,
+                    null,
+                    ref size);
+
+                if (queryResult == CategoriesHPendingErrorFileNotFound) return null;
+                if (queryResult != CategoriesHPendingErrorSuccess && queryResult != CategoriesHPendingErrorMoreData)
+                {
+                    throw new System.ComponentModel.Win32Exception(queryResult);
+                }
+                if (type != CategoriesHPendingRegMultiSz) return null;
+                if (size == 0) return new string[0];
+
+                byte[] buffer = new byte[size];
+                queryResult = CategoriesHPendingRegQueryValueEx(
+                    key,
+                    valueName,
+                    IntPtr.Zero,
+                    out type,
+                    buffer,
+                    ref size);
+                if (queryResult != CategoriesHPendingErrorSuccess)
+                {
+                    throw new System.ComponentModel.Win32Exception(queryResult);
+                }
+                if (type != CategoriesHPendingRegMultiSz) return null;
+
+                return CategoriesHPendingParsePairs(buffer, checked((int)size));
+            }
+            finally
+            {
+                if (key != UIntPtr.Zero) CategoriesHPendingRegCloseKey(key);
+            }
+        }
+
+        private static string[] CategoriesHPendingParsePairs(byte[] data, int byteCount)
+        {
+            if (data == null || byteCount <= 0) return new string[0];
+            if ((byteCount & 1) != 0) byteCount--;
+
+            char[] chars = Encoding.Unicode.GetString(data, 0, byteCount).ToCharArray();
+            List<string> items = new List<string>();
+            int index = 0;
+
+            while (index < chars.Length)
+            {
+                if (chars[index] == '\0')
+                {
+                    if ((items.Count & 1) == 1)
+                    {
+                        items.Add(String.Empty);
+                        index++;
+                        continue;
+                    }
+                    break;
+                }
+
+                int start = index;
+                while (index < chars.Length && chars[index] != '\0') index++;
+                items.Add(new string(chars, start, index - start));
+                if (index < chars.Length && chars[index] == '\0') index++;
+            }
+
+            return items.ToArray();
+        }
+
+        private static string CategoriesHPendingRenameDriveLetter(string entry)
+        {
+            if (String.IsNullOrWhiteSpace(entry)) return null;
+            string candidate = entry.Trim();
+            if (candidate.StartsWith("!"))
+            {
+                candidate = candidate.Substring(1);
+            }
+            Match m = Regex.Match(candidate, @"^(?i)\\\?\?\\([a-z]):\\");
+            if (m.Success) return m.Groups[1].Value.ToUpperInvariant();
+            m = Regex.Match(candidate, @"^(?i)\\\\\?\\([a-z]):\\");
+            if (m.Success) return m.Groups[1].Value.ToUpperInvariant();
+            m = Regex.Match(candidate, @"^(?i)([a-z]):\\");
+            if (m.Success) return m.Groups[1].Value.ToUpperInvariant();
+            return null;
+        }
+
+        private void ScanPendingRenames()
+        {
+            SetStatus("Scanning Pending File Rename Operations...");
+
+            HashSet<string> existingDriveLetters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (DriveInfo driveInfo in DriveInfo.GetDrives())
+                {
+                    if (driveInfo == null || String.IsNullOrWhiteSpace(driveInfo.Name)) continue;
+                    Match driveMatch = Regex.Match(driveInfo.Name, @"^(?i)([a-z]):\\");
+                    if (driveMatch.Success)
+                    {
+                        existingDriveLetters.Add(driveMatch.Groups[1].Value);
+                    }
+                }
+            }
+            catch (ScanCanceledException) { throw; }
+            catch (Exception) { }
+
+            string smRoot = "SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+            string[] valNames = new string[] { "PendingFileRenameOperations", "PendingFileRenameOperations2" };
+            int total = PathExistsTotal(valNames.Length);
+            int i = 0;
+
+            foreach (string valName in valNames)
+            {
+                i++;
+                Tick("Scanning: " + valName, i, total);
+
+                try
+                {
+                    string[] data = CategoriesHPendingReadPairs(valName);
+                    if (data == null) continue;
+
+                    string[] lines = data;
+                    if (lines.Length == 0) continue;
+
+                    if ((lines.Length % 2) != 0)
+                    {
+                        AddFinding(new RegistryFinding {
+                            Problem = "Invalid Pending Rename",
+                            Data = valName + " contains an incomplete source/destination pair.",
+                            DisplayKey = valName,
+                            RegPath = "HKLM:\\" + smRoot,
+                            ValueName = valName,
+                            Type = "ReviewOnly",
+                            SafeToFix = false,
+                            Risk = "High",
+                            Confidence = "High",
+                            Details = "Pending rename data is malformed. WMT will not rewrite or delete it because doing so could discard an unrelated Windows Update, installer, driver, or application operation."
+                        });
+                        continue;
+                    }
+
+                    if (existingDriveLetters.Count == 0) continue;
+
+                    List<string> keptStrings = new List<string>();
+                    List<CategoriesHPendingRemovedPair> removedPairs = new List<CategoriesHPendingRemovedPair>();
+
+                    for (int pairIndex = 0; pairIndex < lines.Length; pairIndex += 2)
+                    {
+                        string sourceEntry = lines[pairIndex];
+                        string destinationEntry = lines[pairIndex + 1];
+
+                        string sourceDrive = CategoriesHPendingRenameDriveLetter(sourceEntry);
+                        string destinationDrive = CategoriesHPendingRenameDriveLetter(destinationEntry);
+
+                        HashSet<string> missingDrives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (!String.IsNullOrEmpty(sourceDrive) && !existingDriveLetters.Contains(sourceDrive))
+                        {
+                            missingDrives.Add(sourceDrive);
+                        }
+                        if (!String.IsNullOrEmpty(destinationDrive) && !existingDriveLetters.Contains(destinationDrive))
+                        {
+                            missingDrives.Add(destinationDrive);
+                        }
+
+                        if (missingDrives.Count > 0)
+                        {
+                            removedPairs.Add(new CategoriesHPendingRemovedPair {
+                                Source = sourceEntry,
+                                Destination = destinationEntry,
+                                Drives = new List<string>(missingDrives).ToArray()
+                            });
+                            continue;
+                        }
+
+                        keptStrings.Add(sourceEntry);
+                        keptStrings.Add(destinationEntry);
+                    }
+
+                    if (removedPairs.Count == 0) continue;
+
+                    List<string> pairSamples = new List<string>();
+                    for (int sampleIndex = 0; sampleIndex < removedPairs.Count && sampleIndex < 3; sampleIndex++)
+                    {
+                        string destText = String.IsNullOrEmpty(removedPairs[sampleIndex].Destination) ? "<delete>" : removedPairs[sampleIndex].Destination;
+                        pairSamples.Add(removedPairs[sampleIndex].Source + " -> " + destText);
+                    }
+                    string sampleText = String.Join("; ", pairSamples.ToArray());
+
+                    string[] newData = keptStrings.ToArray();
+                    string actionType = newData.Length > 0 ? "SetPendingRename" : "Value";
+                    string details = newData.Length > 0
+                        ? "WMT can remove only the " + removedPairs.Count + " affected source/destination pair(s) while preserving the remaining " + (newData.Length / 2) + " pair(s), their order, and delete-at-reboot empty destinations. This is review-only because an absent drive letter can be temporary."
+                        : "Every pending operation pair references a drive letter that is not currently present. If explicitly selected, WMT will remove the value because no unaffected pairs remain. This is review-only because an absent drive letter can be temporary.";
+
+                    AddFinding(new RegistryFinding {
+                        Problem = "Invalid Pending Rename",
+                        Data = removedPairs.Count + " operation pair(s) reference drive letter(s) that are not currently present. Sample: " + sampleText,
+                        DisplayKey = valName,
+                        RegPath = "HKLM:\\" + smRoot,
+                        ValueName = valName,
+                        Type = actionType,
+                        NewData = newData.Length > 0 ? (object)newData : null,
+                        OriginalData = lines,
+                        SafeToFix = false,
+                        Risk = "Medium",
+                        Confidence = "Medium",
+                        Details = details
+                    });
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { continue; }
+            }
+        }
+    }
+}
+
+namespace Wmt.Registry
+{
+    public sealed partial class WmtRegistryScanner
+    {
+        private void ScanNetworkProviders()
+        {
+            SetStatus("Scanning Network Provider DLLs...");
+
+            string poRoot = "SYSTEM\\CurrentControlSet\\Control\\NetworkProvider\\ProviderOrder";
+            List<string> providerNames = new List<string>();
+            using (RegistryKey poKey = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, poRoot, false))
+            {
+                if (poKey != null)
+                {
+                    string order = GetValueString(poKey, "ProviderOrder");
+                    if (!String.IsNullOrWhiteSpace(order))
+                    {
+                        foreach (string part in Regex.Split(order, ","))
+                        {
+                            string trimmed = part.Trim();
+                            if (!String.IsNullOrWhiteSpace(trimmed)) providerNames.Add(trimmed);
+                        }
+                    }
+                }
+            }
+
+            string npSvcRoot = "SYSTEM\\CurrentControlSet\\Services";
+            int total = Math.Max(providerNames.Count, 1);
+            int i = 0;
+            foreach (string prov in providerNames)
+            {
+                i++;
+                Tick("Scanning Network Provider: " + prov, i, total);
+                try
+                {
+                    using (RegistryKey npSub = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, npSvcRoot + "\\" + prov + "\\NetworkProvider", false))
+                    {
+                        if (npSub == null)
+                        {
+                            AddFinding(new RegistryFinding {
+                                Problem = "Invalid Network Provider Path",
+                                Data = "Provider '" + prov + "' in ProviderOrder has no service key",
+                                DisplayKey = prov,
+                                RegPath = "HKLM:\\" + poRoot,
+                                ValueName = "ProviderOrder",
+                                Type = "ReviewOnly",
+                                SafeToFix = false,
+                                Risk = "Medium",
+                                Confidence = "Medium",
+                                Details = "Network ProviderOrder references '" + prov + "' but no corresponding service\\NetworkProvider key exists. The entry is orphaned, but removing it from the ProviderOrder string requires editing the comma-separated value \u2014 not just deleting it. Manually remove '" + prov + "' from the ProviderOrder value if desired."
+                            });
+                            continue;
+                        }
+
+                        string providerPath = GetValueString(npSub, "ProviderPath");
+                        if (!String.IsNullOrWhiteSpace(providerPath))
+                        {
+                            string expanded = Environment.ExpandEnvironmentVariables(providerPath);
+                            if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\") &&
+                                !TestIsProtectedWindowsPath(expanded) &&
+                                !TestPathExists(expanded))
+                            {
+                                AddFinding(new RegistryFinding {
+                                    Problem = "Invalid Network Provider DLL",
+                                    Data = "Provider DLL not found: " + expanded,
+                                    DisplayKey = prov + "\\NetworkProvider",
+                                    RegPath = "HKLM:\\" + npSvcRoot + "\\" + prov + "\\NetworkProvider",
+                                    ValueName = "ProviderPath",
+                                    Type = "Value",
+                                    SafeToFix = false,
+                                    Risk = "Review",
+                                    Confidence = "High",
+                                    Details = "Network provider '" + prov + "' references ProviderPath '" + expanded + "' which does not exist. Missing network providers can delay network connectivity during logon. Review before deleting because the DLL may be restored by a Windows feature or driver update."
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+            }
+        }
+
+        private void ScanOrphanedComPlus()
+        {
+            SetStatus("Scanning COM+ / DCOM Applications...");
+
+            string com3Root = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\COM3";
+            using (RegistryKey com3Key = OpenSubKeySafe(RegistryHive.LocalMachine, RegistryView.Default, com3Root, false))
+            {
+                if (com3Key != null)
+                {
+                    string[] guids = com3Key.GetSubKeyNames();
+                    int total = Math.Max(guids.Length, 1);
+                    int i = 0;
+                    foreach (string guid in guids)
+                    {
+                        i++;
+                        Tick("Scanning COM+ App: " + guid, i, total);
+                        try
+                        {
+                            using (RegistryKey gk = com3Key.OpenSubKey(guid, false))
+                            {
+                                if (gk == null) continue;
+
+                                string exeVal = GetValueString(gk, "Executable");
+                                string dllVal = GetValueString(gk, "DllPath");
+                                bool missing = false;
+
+                                string[] exePaths = new string[] { exeVal, dllVal };
+                                foreach (string exePath in exePaths)
+                                {
+                                    if (String.IsNullOrWhiteSpace(exePath)) continue;
+                                    string expanded = Environment.ExpandEnvironmentVariables(exePath);
+                                    if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\") &&
+                                        !TestIsProtectedWindowsPath(expanded) &&
+                                        !TestPathExists(expanded))
+                                    {
+                                        missing = true;
+                                        break;
+                                    }
+                                }
+
+                                if (!missing)
+                                {
+                                    string sxsName = GetValueString(gk, "sxsname");
+                                    string progId = GetValueString(gk, "ProgId");
+                                    if (String.IsNullOrWhiteSpace(sxsName) &&
+                                        String.IsNullOrWhiteSpace(progId) &&
+                                        String.IsNullOrWhiteSpace(exeVal) &&
+                                        String.IsNullOrWhiteSpace(dllVal))
+                                    {
+                                        if (gk.GetSubKeyNames().Length == 0 && gk.GetValueNames().Length == 0)
+                                        {
+                                            missing = true;
+                                        }
+                                    }
+                                }
+
+                                if (missing)
+                                {
+                                    string display;
+                                    if (!String.IsNullOrWhiteSpace(exeVal)) display = exeVal;
+                                    else if (!String.IsNullOrWhiteSpace(dllVal)) display = dllVal;
+                                    else display = guid;
+
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Orphaned COM+ Application",
+                                        Data = "COM+ application '" + display + "' references missing files or is empty",
+                                        DisplayKey = guid,
+                                        RegPath = "HKLM:\\" + com3Root + "\\" + guid,
+                                        ValueName = null,
+                                        Type = "Key",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "COM+ application '" + guid + "' references executables/DLLs that no longer exist, or is completely empty. Review before deleting because one missing path can coexist with valid recovery or surrogate configuration and the file may be on temporarily unavailable media."
+                                    });
+                                }
+                            }
+                        }
+                        catch (ScanCanceledException) { throw; }
+                        catch (Exception) { }
+                    }
+                }
+            }
+
+            List<RegistryTarget> dcomTargets = new List<RegistryTarget>();
+            AddWmtClassStoreScanTarget(dcomTargets, RegistryHive.LocalMachine, RegistryView.Default, @"SOFTWARE\Classes\AppID", @"HKLM:\SOFTWARE\Classes\AppID", "Machine AppID");
+            AddWmtClassStoreScanTarget(dcomTargets, RegistryHive.CurrentUser, RegistryView.Default, @"Software\Classes\AppID", @"HKCU:\Software\Classes\AppID", "Current user AppID");
+            if (Environment.Is64BitOperatingSystem)
+            {
+                AddWmtClassStoreScanTarget(dcomTargets, RegistryHive.LocalMachine, RegistryView.Default, @"SOFTWARE\Classes\WOW6432Node\AppID", @"HKLM:\SOFTWARE\Classes\WOW6432Node\AppID", "Machine AppID, 32-bit");
+                AddWmtClassStoreScanTarget(dcomTargets, RegistryHive.CurrentUser, RegistryView.Default, @"Software\Classes\WOW6432Node\AppID", @"HKCU:\Software\Classes\WOW6432Node\AppID", "Current user AppID, 32-bit");
+            }
+
+            foreach (RegistryTarget dcomTarget in dcomTargets)
+            {
+                RegistryKey dcomRoot = null;
+                RegistryView dcomProbeView = GetWmtClassStoreProbeView(dcomTarget);
+                try
+                {
+                    dcomRoot = dcomTarget.OpenSubKey();
+                    if (dcomRoot != null)
+                    {
+                        string[] appIds = dcomRoot.GetSubKeyNames();
+                        int total = Math.Max(appIds.Length, 1);
+                        int i = 0;
+                        foreach (string appId in appIds)
+                        {
+                            i++;
+                            Tick("Scanning DCOM AppID (" + dcomTarget.Label + "): " + appId, i, total);
+                            RegistryKey ak = null;
+                            try
+                            {
+                                ak = dcomRoot.OpenSubKey(appId, false);
+                                if (ak == null) continue;
+
+                                string ls32 = GetValueString(ak, "LocalServer32");
+                                string sp = GetValueString(ak, "ServiceParameters");
+                                bool missing = false;
+                                string missingPath = String.Empty;
+
+                                string[] exeRefs = new string[] { ls32, sp };
+                                foreach (string exeRef in exeRefs)
+                                {
+                                    if (String.IsNullOrWhiteSpace(exeRef)) continue;
+                                    string cleanPath = exeRef.Trim('"').Trim();
+                                    Match m = Regex.Match(cleanPath, @"^(?i)([a-z]:\\[^\s""]+\.(?:exe|dll))");
+                                    if (m.Success)
+                                    {
+                                        cleanPath = m.Groups[1].Value;
+                                    }
+                                    string expanded = Environment.ExpandEnvironmentVariables(cleanPath);
+                                    if (Regex.IsMatch(expanded, @"^(?i)[a-z]:\\") &&
+                                        !TestIsProtectedWindowsPath(expanded) &&
+                                        !TestPathExists(expanded, dcomProbeView))
+                                    {
+                                        missing = true;
+                                        missingPath = expanded;
+                                        break;
+                                    }
+                                }
+
+                                if (!missing)
+                                {
+                                    string[] subNames = null;
+                                    string[] valNames = null;
+                                    try { subNames = ak.GetSubKeyNames(); }
+                                    catch (ScanCanceledException) { throw; }
+                                    catch (Exception) { }
+                                    try { valNames = ak.GetValueNames(); }
+                                    catch (ScanCanceledException) { throw; }
+                                    catch (Exception) { }
+                                    if ((subNames == null || subNames.Length == 0) &&
+                                        (valNames == null || valNames.Length == 0))
+                                    {
+                                        continue;
+                                    }
+                                }
+
+                                if (missing)
+                                {
+                                    string dcomRegPath = dcomTarget.RegPathPrefix + "\\" + appId;
+                                    AddFinding(new RegistryFinding {
+                                        Problem = "Orphaned DCOM Application",
+                                        Data = "DCOM AppID references missing binary: " + missingPath,
+                                        DisplayKey = appId + " (" + dcomTarget.Label + ")",
+                                        RegPath = dcomRegPath,
+                                        ValueName = null,
+                                        Type = "Key",
+                                        SafeToFix = false,
+                                        Risk = "Review",
+                                        Confidence = "Medium",
+                                        Details = "DCOM AppID '" + appId + "' in " + dcomTarget.Label + " has a LocalServer32 or ServiceParameters value referencing '" + missingPath + "' which no longer exists. Review before deleting because the other value may still be valid and the file may be on temporarily unavailable media."
+                                    });
+                                }
+                            }
+                            catch (ScanCanceledException) { throw; }
+                            catch (Exception) { }
+                            finally
+                            {
+                                if (ak != null) ak.Close();
+                            }
+                        }
+                    }
+                }
+                catch (ScanCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (dcomRoot != null) dcomRoot.Close();
+                }
+            }
+        }
+    }
+}
+'@
 
 function Invoke-SSDTrim {
 $log = Join-Path (Get-DataPath) ("SSD_OPTIMIZE_{0}.log" -f (Get-Date -Format "yyyy-MM-dd_HHmmss"))

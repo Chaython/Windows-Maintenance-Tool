@@ -2654,3 +2654,378 @@ jobs:
           # above can leave $? false when a suppressed Remove-Item fails. An assertion
           # failure throws before this point, so real failures still surface.
           exit 0
+
+      - name: Test registry scan accelerator parity and cancellation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5) {
+              throw 'These registry scan accelerator regressions require Windows PowerShell 5.1 Desktop.'
+          }
+          if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+              throw 'These registry scan accelerator regressions require 64-bit Windows PowerShell on 64-bit Windows.'
+          }
+
+          $scriptPath = Join-Path (Get-Location) 'WMT-GUI.ps1'
+          if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+              throw "WMT source file was not found: $scriptPath"
+          }
+          $source = [System.IO.File]::ReadAllText($scriptPath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ('WMT-GUI.ps1 could not be parsed: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+
+          function Assert-True {
+              param([bool]$Condition, [string]$Message)
+              if (-not $Condition) { throw "Assertion failed: $Message" }
+          }
+          function Assert-Equal {
+              param($Expected, $Actual, [string]$Message)
+              if ($Expected -ne $Actual) {
+                  throw "Assertion failed: $Message (expected [$Expected], actual [$Actual])"
+              }
+          }
+          function Get-TopLevelNode {
+              param([string]$Name, [type]$NodeType)
+              $nodes = @($ast.FindAll({
+                          param($candidate)
+                          $candidate -is $NodeType -and
+                          $candidate.Name -eq $Name -and
+                          -not ($candidate.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst])
+                      }, $true))
+              if ($nodes.Count -eq 0) { throw "Missing production function: $Name" }
+              return $nodes[0]
+          }
+          function Get-SmallestNode {
+              param($Nodes)
+              $best = $null
+              foreach ($node in @($Nodes)) {
+                  if ($null -eq $best -or ($node.Extent.EndOffset - $node.Extent.StartOffset) -lt ($best.Extent.EndOffset - $best.Extent.StartOffset)) {
+                      $best = $node
+                  }
+              }
+              return $best
+          }
+          function ConvertTo-CanonicalFindings {
+              param($Findings)
+              $items = New-Object System.Collections.Generic.List[string]
+              foreach ($finding in @($Findings)) {
+                  $properties = @{}
+                  foreach ($property in $finding.PSObject.Properties) {
+                      $properties[$property.Name] = $property.Value
+                  }
+                  $ordered = [ordered]@{}
+                  foreach ($name in @($properties.Keys | Sort-Object)) {
+                      $ordered[$name] = $properties[$name]
+                  }
+                  [void]$items.Add(($ordered | ConvertTo-Json -Depth 8 -Compress))
+              }
+              $array = $items.ToArray()
+              [Array]::Sort($array, [System.StringComparer]::Ordinal)
+              return ($array -join "`n")
+          }
+
+          # --- Embedded source and fallback-block preservation ---
+          $sourceAssigns = @($ast.FindAll({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                      $node.Left.VariablePath.UserPath -eq 'script:WmtRegistryScannerSource'
+                  }, $true))
+          Assert-Equal 1 $sourceAssigns.Count 'Expected exactly one embedded registry scanner source assignment.'
+          $sourceAssign = $sourceAssigns[0]
+          $sourceLiteral = $sourceAssign.Find({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)
+          Assert-True ($null -ne $sourceLiteral) 'Embedded registry scanner source literal was not found.'
+          $scannerSource = [string]$sourceLiteral.Value
+          Assert-True (-not [string]::IsNullOrWhiteSpace($scannerSource)) 'Embedded registry scanner source is empty.'
+          $isTopLevel = $true
+          $ancestor = $sourceAssign.Parent
+          while ($null -ne $ancestor) {
+              if ($ancestor -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $isTopLevel = $false; break }
+              $ancestor = $ancestor.Parent
+          }
+          Assert-True $isTopLevel 'Embedded registry scanner source is not a script-scope assignment.'
+
+          foreach ($requiredSymbol in @(
+                  'namespace Wmt.Registry',
+                  'class RegistryFinding',
+                  'class WmtRegistryScanner',
+                  'public static string Scan(IDictionary syncHash, IList findings, string[] selectedScans)',
+                  'private int GetEffectiveCategoryCount()',
+                  'private bool ContainsScan(string scanId)',
+                  'SafeCombinePath',
+                  'SafeGetFileName',
+                  'SafeGetFileNameWithoutExtension',
+                  'FormatScanError',
+                  'ScanAppsAndProgIDs()',
+                  'ScanMuiCache()',
+                  'ScanLSAPackages()',
+                  'ScanDefenderExclusions()',
+                  'ScanKeyboardLayouts()',
+                  'ScanOrphanedComPlus()',
+                  'UnauthorizedAccessException',
+                  'SecurityException'
+              )) {
+              Assert-True ($scannerSource.IndexOf($requiredSymbol, [System.StringComparison]::Ordinal) -ge 0) "Embedded registry scanner is missing required symbol: $requiredSymbol"
+          }
+          foreach ($flagName in @(
+                  'HasSafeToFix', 'HasRisk', 'HasConfidence', 'HasDetails',
+                  'HasNewData', 'HasOriginalData', 'HasDefenderExclusionType', 'HasDefenderExclusionValue'
+              )) {
+              Assert-True ($scannerSource.IndexOf($flagName, [System.StringComparison]::Ordinal) -ge 0) "Embedded registry scanner is missing optional-property flag: $flagName"
+          }
+
+          $expectedScans = @(
+              'ActiveX', 'Ext', 'FileExts', 'AppPaths', 'Apps', 'ProgIDs', 'Uninstall',
+              'MuiCache', 'AppCompat', 'AppCompatLayers', 'UserMru', 'NotifyIcons',
+              'AppModules', 'EmptyUserSoftware', 'ShellExtensions', 'ExplorerNamespace',
+              'Fonts', 'AppAliases', 'TaskCache', 'TaskActions', 'UninstallMetadata',
+              'EnvPath', 'UserShellCommands', 'IFEO', 'Firewall', 'Services', 'TypeLib',
+              'Icons', 'SharedDLLs', 'Startup', 'StartupExtended', 'Installer',
+              'ContextMenu', 'UrlProtocols', 'OrphanedClsids', 'AppPathIcons',
+              'GhostDevices', 'DriveLetters', 'EventLogDlls', 'OrphanedAppIDs',
+              'SoundSchemes', 'MicPermissions', 'WindowPlacements', 'PrintMonitors',
+              'LSAPackages', 'BamEntries', 'DefenderExclusions', 'KeyboardLayouts',
+              'AppRecovery', 'AutoplayHandlers', 'PendingRenames', 'NetworkProviders',
+              'OrphanedComPlus'
+          )
+          $nativeScans = @([regex]::Matches($scannerSource, 'ContainsScan\("([^"]+)"\)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+          Assert-Equal 53 $expectedScans.Count 'The workflow scan expectation list is incomplete.'
+          Assert-Equal (($expectedScans | Sort-Object) -join ',') ($nativeScans -join ',') 'Native scanner categories do not match the expected 53 scan IDs.'
+
+          $taskNode = Get-TopLevelNode -Name 'Invoke-RegistryTask' -NodeType ([System.Management.Automation.Language.FunctionDefinitionAst])
+          $taskText = $taskNode.Extent.Text
+          foreach ($heading in @(
+                  '# 1. ACTIVEX & COM',
+                  '# 5. APPLICATIONS & PROGIDs',
+                  '# 33. INVALID LSA SECURITY / AUTHENTICATION PACKAGE DLLs',
+                  '# 35. WINDOWS DEFENDER EXCLUSION PATH VALIDATION',
+                  '# 39. PENDING FILE RENAME OPERATIONS (INVALID DRIVES)',
+                  '# 41. ORPHANED COM+ / LEGACY DCOM APPLICATIONS'
+              )) {
+              Assert-True ($taskText.IndexOf($heading, [System.StringComparison]::Ordinal) -ge 0) "Original PowerShell scan block was removed: $heading"
+          }
+
+          $compileAssign = @($taskNode.FindAll({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                      $node.Left.VariablePath.UserPath -eq 'registryScannerReady' -and
+                      $node.Right.Extent.Text -eq '$false'
+                  }, $true))[0]
+          $compileIf = Get-SmallestNode -Nodes @($taskNode.FindAll({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.IfStatementAst] -and
+                      $node.Extent.Text -match 'Add-WmtCachedType' -and
+                      $node.Extent.Text -match '\$script:WmtRegistryScannerSource'
+                  }, $true))
+          Assert-True ($null -ne $compileAssign -and $null -ne $compileIf) 'Registry scanner compile block was not found.'
+          $compileBlock = $source.Substring($compileAssign.Extent.StartOffset, $compileIf.Extent.EndOffset - $compileAssign.Extent.StartOffset)
+          Assert-True ($compileBlock -match 'Add-WmtCachedType\s+-TypeDefinition\s+\$script:WmtRegistryScannerSource\s+-ReferencedAssemblies\s+\$registryScannerReferences\s+-CacheTag\s+"registry-scanner"') 'Registry scanner compile block does not use the expected cached type arguments.'
+          Assert-True ($compileBlock -match 'PSVersionTable\.PSVersion\.Major\s+-le\s+5' -and $compileBlock -match 'System\.Xml') 'Registry scanner compile block lost the Windows PowerShell System.Xml reference.'
+          Assert-True ($compileBlock -match 'catch\s*\{\s*\}') 'Registry scanner compile block no longer fails safely to the PowerShell fallback.'
+
+          foreach ($workerSymbol in @(
+                  '[Wmt.Registry.WmtRegistryScanner]::Scan($SyncHash, $wmtNativeFindings, [string[]]$SelectedScans)',
+                  'if ($wmtNativeResult -eq "completed" -or $wmtNativeResult -eq "error")',
+                  'elseif ($wmtNativeResult -eq "canceled")',
+                  'if ($WmtNativeOutcome -eq "canceled")',
+                  'if ($WmtNativeOutcome -eq "error")',
+                  'if ($WmtNativeOutcome -ne "completed")',
+                  'if ($wmtFinding.HasSafeToFix)',
+                  'if ($wmtFinding.HasDefenderExclusionValue)',
+                  '$WmtNativeOutcome = $null',
+                  '$SyncHash.Error = $null',
+                  '$SyncHash.Progress = 0'
+              )) {
+              Assert-True ($taskText.IndexOf($workerSymbol, [System.StringComparison]::Ordinal) -ge 0) "Registry worker integration is missing: $workerSymbol"
+          }
+          $fallbackGuard = Get-SmallestNode -Nodes @($taskNode.FindAll({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.IfStatementAst] -and
+                      $node.Extent.Text -match '\$WmtNativeOutcome\s+-ne\s+"completed"'
+                  }, $true))
+          Assert-True ($null -ne $fallbackGuard) 'Registry worker fallback guard was not found.'
+          $postScanIndex = $source.IndexOf('# --- POST-SCAN: Consolidate high-volume duplicate findings ---', [System.StringComparison]::Ordinal)
+          Assert-True ($postScanIndex -gt $fallbackGuard.Extent.EndOffset) 'Post-scan consolidation is no longer outside the PowerShell fallback guard.'
+
+          # --- Extract production helper functions for isolated runtime tests ---
+          foreach ($functionName in @('Get-WmtCompiledTypeCacheDirectory', 'Add-WmtCachedType', 'Test-WmtRegistryFindingAutoSelected')) {
+              $functionNode = @($ast.FindAll({
+                          param($candidate)
+                          $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                          $candidate.Name -eq $functionName
+                      }, $true))[0]
+              Assert-True ($null -ne $functionNode) "Production function was not found: $functionName"
+              Invoke-Expression $functionNode.Extent.Text
+          }
+
+          $workerBlockAst = $taskNode.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and
+                  $candidate.Extent.Text -match '\$RegistryPathExistsCache'
+              }, $true)
+          Assert-True ($null -ne $workerBlockAst) 'Registry worker script block was not found.'
+          $workerBody = $workerBlockAst.ScriptBlock.Extent.Text
+          if ($workerBody.StartsWith('{')) { $workerBody = $workerBody.Substring(1) }
+          if ($workerBody.EndsWith('}')) { $workerBody = $workerBody.Substring(0, $workerBody.Length - 1) }
+          $autoSelectNode = @($ast.FindAll({
+                      param($candidate)
+                      $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $candidate.Name -eq 'Test-WmtRegistryFindingAutoSelected'
+                  }, $true))[0]
+          $workerScriptText = $autoSelectNode.Extent.Text + [Environment]::NewLine + $workerBody
+
+          $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-registry-accel-' + [guid]::NewGuid().ToString('N'))
+          $typeCacheRoot = Join-Path $testRoot 'cache'
+          $suffix = [guid]::NewGuid().ToString('N')
+          $regSubPath = "Software\Microsoft\Windows\CurrentVersion\App Paths\WMT_RegistryRegression_$suffix.exe"
+          $missingTarget = "C:\WMT_RegistryMissing_$suffix\absent.exe"
+          $parityCategories = @(
+              'Apps', 'ProgIDs', 'AppPaths', 'AppAliases', 'Startup',
+              'UninstallMetadata', 'SharedDLLs', 'Fonts', 'TypeLib'
+          )
+          $allCategories = @($expectedScans)
+          $registryKey = $null
+
+          function Invoke-RegistryWorkerScan {
+              param(
+                  [string[]]$Categories,
+                  [int]$CancelAfterMs = -1
+              )
+              $syncHash = [hashtable]::Synchronized(@{
+                      Findings        = [System.Collections.ArrayList]::new()
+                      Status          = 'Starting...'
+                      Progress        = 0
+                      IsCompleted     = $false
+                      CancelRequested = $false
+                      Error           = $null
+                  })
+              $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+              $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+              $rs.ApartmentState = 'STA'
+              $rs.ThreadOptions = 'ReuseThread'
+              $rs.Open()
+              $rs.SessionStateProxy.SetVariable('SyncHash', $syncHash)
+              $rs.SessionStateProxy.SetVariable('SelectedScans', [string[]]$Categories)
+              $workerPowerShell = [PowerShell]::Create()
+              $workerPowerShell.Runspace = $rs
+              [void]$workerPowerShell.AddScript($workerScriptText)
+              $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+              $completedBeforeCancel = $false
+              try {
+                  if ($CancelAfterMs -lt 0) {
+                      [void]$workerPowerShell.Invoke()
+                      $stopwatch.Stop()
+                  }
+                  else {
+                      $asyncResult = $workerPowerShell.BeginInvoke()
+                      if ($CancelAfterMs -gt 0) {
+                          Start-Sleep -Milliseconds $CancelAfterMs
+                          $completedBeforeCancel = [bool]$asyncResult.IsCompleted
+                      }
+                      $syncHash.CancelRequested = $true
+                      $syncHash.Status = 'Cancelling registry scan...'
+                      $syncHash.Error = 'Registry scan canceled.'
+                      [void]$workerPowerShell.EndInvoke($asyncResult)
+                      $stopwatch.Stop()
+                  }
+                  $findings = @($syncHash.Findings)
+                  $errorText = ''
+                  if ($null -ne $syncHash.Error) { $errorText = [string]$syncHash.Error }
+                  return [pscustomobject]@{
+                      ElapsedMs            = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+                      IsCompleted          = [bool]$syncHash.IsCompleted
+                      Progress             = [int]$syncHash.Progress
+                      Error                = $errorText
+                      Findings             = $findings
+                      FindingTypes         = @($findings | ForEach-Object { $_.GetType().FullName } | Select-Object -Unique)
+                      Status               = [string]$syncHash.Status
+                      CancelRequested      = [bool]$syncHash.CancelRequested
+                      CompletedBeforeCancel = $completedBeforeCancel
+                      StreamErrors         = @($workerPowerShell.Streams.Error | ForEach-Object { [string]$_ })
+                  }
+              }
+              finally {
+                  try { $workerPowerShell.Dispose() } catch {}
+                  try { $rs.Close() } catch {}
+                  try { $rs.Dispose() } catch {}
+              }
+          }
+
+          try {
+              [void][System.IO.Directory]::CreateDirectory($typeCacheRoot)
+              $script:WmtCompiledTypeCacheDirectory = $typeCacheRoot
+              $script:WmtRootPath = $testRoot
+              $script:DataDir = $null
+
+              $registryKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($regSubPath)
+              Assert-True ($null -ne $registryKey) 'Could not create the synthetic HKCU App Paths registry key.'
+              $registryKey.SetValue($null, $missingTarget, [Microsoft.Win32.RegistryValueKind]::String)
+              $registryKey.Close()
+              $registryKey = $null
+
+              try { $existingType = [Wmt.Registry.WmtRegistryScanner] } catch { $existingType = $null }
+              Assert-True ($null -eq $existingType) 'Native registry scanner type was unexpectedly loaded before compile tests.'
+
+              # --- Compile failure must fall through to the PowerShell worker blocks ---
+              $script:WmtRegistryScannerSource = 'namespace BrokenRegistryScanner { public class Invalid { this is not valid C# } }'
+              Invoke-Expression $compileBlock
+              Assert-True (-not $registryScannerReady) 'Failed registry scanner compilation did not leave the compile flag false.'
+              $failedCacheFiles = @([System.IO.Directory]::GetFiles($typeCacheRoot, 'registry-scanner-*.dll'))
+              Assert-Equal 0 $failedCacheFiles.Count 'Failed registry scanner compilation left a cache assembly behind.'
+              $script:WmtRegistryScannerSource = $scannerSource
+
+              # --- PowerShell fallback worker run (synthetic finding plus normal registry state) ---
+              $fallback = Invoke-RegistryWorkerScan -Categories $parityCategories
+              Assert-True ($fallback.IsCompleted) 'PowerShell fallback registry scan did not complete.'
+              Assert-Equal '' $fallback.Error "PowerShell fallback registry scan returned an error: $($fallback.Error)"
+              Assert-True ($fallback.Progress -gt 0) 'PowerShell fallback registry scan did not report progress.'
+              Assert-True (@($fallback.FindingTypes | Where-Object { $_ -ne 'System.Management.Automation.PSCustomObject' }).Count -eq 0) 'PowerShell fallback findings are not PSCustomObjects.'
+              $fallbackCanonical = ConvertTo-CanonicalFindings -Findings $fallback.Findings
+              $syntheticFallback = @($fallback.Findings | Where-Object { $_.Problem -eq 'Invalid App Execution Alias' -and [string]$_.Data -eq $missingTarget })
+              Assert-True ($syntheticFallback.Count -ge 1) 'PowerShell fallback did not report the synthetic missing App Execution Alias.'
+
+              # --- Cached native scanner compile and cache hit ---
+              $refs = @()
+              if ($PSVersionTable.PSVersion.Major -le 5) { $refs = @('System.Xml') }
+              $cacheResult = Add-WmtCachedType -TypeDefinition $scannerSource -ReferencedAssemblies $refs -CacheTag 'registry-scanner' -CacheDirectory $typeCacheRoot -ErrorAction Stop -PassThru
+              Assert-Equal 'compiled' $cacheResult.Status 'Native registry scanner did not compile through the type cache.'
+              Assert-True (-not $cacheResult.CacheHit -and [System.IO.File]::Exists($cacheResult.CachePath)) 'Native registry scanner cache assembly was not written.'
+              $loadedType = $null
+              try { $loadedType = [Wmt.Registry.WmtRegistryScanner] } catch {}
+              Assert-True ($null -ne $loadedType) 'Native registry scanner type was not loaded after cached compile.'
+              $cacheHit = Add-WmtCachedType -TypeDefinition $scannerSource -ReferencedAssemblies $refs -CacheTag 'registry-scanner' -CacheDirectory $typeCacheRoot -ErrorAction Stop -PassThru
+              Assert-True ($cacheHit.CacheHit -and $cacheHit.Status -eq 'hit' -and $cacheHit.CachePath -eq $cacheResult.CachePath) 'Native registry scanner did not reuse the cached assembly.'
+              Assert-Equal 1 @([System.IO.Directory]::GetFiles($typeCacheRoot, 'registry-scanner-*.dll')).Count 'Native registry scanner cache left stale files.'
+
+              # --- Native worker parity and progress ---
+              $native = Invoke-RegistryWorkerScan -Categories $parityCategories
+              Assert-True ($native.IsCompleted) 'Native registry scan did not complete.'
+              Assert-Equal '' $native.Error "Native registry scan returned an error: $($native.Error)"
+              Assert-Equal 100 $native.Progress 'Native registry scan did not report 100% progress.'
+              Assert-True (@($native.FindingTypes | Where-Object { $_ -ne 'System.Management.Automation.PSCustomObject' }).Count -eq 0) 'Native registry findings are not converted to PSCustomObjects.'
+              Assert-Equal @($fallback.Findings).Count @($native.Findings).Count 'Native and fallback registry findings counts differ.'
+              $nativeCanonical = ConvertTo-CanonicalFindings -Findings $native.Findings
+              Assert-Equal $fallbackCanonical $nativeCanonical 'Native registry findings differ from PowerShell fallback findings.'
+              $syntheticNative = @($native.Findings | Where-Object { $_.Problem -eq 'Invalid App Execution Alias' -and [string]$_.Data -eq $missingTarget })
+              Assert-True ($syntheticNative.Count -ge 1) 'Native scanner did not report the synthetic missing App Execution Alias.'
+
+              # --- Cancellation is honored promptly with no partial findings ---
+              $canceled = Invoke-RegistryWorkerScan -Categories $allCategories -CancelAfterMs 100
+              Assert-True (-not $canceled.CompletedBeforeCancel) 'Native registry scan completed before cancellation could be requested.'
+              Assert-True ($canceled.CancelRequested) 'Cancellation request was not recorded.'
+              Assert-True ($canceled.IsCompleted) 'Canceled native registry scan did not mark the worker complete.'
+              Assert-Equal 'Registry scan canceled.' $canceled.Error 'Canceled native registry scan lost the cancellation error message.'
+              Assert-Equal 0 @($canceled.Findings).Count 'Canceled native registry scan returned partial findings.'
+
+              Write-Host ("Registry scan accelerator tests passed ({0} parity findings, canceled in {1}ms)." -f @($native.Findings).Count, $canceled.ElapsedMs)
+          }
+          finally {
+              if ($null -ne $registryKey) { try { $registryKey.Close() } catch {} }
+              try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($regSubPath, $false) } catch {}
+              try { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
