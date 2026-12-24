@@ -65268,9 +65268,175 @@ catch { return $false }
 return $fullLeft.Equals($fullRight, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+$script:WmtProcessSnapshotSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Wmt.Process
+{
+    // One row of a process snapshot. Property names intentionally mirror
+    // Win32_Process so the existing PowerShell tree-analysis functions and the
+    // Get-WmtUpdateProcessCreationTicks identity helper consume this type with
+    // no changes. CreationDate is always DateTimeKind.Utc so the existing
+    // .ToUniversalTime().Ticks conversion yields the exact FILETIME value (or 0
+    // for processes whose start time could not be read).
+    public sealed class ProcessInfo
+    {
+        public int ProcessId { get; set; }
+        public int ParentProcessId { get; set; }
+        public DateTime CreationDate { get; set; }
+        public string Name { get; set; }
+        public string ExecutablePath { get; set; }
+
+        public ProcessInfo()
+        {
+            Name = String.Empty;
+            ExecutablePath = String.Empty;
+            CreationDate = Snapshot.UnknownCreationTime;
+        }
+    }
+
+    public static class Snapshot
+    {
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+        private const int INVALID_HANDLE_VALUE = -1;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const int MAX_PATH = 260;
+
+        // Pinned to Utc so the PowerShell CreationDate -> ToUniversalTime().Ticks
+        // conversion returns 0 for unknown start times instead of a local-time
+        // adjusted value.
+        internal static readonly DateTime UnknownCreationTime =
+            DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESSENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = MAX_PATH)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+        [DllImport("kernel32.dll")]
+        private static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+        [DllImport("kernel32.dll")]
+        private static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr hObject);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        public static ProcessInfo[] Capture()
+        {
+            List<ProcessInfo> result = new List<ProcessInfo>();
+            IntPtr hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (hSnapshot == IntPtr.Zero || hSnapshot == new IntPtr(INVALID_HANDLE_VALUE))
+                throw new InvalidOperationException("CreateToolhelp32Snapshot failed.");
+            try
+            {
+                PROCESSENTRY32 pe = new PROCESSENTRY32();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (Process32First(hSnapshot, ref pe))
+                {
+                    do
+                    {
+                        ProcessInfo info = new ProcessInfo();
+                        info.ProcessId = (int)pe.th32ProcessID;
+                        info.ParentProcessId = (int)pe.th32ParentProcessID;
+                        info.Name = pe.szExeFile ?? String.Empty;
+                        info.CreationDate = GetCreationTimeUtc(pe.th32ProcessID);
+                        info.ExecutablePath = GetExecutablePath(pe.th32ProcessID);
+                        result.Add(info);
+                    } while (Process32Next(hSnapshot, ref pe));
+                }
+            }
+            finally
+            {
+                CloseHandle(hSnapshot);
+            }
+            return result.ToArray();
+        }
+
+        private static DateTime GetCreationTimeUtc(uint processId)
+        {
+            IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (int)processId);
+            if (hProcess == IntPtr.Zero) return UnknownCreationTime;
+            try
+            {
+                long creationTime, exitTime, kernelTime, userTime;
+                if (GetProcessTimes(hProcess, out creationTime, out exitTime, out kernelTime, out userTime) && creationTime != 0)
+                    return DateTime.FromFileTimeUtc(creationTime);
+            }
+            catch { }
+            finally { CloseHandle(hProcess); }
+            return UnknownCreationTime;
+        }
+
+        private static string GetExecutablePath(uint processId)
+        {
+            IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (int)processId);
+            if (hProcess == IntPtr.Zero) return String.Empty;
+            try
+            {
+                StringBuilder sb = new StringBuilder(MAX_PATH);
+                int size = MAX_PATH;
+                if (QueryFullProcessImageName(hProcess, 0, sb, ref size))
+                    return sb.ToString();
+            }
+            catch { }
+            finally { CloseHandle(hProcess); }
+            return String.Empty;
+        }
+    }
+}
+'@
+$script:WmtProcessSnapshotAccelReady = $false
+$script:WmtProcessSnapshotAccelAttempted = $false
+function Start-WmtProcessSnapshotAccel {
+# Compilation is deterministic: attempt it once per runspace. The per-call
+# type check still picks up the type when another runspace compiled it, and
+# a permanent compile failure never retries (the CIM fallback stays correct).
+if ($script:WmtProcessSnapshotAccelReady) { return }
+if ('Wmt.Process.Snapshot' -as [type]) { $script:WmtProcessSnapshotAccelReady = $true; return }
+if ($script:WmtProcessSnapshotAccelAttempted) { return }
+$script:WmtProcessSnapshotAccelAttempted = $true
+try {
+    Add-WmtCachedType -TypeDefinition $script:WmtProcessSnapshotSource -CacheTag 'process-snapshot-accel' -ErrorAction Stop | Out-Null
+}
+catch { }
+$script:WmtProcessSnapshotAccelReady = ('Wmt.Process.Snapshot' -as [type]) -ne $null
+}
 function Get-WmtUpdateProcessSnapshot {
 # A failed snapshot is not an empty process list. Let the preflight fail
-# closed rather than starting an update without blocker detection.
+# closed rather than starting an update without blocker detection. The
+# compiled Toolhelp32 snapshot reads the same process table an order of
+# magnitude faster than Get-CimInstance Win32_Process and exposes the same
+# member names, so every consumer is unchanged; CIM remains the fallback
+# whenever the accelerator is unavailable or fails.
+Start-WmtProcessSnapshotAccel
+if ('Wmt.Process.Snapshot' -as [type]) {
+    try {
+        $nativeSnapshot = [Wmt.Process.Snapshot]::Capture()
+        if ($null -ne $nativeSnapshot -and $nativeSnapshot.Length -gt 0) { return @($nativeSnapshot) }
+    }
+    catch { }
+}
 return @(Get-CimInstance Win32_Process -ErrorAction Stop)
 }
 
@@ -66472,7 +66638,7 @@ if (-not $Blockers -or $Blockers.Count -eq 0) { return @($results.ToArray()) }
 $currentSnapshot = @()
 $currentSnapshotSucceeded = $false
 try {
-    $currentSnapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $currentSnapshot = @(Get-WmtUpdateProcessSnapshot)
     $currentSnapshotSucceeded = $true
 }
 catch {}
@@ -66659,7 +66825,7 @@ foreach ($blocker in @($Blockers)) {
                 $verificationSnapshot = @()
                 $verificationSucceeded = $false
                 try {
-                    $verificationSnapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+                    $verificationSnapshot = @(Get-WmtUpdateProcessSnapshot)
                     $verificationSucceeded = $true
                 }
                 catch {}
