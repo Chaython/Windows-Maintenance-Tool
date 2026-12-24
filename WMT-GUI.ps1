@@ -62513,8 +62513,114 @@ function Add-SearchIndexNavigationEntry {
     param([string]$Desc, [string]$BtnName, [string]$ParentTab)
     Add-SearchIndexEntry $BtnName $Desc $ParentTab
 }
+$script:WmtQuickFindSource = @'
+using System;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+
+namespace Wmt.QuickFind
+{
+    // Compiled tokenizer + relevance ranker for Quick Find. Mirrors the
+    // PowerShell ConvertTo-WmtQuickFindTokens / Get-WmtQuickFindMatchRank
+    // behavior exactly so search results are unchanged; C# simply removes the
+    // per-keystroke, per-entry string work from the PowerShell hot path.
+    public static class Search
+    {
+        private static readonly string[] StopWordList = new string[] {
+            "a", "an", "and", "are", "can", "could", "do", "does", "for", "from",
+            "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "please",
+            "the", "to", "turn", "up", "what", "where", "with", "you", "your",
+            "this", "that", "best", "way", "why", "won", "not", "working", "enable", "disable"
+        };
+        private static readonly HashSet<string> StopWords =
+            new HashSet<string>(StopWordList, StringComparer.Ordinal);
+        private static readonly Regex TokenRegex =
+            new Regex("[\\p{L}\\p{N}]+", RegexOptions.Compiled);
+
+        public static string[] Tokenize(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return new string[0];
+            List<string> terms = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            MatchCollection matches = TokenRegex.Matches(text);
+            foreach (Match match in matches)
+            {
+                string term = match.Value.ToLowerInvariant();
+                if (term.Length == 1) continue;
+                if (StopWords.Contains(term)) continue;
+                if (term.Length > 4 && term.EndsWith("ies", StringComparison.Ordinal))
+                {
+                    term = term.Substring(0, term.Length - 3) + "y";
+                }
+                else if (term.Length > 3 && term.EndsWith("s", StringComparison.Ordinal) && !term.EndsWith("ss", StringComparison.Ordinal))
+                {
+                    term = term.Substring(0, term.Length - 1);
+                }
+                if (seen.Add(term)) terms.Add(term);
+            }
+            return terms.ToArray();
+        }
+
+        private static bool ContainsTerm(string[] terms, string term)
+        {
+            foreach (string candidate in terms)
+            {
+                if (String.Equals(candidate, term, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        public static int Rank(string query, string label, string searchText)
+        {
+            string q = (query ?? String.Empty).Trim();
+            if (q.Length == 0) return -1;
+            string lbl = label ?? String.Empty;
+            string stext = searchText ?? String.Empty;
+            if (String.Equals(lbl, q, StringComparison.OrdinalIgnoreCase)) return 0;
+            if (lbl.StartsWith(q, StringComparison.OrdinalIgnoreCase)) return 1;
+            if (lbl.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return 2;
+            if (stext.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return 3;
+
+            string[] queryTerms = Tokenize(q);
+            if (queryTerms.Length == 0) return -1;
+            string[] labelTerms = Tokenize(lbl);
+            string[] searchTerms = Tokenize(stext);
+            foreach (string term in queryTerms)
+            {
+                if (!ContainsTerm(searchTerms, term)) return -1;
+            }
+            foreach (string term in queryTerms)
+            {
+                if (!ContainsTerm(labelTerms, term)) return 4;
+            }
+            return 3;
+        }
+    }
+}
+'@
+$script:WmtQuickFindAccelReady = $false
+$script:WmtQuickFindAccelAttempted = $false
+function Start-WmtQuickFindAccel {
+# Compilation is deterministic: attempt it once per runspace. The per-call
+# type check still picks up the type when another runspace compiled it.
+if ($script:WmtQuickFindAccelReady) { return }
+if ('Wmt.QuickFind.Search' -as [type]) { $script:WmtQuickFindAccelReady = $true; return }
+if ($script:WmtQuickFindAccelAttempted) { return }
+$script:WmtQuickFindAccelAttempted = $true
+try {
+    Add-WmtCachedType -TypeDefinition $script:WmtQuickFindSource -CacheTag 'quickfind-accel' -ErrorAction Stop | Out-Null
+}
+catch { }
+$script:WmtQuickFindAccelReady = ('Wmt.QuickFind.Search' -as [type]) -ne $null
+}
 function ConvertTo-WmtQuickFindTokens {
     param([string]$Text)
+    # Prefer the compiled tokenizer; it was verified token-for-token against
+    # this fallback. Any C# failure falls through to the PowerShell path.
+    Start-WmtQuickFindAccel
+    if ('Wmt.QuickFind.Search' -as [type]) {
+        try { return [Wmt.QuickFind.Search]::Tokenize([string]$Text) } catch { }
+    }
     $stopWords = @(
         "a", "an", "and", "are", "can", "could", "do", "does", "for", "from",
         "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "please",
@@ -62538,6 +62644,12 @@ function ConvertTo-WmtQuickFindTokens {
 }
 function Get-WmtQuickFindMatchRank {
     param([string]$Query, [string]$Label, [string]$SearchText)
+    # Prefer the compiled ranker; it was verified against this fallback and
+    # tokenizes internally, so the hot path avoids per-entry PowerShell work.
+    Start-WmtQuickFindAccel
+    if ('Wmt.QuickFind.Search' -as [type]) {
+        try { return [Wmt.QuickFind.Search]::Rank($Query, $Label, $SearchText) } catch { }
+    }
     $query = ([string]$Query).Trim()
     if (-not $query) { return -1 }
     if ($Label.Equals($query, [System.StringComparison]::OrdinalIgnoreCase)) { return 0 }
