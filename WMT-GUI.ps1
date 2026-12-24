@@ -1979,7 +1979,7 @@ function Test-WmtDirectoryReparsePoint {
 param([string]$Path)
 if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
 try {
-    $attributes = [System.IO.Directory]::GetAttributes($Path)
+    $attributes = [System.IO.File]::GetAttributes($Path)
     return (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 catch {
@@ -20364,8 +20364,11 @@ using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Management.Automation;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Data;
 using System.Windows.Media;
@@ -22169,6 +22172,1221 @@ namespace Wmt.Cleaner
                 if (!String.IsNullOrWhiteSpace(value)) { parts.Add(value); }
             }
             return String.Join(separator, parts.ToArray());
+        }
+    }
+
+    public sealed class CleanerScanRow
+    {
+        public string RuleName { get; set; }
+        public string FilePath { get; set; }
+        public long RawBytes { get; set; }
+        public bool IsProtected { get; set; }
+        public string ProtectionReason { get; set; }
+
+        public CleanerScanRow()
+        {
+            RuleName = String.Empty;
+            FilePath = String.Empty;
+            ProtectionReason = String.Empty;
+        }
+    }
+
+    // Managed replacement for the PowerShell Get-ChildItem/Get-Item scan loops
+    // used by CleanerML and winapp2 rules. All call sites retain the original
+    // PowerShell path as a fallback when runtime compilation is unavailable.
+    public static class CleanerScanner
+    {
+        private delegate void EntryVisitor(string path, string name, bool isDirectory, FileAttributes attributes);
+
+        public static FileSystemInfo[] ScanCleanerTargets(
+            string path,
+            string search,
+            string regex,
+            string wholeRegex,
+            string nRegex,
+            string nWholeRegex,
+            string ruleType)
+        {
+            return ScanCleanerTargets(path, search, regex, wholeRegex, nRegex, nWholeRegex, ruleType, CancellationToken.None);
+        }
+
+        public static FileSystemInfo[] ScanCleanerTargets(
+            string path,
+            string search,
+            string regex,
+            string wholeRegex,
+            string nRegex,
+            string nWholeRegex,
+            string ruleType,
+            CancellationToken cancellationToken)
+        {
+            CleanerMatcher matcher = new CleanerMatcher(regex, wholeRegex, nRegex, nWholeRegex, ruleType);
+            List<FileSystemInfo> targets = ScanCleaner(path, search, matcher, cancellationToken);
+            return targets.ToArray();
+        }
+
+        public static CleanerScanRow[] AnalyzeCleanerTask(
+            string ruleName,
+            string command,
+            string path,
+            string search,
+            string regex,
+            string wholeRegex,
+            string nRegex,
+            string nWholeRegex,
+            string ruleType,
+            CancellationToken cancellationToken)
+        {
+            List<CleanerScanRow> rows = new List<CleanerScanRow>();
+            if (cancellationToken.IsCancellationRequested) { return rows.ToArray(); }
+            CleanerMatcher matcher = new CleanerMatcher(regex, wholeRegex, nRegex, nWholeRegex, ruleType);
+            List<FileSystemInfo> targets = ScanCleaner(path, search, matcher, cancellationToken);
+            return BuildAnalyzeRows(ruleName, targets, command, cancellationToken);
+        }
+
+        public static FileSystemInfo[] ScanRobustTargets(
+            string path,
+            string pattern,
+            bool recurse,
+            string[] excludeKeys)
+        {
+            return ScanRobustTargets(path, pattern, recurse, excludeKeys, CancellationToken.None);
+        }
+
+        public static FileSystemInfo[] ScanRobustTargets(
+            string path,
+            string pattern,
+            bool recurse,
+            string[] excludeKeys,
+            CancellationToken cancellationToken)
+        {
+            List<FileSystemInfo> targets = new List<FileSystemInfo>();
+            if (cancellationToken.IsCancellationRequested) { return targets.ToArray(); }
+
+            string expandedPath = ExpandPath(path);
+            if (String.IsNullOrWhiteSpace(expandedPath)) { return targets.ToArray(); }
+
+            List<string> filterPatterns = SplitPatterns(pattern);
+            List<WildcardMatcher> likePatterns = new List<WildcardMatcher>();
+            for (int i = 0; i < filterPatterns.Count; i++)
+            {
+                WildcardMatcher matcher = new WildcardMatcher(filterPatterns[i]);
+                if (!matcher.IsValid) { throw new ArgumentException("The specified wildcard character pattern is not valid: " + filterPatterns[i]); }
+                likePatterns.Add(matcher);
+            }
+            List<WildcardMatcher> excludes = new List<WildcardMatcher>();
+            if (excludeKeys != null)
+            {
+                for (int i = 0; i < excludeKeys.Length; i++)
+                {
+                    string key = excludeKeys[i];
+                    if (String.IsNullOrWhiteSpace(key)) { continue; }
+                    WildcardMatcher matcher = new WildcardMatcher(key);
+                    if (!matcher.IsValid) { throw new ArgumentException("The specified wildcard character pattern is not valid: " + key); }
+                    excludes.Add(matcher);
+                }
+            }
+
+            bool pathHasWildcard = expandedPath.IndexOf('*') >= 0 || expandedPath.IndexOf('?') >= 0;
+            List<FileSystemInfo> roots = new List<FileSystemInfo>();
+            if (pathHasWildcard)
+            {
+                roots = GetChildItemsByPath(expandedPath, cancellationToken);
+            }
+            else
+            {
+                FileSystemInfo item = GetLiteralItem(expandedPath);
+                if (item != null) { roots.Add(item); }
+            }
+
+            for (int r = 0; r < roots.Count; r++)
+            {
+                if (cancellationToken.IsCancellationRequested) { break; }
+                FileSystemInfo root = roots[r];
+                if (root == null) { continue; }
+                DirectoryInfo rootDirectory = root as DirectoryInfo;
+                if (rootDirectory == null)
+                {
+                    for (int p = 0; p < likePatterns.Count; p++)
+                    {
+                        if (!likePatterns[p].IsMatch(root.Name)) { continue; }
+                        if (excludes.Count > 0 && MatchesAny(excludes, root.FullName)) { break; }
+                        AddUniquePath(targets, root.FullName, false);
+                        break;
+                    }
+                    continue;
+                }
+
+                string rootPath = rootDirectory.FullName;
+                for (int p = 0; p < filterPatterns.Count; p++)
+                {
+                    if (cancellationToken.IsCancellationRequested) { break; }
+                    string filter = filterPatterns[p];
+                    WalkFilteredFiles(rootPath, filter, recurse, cancellationToken, excludes, targets);
+                }
+            }
+
+            return targets.ToArray();
+        }
+
+        public static CleanerScanRow[] AnalyzeRobustTask(
+            string ruleName,
+            string path,
+            string pattern,
+            bool recurse,
+            string[] excludeKeys,
+            CancellationToken cancellationToken)
+        {
+            List<FileSystemInfo> targets = new List<FileSystemInfo>();
+            if (cancellationToken.IsCancellationRequested) { return new CleanerScanRow[0]; }
+            FileSystemInfo[] scanned = ScanRobustTargets(path, pattern, recurse, excludeKeys, cancellationToken);
+            for (int i = 0; i < scanned.Length; i++) { targets.Add(scanned[i]); }
+            return BuildAnalyzeRows(ruleName, targets, null, cancellationToken);
+        }
+
+        public static CleanerScanRow AnalyzeSingleTarget(string ruleName, string path, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested || String.IsNullOrWhiteSpace(path)) { return null; }
+            FileAttributes attributes;
+            if (!TryGetAttributes(path, out attributes)) { return null; }
+
+            bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+            CleanerScanRow row = new CleanerScanRow();
+            row.RuleName = ruleName ?? String.Empty;
+            row.FilePath = path;
+            row.RawBytes = isDirectory ? MeasureDirectoryBytes(path, cancellationToken) : MeasureFileBytes(path);
+            ProtectionEvaluator protection = new ProtectionEvaluator();
+            string reason;
+            bool isProtected;
+            protection.Evaluate(path, isDirectory, out isProtected, out reason);
+            row.IsProtected = isProtected;
+            row.ProtectionReason = reason;
+            return row;
+        }
+
+        private static List<FileSystemInfo> ScanCleaner(string rawPath, string search, CleanerMatcher matcher, CancellationToken cancellationToken)
+        {
+            List<FileSystemInfo> targets = new List<FileSystemInfo>();
+            if (cancellationToken.IsCancellationRequested) { return targets; }
+            if (String.IsNullOrWhiteSpace(rawPath)) { return targets; }
+
+            string path = ExpandPath(rawPath);
+            if (String.IsNullOrWhiteSpace(path)) { return targets; }
+
+            string mode = String.IsNullOrEmpty(search) ? "file" : search.ToLowerInvariant();
+            List<FileSystemInfo> roots = ResolveCleanerRoots(path, mode, cancellationToken);
+            if (roots.Count == 0) { return targets; }
+
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                if (cancellationToken.IsCancellationRequested) { break; }
+                FileSystemInfo root = roots[i];
+                if (root == null) { continue; }
+                bool rootIsDirectory = root is DirectoryInfo;
+
+                if (mode == "file" || mode == "glob")
+                {
+                    if (matcher.IsMatch(root.Name, root.FullName, rootIsDirectory))
+                    {
+                        AddTarget(targets, seen, root.FullName, rootIsDirectory);
+                    }
+                    continue;
+                }
+
+                if (mode == "walk.files")
+                {
+                    if (!rootIsDirectory)
+                    {
+                        if (matcher.IsMatch(root.Name, root.FullName, false))
+                        {
+                            AddTarget(targets, seen, root.FullName, false);
+                        }
+                        continue;
+                    }
+                    WalkEntries(root.FullName, true, true, false, cancellationToken, delegate(string entryPath, string name, bool isDir, FileAttributes attributes)
+                    {
+                        if (matcher.IsMatch(name, entryPath, isDir)) { AddTarget(targets, seen, entryPath, isDir); }
+                    });
+                    continue;
+                }
+
+                if (mode == "walk.all" || mode == "deep")
+                {
+                    if (matcher.IsMatch(root.Name, root.FullName, rootIsDirectory))
+                    {
+                        AddTarget(targets, seen, root.FullName, rootIsDirectory);
+                    }
+                    if (rootIsDirectory)
+                    {
+                        WalkEntries(root.FullName, true, true, true, cancellationToken, delegate(string entryPath, string name, bool isDir, FileAttributes attributes)
+                        {
+                            if (matcher.IsMatch(name, entryPath, isDir)) { AddTarget(targets, seen, entryPath, isDir); }
+                        });
+                    }
+                    continue;
+                }
+
+                if (mode == "walk.top")
+                {
+                    if (matcher.IsMatch(root.Name, root.FullName, rootIsDirectory))
+                    {
+                        AddTarget(targets, seen, root.FullName, rootIsDirectory);
+                    }
+                    if (rootIsDirectory)
+                    {
+                        WalkEntries(root.FullName, false, true, true, cancellationToken, delegate(string entryPath, string name, bool isDir, FileAttributes attributes)
+                        {
+                            if (matcher.IsMatch(name, entryPath, isDir)) { AddTarget(targets, seen, entryPath, isDir); }
+                        });
+                    }
+                }
+            }
+
+            targets.Sort(delegate(FileSystemInfo left, FileSystemInfo right)
+            {
+                if (left == null) { return right == null ? 0 : -1; }
+                if (right == null) { return 1; }
+                return StringComparer.CurrentCultureIgnoreCase.Compare(left.FullName, right.FullName);
+            });
+            List<FileSystemInfo> unique = new List<FileSystemInfo>();
+            HashSet<string> uniqueNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (uniqueNames.Add(targets[i].FullName)) { unique.Add(targets[i]); }
+            }
+            return unique;
+        }
+
+        private static List<FileSystemInfo> ResolveCleanerRoots(string path, string mode, CancellationToken cancellationToken)
+        {
+            List<FileSystemInfo> roots = new List<FileSystemInfo>();
+            bool hasStarOrQuestion = path.IndexOf('*') >= 0 || path.IndexOf('?') >= 0;
+
+            if (mode == "file")
+            {
+                if (hasStarOrQuestion)
+                {
+                    roots.AddRange(GetChildItemsByPath(path, cancellationToken));
+                }
+                else
+                {
+                    FileSystemInfo item = GetLiteralItem(path);
+                    if (item != null) { roots.Add(item); }
+                }
+                return roots;
+            }
+
+            if (mode == "glob")
+            {
+                roots.AddRange(GetChildItemsByPath(path, cancellationToken));
+                return roots;
+            }
+
+            if (mode == "walk.files" || mode == "walk.all")
+            {
+                if (!hasStarOrQuestion)
+                {
+                    FileSystemInfo item = GetLiteralItem(path);
+                    if (item != null) { roots.Add(item); return roots; }
+                }
+                roots.AddRange(GetChildItemsByPath(path, cancellationToken));
+                return roots;
+            }
+
+            if (mode == "walk.top" || mode == "deep")
+            {
+                FileSystemInfo item = GetLiteralItem(path);
+                if (item != null) { roots.Add(item); }
+            }
+
+            return roots;
+        }
+
+        private static List<string> SplitPatterns(string rawPatterns)
+        {
+            List<string> patterns = new List<string>();
+            if (!String.IsNullOrEmpty(rawPatterns))
+            {
+                string[] parts = rawPatterns.Split(new char[] { ';' });
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string part = parts[i] == null ? String.Empty : parts[i].Trim();
+                    if (part.Length > 0) { patterns.Add(part); }
+                }
+            }
+            if (patterns.Count == 0) { patterns.Add("*"); }
+            return patterns;
+        }
+
+        private static void WalkFilteredFiles(
+            string directory,
+            string filter,
+            bool recursive,
+            CancellationToken cancellationToken,
+            List<WildcardMatcher> excludes,
+            List<FileSystemInfo> targets)
+        {
+            if (cancellationToken.IsCancellationRequested) { return; }
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(directory, filter, SearchOption.TopDirectoryOnly))
+                {
+                    if (cancellationToken.IsCancellationRequested) { return; }
+                    if (excludes.Count > 0 && MatchesAny(excludes, file)) { continue; }
+                    AddUniquePath(targets, file, false);
+                }
+            }
+            catch { }
+
+            if (!recursive) { return; }
+            try
+            {
+                foreach (string child in Directory.EnumerateDirectories(directory))
+                {
+                    if (cancellationToken.IsCancellationRequested) { return; }
+                    FileAttributes attributes;
+                    if (!TryGetAttributes(child, out attributes)) { continue; }
+                    if ((attributes & FileAttributes.ReparsePoint) != 0) { continue; }
+                    WalkFilteredFiles(child, filter, true, cancellationToken, excludes, targets);
+                }
+            }
+            catch { }
+        }
+
+        private static void AddUniquePath(List<FileSystemInfo> targets, string path, bool isDirectory)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return; }
+            try
+            {
+                if (isDirectory) { targets.Add(new DirectoryInfo(path)); }
+                else { targets.Add(new FileInfo(path)); }
+            }
+            catch { }
+        }
+
+        private static List<FileSystemInfo> GetChildItemsByPath(string path, CancellationToken cancellationToken)
+        {
+            List<FileSystemInfo> results = new List<FileSystemInfo>();
+            if (String.IsNullOrWhiteSpace(path)) { return results; }
+
+            if (!ContainsWildcardMagic(path))
+            {
+                FileAttributes attributes;
+                if (!TryGetAttributes(path, out attributes)) { return results; }
+                bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+                if (!isDirectory)
+                {
+                    FileSystemInfo file = CreateItem(path, false);
+                    if (file != null) { results.Add(file); }
+                    return results;
+                }
+
+                try
+                {
+                    DirectoryInfo directory = new DirectoryInfo(path);
+                    foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
+                    {
+                        if (cancellationToken.IsCancellationRequested) { return results; }
+                        results.Add(entry);
+                    }
+                }
+                catch { }
+                return results;
+            }
+
+            return ExpandGlob(path, true, true, cancellationToken);
+        }
+
+        private static List<FileSystemInfo> ExpandGlob(string pattern, bool includeFiles, bool includeDirectories, CancellationToken cancellationToken)
+        {
+            List<FileSystemInfo> results = new List<FileSystemInfo>();
+            if (String.IsNullOrWhiteSpace(pattern)) { return results; }
+
+            string normalized = pattern.Replace('/', '\\');
+            string root = null;
+            try { root = Path.GetPathRoot(normalized); }
+            catch { return results; }
+            if (String.IsNullOrEmpty(root))
+            {
+                try
+                {
+                    normalized = Path.Combine(Environment.CurrentDirectory, normalized);
+                    root = Path.GetPathRoot(normalized);
+                }
+                catch { return results; }
+            }
+            if (String.IsNullOrEmpty(root)) { return results; }
+
+            string rest = normalized.Substring(root.Length);
+            string[] segments = rest.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+            {
+                FileAttributes rootAttributes;
+                if (TryGetAttributes(root, out rootAttributes))
+                {
+                    bool rootIsDirectory = (rootAttributes & FileAttributes.Directory) != 0;
+                    FileSystemInfo rootItem = CreateItem(root, rootIsDirectory);
+                    if (rootItem != null) { results.Add(rootItem); }
+                }
+                return results;
+            }
+
+            List<string> current = new List<string>();
+            current.Add(root);
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (cancellationToken.IsCancellationRequested) { return results; }
+                string segment = segments[i];
+                bool last = i == segments.Length - 1;
+                bool needsDirectory = !last;
+                bool segmentHasWildcard = ContainsWildcardMagic(segment) || segment.IndexOf('`') >= 0;
+                WildcardMatcher segmentMatcher = segmentHasWildcard ? new WildcardMatcher(segment) : null;
+                List<string> next = new List<string>();
+
+                for (int j = 0; j < current.Count; j++)
+                {
+                    if (cancellationToken.IsCancellationRequested) { return results; }
+                    string directory = current[j];
+                    if (segmentMatcher != null)
+                    {
+                        DirectoryInfo info;
+                        try { info = new DirectoryInfo(directory); }
+                        catch { continue; }
+                        try
+                        {
+                            foreach (FileSystemInfo entry in info.EnumerateFileSystemInfos())
+                            {
+                                if (cancellationToken.IsCancellationRequested) { return results; }
+                                if (!segmentMatcher.IsMatch(entry.Name)) { continue; }
+                                bool entryIsDirectory = entry is DirectoryInfo;
+                                if (needsDirectory)
+                                {
+                                    if (entryIsDirectory) { next.Add(entry.FullName); }
+                                }
+                                else if (entryIsDirectory ? includeDirectories : includeFiles)
+                                {
+                                    next.Add(entry.FullName);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        string combined;
+                        try { combined = Path.Combine(directory, segment); }
+                        catch { continue; }
+                        FileAttributes attributes;
+                        if (!TryGetAttributes(combined, out attributes))
+                        {
+                            if (needsDirectory) { continue; }
+                            continue;
+                        }
+                        bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+                        if (needsDirectory)
+                        {
+                            if (isDirectory) { next.Add(combined); }
+                        }
+                        else if (isDirectory ? includeDirectories : includeFiles)
+                        {
+                            next.Add(combined);
+                        }
+                    }
+                }
+
+                current = next;
+                if (current.Count == 0) { return results; }
+            }
+
+            for (int i = 0; i < current.Count; i++)
+            {
+                string itemPath = current[i];
+                FileAttributes attributes;
+                if (!TryGetAttributes(itemPath, out attributes)) { continue; }
+                bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+                if (isDirectory ? includeDirectories : includeFiles)
+                {
+                    FileSystemInfo item = CreateItem(itemPath, isDirectory);
+                    if (item != null) { results.Add(item); }
+                }
+            }
+            return results;
+        }
+
+        private static FileSystemInfo GetLiteralItem(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return null; }
+            FileAttributes attributes;
+            if (!TryGetAttributes(path, out attributes)) { return null; }
+            bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+            return CreateItem(path, isDirectory);
+        }
+
+        private static FileSystemInfo CreateItem(string path, bool isDirectory)
+        {
+            try
+            {
+                string normalized = Path.GetFullPath(path);
+                if (isDirectory)
+                {
+                    string root = Path.GetPathRoot(normalized);
+                    if (!String.IsNullOrEmpty(root) && normalized.Length > root.Length)
+                    {
+                        normalized = normalized.TrimEnd('\\');
+                    }
+                }
+                return isDirectory ? (FileSystemInfo)new DirectoryInfo(normalized) : new FileInfo(normalized);
+            }
+            catch
+            {
+                try
+                {
+                    return isDirectory ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
+                }
+                catch { return null; }
+            }
+        }
+
+        private static bool TryGetAttributes(string path, out FileAttributes attributes)
+        {
+            attributes = 0;
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            try
+            {
+                attributes = File.GetAttributes(path);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void WalkEntries(
+            string rootPath,
+            bool recursive,
+            bool includeFiles,
+            bool includeDirectories,
+            CancellationToken cancellationToken,
+            EntryVisitor visitor)
+        {
+            if (String.IsNullOrWhiteSpace(rootPath)) { return; }
+
+            if (!recursive)
+            {
+                try
+                {
+                    DirectoryInfo directory = new DirectoryInfo(rootPath);
+                    foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
+                    {
+                        if (cancellationToken.IsCancellationRequested) { return; }
+                        bool isDirectory = entry is DirectoryInfo;
+                        if ((isDirectory && includeDirectories) || (!isDirectory && includeFiles))
+                        {
+                            visitor(entry.FullName, entry.Name, isDirectory, entry.Attributes);
+                        }
+                    }
+                }
+                catch { }
+                return;
+            }
+
+            Queue<string> pending = new Queue<string>();
+            pending.Enqueue(rootPath);
+            while (pending.Count > 0)
+            {
+                if (cancellationToken.IsCancellationRequested) { return; }
+                string directoryPath = pending.Dequeue();
+                try
+                {
+                    DirectoryInfo directory = new DirectoryInfo(directoryPath);
+                    foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
+                    {
+                        if (cancellationToken.IsCancellationRequested) { return; }
+                        FileAttributes attributes = entry.Attributes;
+                        bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+                        if (isDirectory)
+                        {
+                            if (includeDirectories)
+                            {
+                                visitor(entry.FullName, entry.Name, true, attributes);
+                            }
+                            if ((attributes & FileAttributes.ReparsePoint) == 0)
+                            {
+                                pending.Enqueue(entry.FullName);
+                            }
+                        }
+                        else if (includeFiles)
+                        {
+                            visitor(entry.FullName, entry.Name, false, attributes);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static string LeafName(string path, string fallback)
+        {
+            try
+            {
+                string name = Path.GetFileName(path);
+                if (!String.IsNullOrEmpty(name)) { return name; }
+            }
+            catch { }
+            return fallback ?? String.Empty;
+        }
+
+        private static void AddTarget(List<FileSystemInfo> targets, HashSet<string> seen, string path, bool isDirectory)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return; }
+            if (!seen.Add(path)) { return; }
+            FileSystemInfo item = CreateItem(path, isDirectory);
+            if (item != null) { targets.Add(item); }
+        }
+
+        private static CleanerScanRow[] BuildAnalyzeRows(string ruleName, List<FileSystemInfo> targets, string command, CancellationToken cancellationToken)
+        {
+            List<CleanerScanRow> rows = new List<CleanerScanRow>();
+            string commandText = String.IsNullOrEmpty(command) ? String.Empty : command.ToLowerInvariant();
+            if (commandText == "winreg" || commandText == "process") { return rows.ToArray(); }
+
+            ProtectionEvaluator protection = new ProtectionEvaluator();
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (cancellationToken.IsCancellationRequested) { break; }
+                FileSystemInfo target = targets[i];
+                if (target == null) { continue; }
+                bool isDirectory = target is DirectoryInfo;
+
+                if (commandText == "truncate" && isDirectory) { continue; }
+                if (commandText == "sqlite.vacuum")
+                {
+                    if (isDirectory) { continue; }
+                    string extension = target.Extension;
+                    string name = target.Name;
+                    bool sqliteTarget =
+                        String.Equals(extension, ".db", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(extension, ".sqlite", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(extension, ".sqlite3", StringComparison.OrdinalIgnoreCase) ||
+                        (name != null && name.EndsWith(".db", StringComparison.OrdinalIgnoreCase));
+                    if (!sqliteTarget) { continue; }
+                }
+
+                CleanerScanRow row = new CleanerScanRow();
+                row.RuleName = ruleName ?? String.Empty;
+                row.FilePath = target.FullName;
+                row.RawBytes = isDirectory ? MeasureDirectoryBytes(target.FullName, cancellationToken) : MeasureFileBytes(target.FullName);
+                string reason;
+                bool isProtected;
+                protection.Evaluate(target.FullName, isDirectory, out isProtected, out reason);
+                row.IsProtected = isProtected;
+                row.ProtectionReason = reason;
+                rows.Add(row);
+            }
+            return rows.ToArray();
+        }
+
+        private static long MeasureFileBytes(string path)
+        {
+            try { return new FileInfo(path).Length; }
+            catch { return 0; }
+        }
+
+        private static long MeasureDirectoryBytes(string path, CancellationToken cancellationToken)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return 0; }
+            long total = 0;
+            try
+            {
+                FileAttributes rootAttributes = File.GetAttributes(path);
+                if ((rootAttributes & FileAttributes.ReparsePoint) != 0) { return 0; }
+            }
+            catch { return 0; }
+
+            HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Stack<string> pending = new Stack<string>();
+            pending.Push(path);
+            while (pending.Count > 0)
+            {
+                if (cancellationToken.IsCancellationRequested) { break; }
+                string directory = pending.Pop();
+                string key;
+                try
+                {
+                    key = new DirectoryInfo(directory).FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                }
+                catch { key = directory; }
+                if (!visited.Add(key)) { continue; }
+                try
+                {
+                    FileAttributes attributes = File.GetAttributes(directory);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0) { continue; }
+                }
+                catch { continue; }
+
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(directory))
+                    {
+                        if (cancellationToken.IsCancellationRequested) { break; }
+                        try { total += new FileInfo(file).Length; }
+                        catch { }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    foreach (string child in Directory.EnumerateDirectories(directory))
+                    {
+                        if (cancellationToken.IsCancellationRequested) { break; }
+                        FileAttributes attributes;
+                        if (!TryGetAttributes(child, out attributes)) { continue; }
+                        if ((attributes & FileAttributes.ReparsePoint) != 0) { continue; }
+                        pending.Push(child);
+                    }
+                }
+                catch { }
+            }
+            return total;
+        }
+
+        private static string ExpandPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return String.Empty; }
+            try { path = Environment.ExpandEnvironmentVariables(path); }
+            catch { }
+            return path.Replace('/', '\\');
+        }
+
+        private static bool ContainsWildcardMagic(string value)
+        {
+            if (String.IsNullOrEmpty(value)) { return false; }
+            return value.IndexOf('*') >= 0 || value.IndexOf('?') >= 0 || value.IndexOf('[') >= 0;
+        }
+
+        private static bool MatchesAny(List<WildcardMatcher> matchers, string value)
+        {
+            for (int i = 0; i < matchers.Count; i++)
+            {
+                if (matchers[i].IsMatch(value)) { return true; }
+            }
+            return false;
+        }
+
+        private sealed class CleanerMatcher
+        {
+            private readonly string _type;
+            private readonly Regex _regex;
+            private readonly Regex _wholeRegex;
+            private readonly Regex _notRegex;
+            private readonly Regex _notWholeRegex;
+            private readonly bool _valid;
+
+            public CleanerMatcher(string regex, string wholeRegex, string nRegex, string nWholeRegex, string ruleType)
+            {
+                _type = ruleType ?? String.Empty;
+                _valid = true;
+                try
+                {
+                    _regex = Compile(regex);
+                    _wholeRegex = Compile(wholeRegex);
+                    _notRegex = Compile(nRegex);
+                    _notWholeRegex = Compile(nWholeRegex);
+                }
+                catch { _valid = false; }
+            }
+
+            private static Regex Compile(string pattern)
+            {
+                if (String.IsNullOrEmpty(pattern)) { return null; }
+                return new Regex(pattern, RegexOptions.IgnoreCase);
+            }
+
+            public bool IsMatch(string name, string fullPath, bool isDirectory)
+            {
+                if (!_valid) { return false; }
+                if (String.Equals(_type, "f", StringComparison.OrdinalIgnoreCase) && isDirectory) { return false; }
+                if (String.Equals(_type, "d", StringComparison.OrdinalIgnoreCase) && !isDirectory) { return false; }
+
+                string leaf = name ?? String.Empty;
+                string full = fullPath ?? String.Empty;
+                if (_regex != null && !_regex.IsMatch(leaf)) { return false; }
+                if (_wholeRegex != null && !_wholeRegex.IsMatch(full)) { return false; }
+                if (_notRegex != null && _notRegex.IsMatch(leaf)) { return false; }
+                if (_notWholeRegex != null && _notWholeRegex.IsMatch(full)) { return false; }
+                return true;
+            }
+        }
+
+        // PowerShell WildcardPattern semantics for -like and provider path
+        // wildcards: *, ?, backtick escaping, and [abc]/[a-z] classes. Windows
+        // PowerShell 5.1 treats ! and ^ as literal class members, not negation.
+        private sealed class WildcardMatcher
+        {
+            private enum TokenKind { Literal, AnyChar, Star, CharacterClass }
+
+            private sealed class Token
+            {
+                public TokenKind Kind;
+                public char Character;
+                public List<char[]> Ranges;
+            }
+
+            private readonly List<Token> _tokens;
+            private readonly bool _valid;
+
+            public WildcardMatcher(string pattern)
+            {
+                _tokens = new List<Token>();
+                _valid = Parse(pattern ?? String.Empty, _tokens);
+            }
+
+            public bool IsValid
+            {
+                get { return _valid; }
+            }
+
+            public bool IsMatch(string value)
+            {
+                if (!_valid || value == null) { return false; }
+                int tokenIndex = 0;
+                int valueIndex = 0;
+                int starToken = -1;
+                int starValue = -1;
+                while (valueIndex < value.Length)
+                {
+                    if (tokenIndex < _tokens.Count)
+                    {
+                        Token token = _tokens[tokenIndex];
+                        if (token.Kind == TokenKind.Star)
+                        {
+                            starToken = tokenIndex;
+                            starValue = valueIndex;
+                            tokenIndex++;
+                            continue;
+                        }
+                        if (TokenMatches(token, value[valueIndex]))
+                        {
+                            tokenIndex++;
+                            valueIndex++;
+                            continue;
+                        }
+                    }
+                    if (starToken >= 0)
+                    {
+                        tokenIndex = starToken + 1;
+                        starValue++;
+                        valueIndex = starValue;
+                        continue;
+                    }
+                    return false;
+                }
+                while (tokenIndex < _tokens.Count && _tokens[tokenIndex].Kind == TokenKind.Star) { tokenIndex++; }
+                return tokenIndex == _tokens.Count;
+            }
+
+            private static bool TokenMatches(Token token, char character)
+            {
+                if (token.Kind == TokenKind.AnyChar) { return true; }
+                char upper = Char.ToUpperInvariant(character);
+                if (token.Kind == TokenKind.Literal)
+                {
+                    return upper == Char.ToUpperInvariant(token.Character);
+                }
+                if (token.Kind == TokenKind.CharacterClass)
+                {
+                    if (token.Ranges == null) { return false; }
+                    for (int i = 0; i < token.Ranges.Count; i++)
+                    {
+                        char start = Char.ToUpperInvariant(token.Ranges[i][0]);
+                        char end = Char.ToUpperInvariant(token.Ranges[i][1]);
+                        if (upper >= start && upper <= end) { return true; }
+                    }
+                }
+                return false;
+            }
+
+            private static bool Parse(string pattern, List<Token> tokens)
+            {
+                int i = 0;
+                while (i < pattern.Length)
+                {
+                    char c = pattern[i];
+                    if (c == '*')
+                    {
+                        if (tokens.Count == 0 || tokens[tokens.Count - 1].Kind != TokenKind.Star)
+                        {
+                            Token token = new Token();
+                            token.Kind = TokenKind.Star;
+                            tokens.Add(token);
+                        }
+                        i++;
+                    }
+                    else if (c == '?')
+                    {
+                        Token token = new Token();
+                        token.Kind = TokenKind.AnyChar;
+                        tokens.Add(token);
+                        i++;
+                    }
+                    else if (c == '`')
+                    {
+                        Token token = new Token();
+                        token.Kind = TokenKind.Literal;
+                        if (i + 1 < pattern.Length) { i++; token.Character = pattern[i]; }
+                        else { token.Character = '`'; }
+                        tokens.Add(token);
+                        i++;
+                    }
+                    else if (c == '[')
+                    {
+                        int close = FindClassClose(pattern, i + 1);
+                        if (close < 0) { return false; }
+                        Token token = ParseClass(pattern, i + 1, close);
+                        if (token == null) { return false; }
+                        token.Kind = TokenKind.CharacterClass;
+                        tokens.Add(token);
+                        i = close + 1;
+                    }
+                    else
+                    {
+                        Token token = new Token();
+                        token.Kind = TokenKind.Literal;
+                        token.Character = c;
+                        tokens.Add(token);
+                        i++;
+                    }
+                }
+                return true;
+            }
+
+            private static int FindClassClose(string pattern, int start)
+            {
+                int i = start;
+                if (i < pattern.Length && pattern[i] == ']') { i++; }
+                while (i < pattern.Length)
+                {
+                    char c = pattern[i];
+                    if (c == '`' && i + 1 < pattern.Length) { i += 2; continue; }
+                    if (c == ']') { return i; }
+                    i++;
+                }
+                return -1;
+            }
+
+            private static Token ParseClass(string pattern, int start, int close)
+            {
+                List<char> characters = new List<char>();
+                List<bool> escaped = new List<bool>();
+                int i = start;
+                while (i < close)
+                {
+                    char c = pattern[i];
+                    if (c == '`' && i + 1 < close)
+                    {
+                        i++;
+                        characters.Add(pattern[i]);
+                        escaped.Add(true);
+                        i++;
+                    }
+                    else
+                    {
+                        characters.Add(c);
+                        escaped.Add(false);
+                        i++;
+                    }
+                }
+
+                Token token = new Token();
+                token.Ranges = new List<char[]>();
+                int index = 0;
+                while (index < characters.Count)
+                {
+                    if (index + 2 < characters.Count && !escaped[index + 1] && characters[index + 1] == '-')
+                    {
+                        char rangeStart = characters[index];
+                        char rangeEnd = characters[index + 2];
+                        if (rangeStart > rangeEnd) { return null; }
+                        token.Ranges.Add(new char[] { rangeStart, rangeEnd });
+                        index += 3;
+                    }
+                    else
+                    {
+                        char single = characters[index];
+                        token.Ranges.Add(new char[] { single, single });
+                        index++;
+                    }
+                }
+                return token;
+            }
+        }
+
+        private sealed class ProtectionEvaluator
+        {
+            private static readonly Regex ProtectedOwnerPattern = new Regex(
+                @"TrustedInstaller|NT AUTHORITY\\SYSTEM|^SYSTEM$",
+                RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex AccessDeniedPattern = new Regex(
+                @"access.*denied|unauthorized",
+                RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+            private readonly string[] _protectedRoots;
+
+            public ProtectionEvaluator()
+            {
+                _protectedRoots = BuildProtectedRoots();
+            }
+
+            public void Evaluate(string path, bool isDirectory, out bool isProtected, out string reason)
+            {
+                List<string> reasons = new List<string>();
+                if (String.IsNullOrWhiteSpace(path))
+                {
+                    isProtected = false;
+                    reason = String.Empty;
+                    return;
+                }
+
+                FileAttributes attributes = 0;
+                bool haveItem = true;
+                try { attributes = File.GetAttributes(path); }
+                catch (UnauthorizedAccessException)
+                {
+                    AddReason(reasons, "Access denied");
+                    haveItem = false;
+                }
+                catch (Exception ex)
+                {
+                    if (IsAccessDeniedMessage(ex.Message)) { AddReason(reasons, "Access denied"); }
+                    haveItem = false;
+                }
+
+                if (haveItem)
+                {
+                    bool systemAttribute = (attributes & FileAttributes.System) == FileAttributes.System;
+                    if (systemAttribute) { AddReason(reasons, "System attribute"); }
+
+                    bool isSystemArea = IsUnderProtectedRoot(path, _protectedRoots);
+                    if (isSystemArea || systemAttribute)
+                    {
+                        try
+                        {
+                            string owner = GetOwnerName(path, isDirectory);
+                            if (!String.IsNullOrEmpty(owner) && ProtectedOwnerPattern.IsMatch(owner))
+                            {
+                                AddReason(reasons, "System-owned");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            if (IsAccessDeniedMessage(ex.Message)) { AddReason(reasons, "Access denied"); }
+                        }
+                    }
+
+                    if (!isDirectory)
+                    {
+                        FileStream stream = null;
+                        try
+                        {
+                            stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                        }
+                        catch (UnauthorizedAccessException) { AddReason(reasons, "Access denied"); }
+                        catch (IOException) { AddReason(reasons, "In use"); }
+                        catch { }
+                        finally
+                        {
+                            if (stream != null)
+                            {
+                                try { stream.Close(); } catch { }
+                                try { stream.Dispose(); } catch { }
+                            }
+                        }
+                    }
+                }
+
+                reason = String.Join(", ", reasons.ToArray());
+                isProtected = reason.Length > 0;
+            }
+
+            private static string[] BuildProtectedRoots()
+            {
+                List<string> roots = new List<string>();
+                string systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
+                string programFiles = Environment.GetEnvironmentVariable("ProgramFiles");
+                string programFilesX86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+                string programData = Environment.GetEnvironmentVariable("ProgramData");
+
+                AddRoot(roots, systemRoot, "Temp");
+                AddRoot(roots, systemRoot, "Logs");
+                AddRoot(roots, systemRoot, "System32");
+                AddRoot(roots, systemRoot, "SysWOW64");
+                AddRoot(roots, systemRoot, "WinSxS");
+                AddRoot(roots, systemRoot, "servicing");
+                AddRoot(roots, systemRoot, "SystemResources");
+                AddRoot(roots, programFiles, "WindowsApps");
+                AddRoot(roots, programFiles, "Windows Defender");
+                AddRoot(roots, programFilesX86, "Windows Defender");
+                AddRoot(roots, programData, "Microsoft\\Windows Defender");
+                return roots.ToArray();
+            }
+
+            private static void AddRoot(List<string> roots, string basePath, string suffix)
+            {
+                if (String.IsNullOrWhiteSpace(basePath)) { return; }
+                string combined;
+                try { combined = Path.Combine(basePath, suffix); }
+                catch { return; }
+                if (String.IsNullOrWhiteSpace(combined)) { return; }
+                string normalized = NormalizeFullPath(combined);
+                if (!String.IsNullOrEmpty(normalized)) { roots.Add(normalized); }
+            }
+
+            private static string NormalizeFullPath(string path)
+            {
+                try { return Path.GetFullPath(path).TrimEnd('\\'); }
+                catch { return path.TrimEnd('\\'); }
+            }
+
+            private static bool IsUnderProtectedRoot(string path, string[] roots)
+            {
+                string fullPath = NormalizeFullPath(path);
+                for (int i = 0; i < roots.Length; i++)
+                {
+                    string root = roots[i];
+                    if (String.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase) ||
+                        fullPath.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            private static string GetOwnerName(string path, bool isDirectory)
+            {
+                FileSystemSecurity security = isDirectory
+                    ? (FileSystemSecurity)Directory.GetAccessControl(path)
+                    : (FileSystemSecurity)File.GetAccessControl(path);
+                IdentityReference owner = security.GetOwner(typeof(NTAccount));
+                return owner == null ? String.Empty : owner.Value;
+            }
+
+            private static bool IsAccessDeniedMessage(string message)
+            {
+                return !String.IsNullOrEmpty(message) && AccessDeniedPattern.IsMatch(message);
+            }
+
+            private static void AddReason(List<string> reasons, string reason)
+            {
+                if (String.IsNullOrEmpty(reason)) { return; }
+                for (int i = 0; i < reasons.Count; i++)
+                {
+                    if (String.Equals(reasons[i], reason, StringComparison.OrdinalIgnoreCase)) { return; }
+                }
+                reasons.Add(reason);
+            }
         }
     }
 }
@@ -26580,7 +27798,7 @@ function Get-WmtCleanupProtectionInfo {
                 }
             }
 
-            if (-not $ItemInfo.PSIsContainer) {
+            if (-not ($ItemInfo -is [System.IO.DirectoryInfo])) {
                 $stream = $null
                 try {
                     $stream = [System.IO.File]::Open($ItemInfo.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
@@ -26623,56 +27841,129 @@ function Invoke-RobustClean {
 
     try {
         $batchCount = 0
-        $patterns = @($Pattern -split ';' | ForEach-Object { ([string]$_).Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        if ($patterns.Count -eq 0) { $patterns = @("*") }
-        $hasExcludeKeys = ($ExcludeKeys -and $ExcludeKeys.Count -gt 0)
-
-        $roots = @()
-        if ($pathHasWildcard) {
-            $roots = @(Get-ChildItem -Path $Path -Force -ErrorAction SilentlyContinue)
+        $accelerated = $false
+        $acceleratedRows = @()
+        $acceleratedTargets = @()
+        if (Test-WmtCleanerAcceleratorReady) {
+            try {
+                if ($isAnalyze) {
+                    $acceleratedRows = @([Wmt.Cleaner.CleanerScanner]::AnalyzeRobustTask(
+                            [string]$RuleName,
+                            [string]$Path,
+                            [string]$Pattern,
+                            [bool]$Recurse,
+                            $ExcludeKeys,
+                            [System.Threading.CancellationToken]::None))
+                }
+                else {
+                    $acceleratedTargets = @([Wmt.Cleaner.CleanerScanner]::ScanRobustTargets(
+                            [string]$Path,
+                            [string]$Pattern,
+                            [bool]$Recurse,
+                            $ExcludeKeys,
+                            [System.Threading.CancellationToken]::None))
+                }
+                $accelerated = $true
+            }
+            catch {
+                if ($script:WmtDebug) { Write-GuiLog "RobustClean accelerator fallback ($Path): $($_.Exception.Message)" }
+                $accelerated = $false
+                $acceleratedRows = @()
+                $acceleratedTargets = @()
+            }
         }
-        else {
-            $roots = @(Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
-        }
 
-        foreach ($root in $roots) {
-            if (-not $root) { continue }
-
-            if (-not $root.PSIsContainer) {
-                foreach ($patternItem in $patterns) {
-                    if ($root.Name -like $patternItem) {
-                        if ($hasExcludeKeys) {
-                            $excluded = $false
-                            foreach ($exKey in $ExcludeKeys) {
-                                if ($root.FullName -like $exKey) { $excluded = $true; break }
-                            }
-                            if ($excluded) { break }
-                        }
-                        Add-WmtCleanupTarget -Path $root.FullName -RuleName $RuleName
-                        $batchCount++
-                        break
+        if ($accelerated) {
+            if ($isAnalyze) {
+                foreach ($row in $acceleratedRows) {
+                    if (-not $row -or [string]::IsNullOrWhiteSpace([string]$row.FilePath)) { continue }
+                    $rawBytes = [int64]$row.RawBytes
+                    $previewList.Add([PSCustomObject]@{
+                            RuleName         = [string]$row.RuleName
+                            FilePath         = [string]$row.FilePath
+                            RawBytes         = $rawBytes
+                            IsProtected      = [bool]$row.IsProtected
+                            ProtectionReason = [string]$row.ProtectionReason
+                        })
+                    $stats.Deleted++
+                    $stats.Bytes += $rawBytes
+                    $batchCount++
+                    if ($batchCount -gt 50) {
+                        $mb = [math]::Round($stats.Bytes / 1MB, 2)
+                        $verb = if ($isAnalyze) { "Found" } else { "Removed" }
+                        $pLabel.Text = "${verb}: $($stats.Deleted) | Space: $mb MB"
+                        Invoke-WmtDispatcherPump -Dispatcher $pForm.Dispatcher
+                        $batchCount = 0
                     }
                 }
             }
             else {
-                foreach ($patternItem in $patterns) {
-                    foreach ($file in @(Get-ChildItem -LiteralPath $root.FullName -Filter $patternItem -File -Recurse:$Recurse -Force -ErrorAction SilentlyContinue)) {
-                        if ($hasExcludeKeys) {
-                            $excluded = $false
-                            foreach ($exKey in $ExcludeKeys) {
-                                if ($file.FullName -like $exKey) { $excluded = $true; break }
-                            }
-                            if ($excluded) { continue }
-                        }
-                        Add-WmtCleanupTarget -Path $file.FullName -RuleName $RuleName
-                        $batchCount++
+                foreach ($target in $acceleratedTargets) {
+                    if (-not $target) { continue }
+                    Add-WmtCleanupTarget -Path $target.FullName -RuleName $RuleName
+                    $batchCount++
+                    if ($batchCount -gt 50) {
+                        $mb = [math]::Round($stats.Bytes / 1MB, 2)
+                        $verb = if ($isAnalyze) { "Found" } else { "Removed" }
+                        $pLabel.Text = "${verb}: $($stats.Deleted) | Space: $mb MB"
+                        Invoke-WmtDispatcherPump -Dispatcher $pForm.Dispatcher
+                        $batchCount = 0
+                    }
+                }
+            }
+        }
+        else {
+            $patterns = @($Pattern -split ';' | ForEach-Object { ([string]$_).Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($patterns.Count -eq 0) { $patterns = @("*") }
+            $hasExcludeKeys = ($ExcludeKeys -and $ExcludeKeys.Count -gt 0)
 
-                        if ($batchCount -gt 50) {
-                            $mb = [math]::Round($stats.Bytes / 1MB, 2)
-                            $verb = if ($isAnalyze) { "Found" } else { "Removed" }
-                            $pLabel.Text = "${verb}: $($stats.Deleted) | Space: $mb MB"
-                            Invoke-WmtDispatcherPump -Dispatcher $pForm.Dispatcher
-                            $batchCount = 0
+            $roots = @()
+            if ($pathHasWildcard) {
+                $roots = @(Get-ChildItem -Path $Path -Force -ErrorAction SilentlyContinue)
+            }
+            else {
+                $roots = @(Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+            }
+
+            foreach ($root in $roots) {
+                if (-not $root) { continue }
+
+                if (-not $root.PSIsContainer) {
+                    foreach ($patternItem in $patterns) {
+                        if ($root.Name -like $patternItem) {
+                            if ($hasExcludeKeys) {
+                                $excluded = $false
+                                foreach ($exKey in $ExcludeKeys) {
+                                    if ($root.FullName -like $exKey) { $excluded = $true; break }
+                                }
+                                if ($excluded) { break }
+                            }
+                            Add-WmtCleanupTarget -Path $root.FullName -RuleName $RuleName
+                            $batchCount++
+                            break
+                        }
+                    }
+                }
+                else {
+                    foreach ($patternItem in $patterns) {
+                        foreach ($file in @(Get-ChildItem -LiteralPath $root.FullName -Filter $patternItem -File -Recurse:$Recurse -Force -ErrorAction SilentlyContinue)) {
+                            if ($hasExcludeKeys) {
+                                $excluded = $false
+                                foreach ($exKey in $ExcludeKeys) {
+                                    if ($file.FullName -like $exKey) { $excluded = $true; break }
+                                }
+                                if ($excluded) { continue }
+                            }
+                            Add-WmtCleanupTarget -Path $file.FullName -RuleName $RuleName
+                            $batchCount++
+
+                            if ($batchCount -gt 50) {
+                                $mb = [math]::Round($stats.Bytes / 1MB, 2)
+                                $verb = if ($isAnalyze) { "Found" } else { "Removed" }
+                                $pLabel.Text = "${verb}: $($stats.Deleted) | Space: $mb MB"
+                                Invoke-WmtDispatcherPump -Dispatcher $pForm.Dispatcher
+                                $batchCount = 0
+                            }
                         }
                     }
                 }
@@ -26765,6 +28056,26 @@ function Get-CleanerMlScanTargets {
     # For deep scans, offload to background runspace to avoid GUI freeze
     if ($search -eq "deep" -and -not [string]::IsNullOrWhiteSpace($ProgressLabel)) {
         return Get-CleanerMlDeepScanTargetsParallel -Rule $Rule -ProgressLabel $ProgressLabel
+    }
+
+    # Embedded C# scanner: same matching semantics as the PowerShell fallback
+    # below, without per-item cmdlet overhead on large deep/glob scans.
+    if (Test-WmtCleanerAcceleratorReady) {
+        try {
+            $acceleratedTargets = @([Wmt.Cleaner.CleanerScanner]::ScanCleanerTargets(
+                    $path,
+                    $search,
+                    [string]$Rule.Regex,
+                    [string]$Rule.WholeRegex,
+                    [string]$Rule.NRegex,
+                    [string]$Rule.NWholeRegex,
+                    [string]$Rule.Type,
+                    [System.Threading.CancellationToken]::None))
+            return @($acceleratedTargets)
+        }
+        catch {
+            if ($script:WmtDebug) { Write-GuiLog "CleanerMlScanTargets accelerator fallback ($path): $($_.Exception.Message)" }
+        }
     }
 
     $targets = New-Object System.Collections.Generic.List[System.IO.FileSystemInfo]
@@ -26862,57 +28173,70 @@ function Get-CleanerMlDeepScanTargetsParallel {
     $ruleType = [string]$Rule.Type
     $regexOptions = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
 
+    $cancellationSource = $null
+    $ps = $null
+    $asyncResult = $null
+    $cancelled = $false
     try {
         $scriptBlock = {
-            param($ScanPath, $Regex, $WholeRegex, $NRegex, $NWholeRegex, $Type, $RegexOpts)
+            param($ScanPath, $Regex, $WholeRegex, $NRegex, $NWholeRegex, $Type, $RegexOpts, $CancellationToken)
+
+            $token = if ($null -ne $CancellationToken) { $CancellationToken } else { [System.Threading.CancellationToken]::None }
+            if ($token.IsCancellationRequested) { return @() }
+
+            $hasScanner = $false
+            try { if ([Wmt.Cleaner.CleanerScanner]) { $hasScanner = $true } } catch {}
+            if ($hasScanner) {
+                try {
+                    $scanned = [Wmt.Cleaner.CleanerScanner]::ScanCleanerTargets($ScanPath, "deep", $Regex, $WholeRegex, $NRegex, $NWholeRegex, $Type, $token)
+                    if ($token.IsCancellationRequested) { return @() }
+                    return @($scanned)
+                }
+                catch {
+                    if ($token.IsCancellationRequested) { return @() }
+                }
+            }
 
             $results = New-Object System.Collections.Generic.List[string]
             if (-not (Test-Path -LiteralPath $ScanPath)) { return @($results.ToArray()) }
             $root = Get-Item -LiteralPath $ScanPath -Force -ErrorAction SilentlyContinue
             if (-not $root) { return @($results.ToArray()) }
 
-            if (-not $root.PSIsContainer) {
-                $leaf = $root.Name
-                $full = $root.FullName
-                $ok = $true
+            $matchTarget = {
+                param($Item)
+                if (-not $Item) { return $false }
+                $isContainer = ($Item -is [System.IO.DirectoryInfo])
+                if ($Type -eq "f" -and $isContainer) { return $false }
+                if ($Type -eq "d" -and -not $isContainer) { return $false }
+                $leaf = $Item.Name
+                $full = $Item.FullName
                 try {
-                    if ($Regex -and -not [regex]::IsMatch($leaf, $Regex, $RegexOpts)) { $ok = $false }
-                    if ($WholeRegex -and -not [regex]::IsMatch($full, $WholeRegex, $RegexOpts)) { $ok = $false }
-                    if ($NRegex -and [regex]::IsMatch($leaf, $NRegex, $RegexOpts)) { $ok = $false }
-                    if ($NWholeRegex -and [regex]::IsMatch($full, $NWholeRegex, $RegexOpts)) { $ok = $false }
-                    if ($Type -eq "f" -and $root.PSIsContainer) { $ok = $false }
-                    if ($Type -eq "d" -and -not $root.PSIsContainer) { $ok = $false }
+                    if ($Regex -and -not [regex]::IsMatch($leaf, $Regex, $RegexOpts)) { return $false }
+                    if ($WholeRegex -and -not [regex]::IsMatch($full, $WholeRegex, $RegexOpts)) { return $false }
+                    if ($NRegex -and [regex]::IsMatch($leaf, $NRegex, $RegexOpts)) { return $false }
+                    if ($NWholeRegex -and [regex]::IsMatch($full, $NWholeRegex, $RegexOpts)) { return $false }
                 }
-                catch { $ok = $false }
-                if ($ok) { [void]$results.Add($full) }
-                return @($results.ToArray())
+                catch { return $false }
+                return $true
             }
 
-            Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -ErrorAction SilentlyContinue |
-            ForEach-Object {
-                $leaf = $_.Name
-                $full = $_.FullName
-                $ok = $true
-                try {
-                    if ($Regex -and -not [regex]::IsMatch($leaf, $Regex, $RegexOpts)) { $ok = $false }
-                    if ($WholeRegex -and -not [regex]::IsMatch($full, $WholeRegex, $RegexOpts)) { $ok = $false }
-                    if ($NRegex -and [regex]::IsMatch($leaf, $NRegex, $RegexOpts)) { $ok = $false }
-                    if ($NWholeRegex -and [regex]::IsMatch($full, $NWholeRegex, $RegexOpts)) { $ok = $false }
-                    if ($Type -eq "f" -and $_.PSIsContainer) { $ok = $false }
-                    if ($Type -eq "d" -and -not $_.PSIsContainer) { $ok = $false }
+            if (& $matchTarget $root) { [void]$results.Add($root.FullName) }
+            if ($root -is [System.IO.DirectoryInfo]) {
+                foreach ($item in @(Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
+                    if ($token.IsCancellationRequested) { return @() }
+                    if (& $matchTarget $item) { [void]$results.Add($item.FullName) }
                 }
-                catch { $ok = $false }
-                if ($ok) { [void]$results.Add($full) }
             }
-            return @($results.ToArray())
+            return @($results.ToArray() | Sort-Object -Unique)
         }
 
+        $cancellationSource = [System.Threading.CancellationTokenSource]::new()
         $pool = Get-WmtBackgroundRunspacePool
         $ps = [System.Management.Automation.PowerShell]::Create()
         if ($pool -and -not $pool.IsDisposed) {
             try { $ps.RunspacePool = $pool } catch {}
         }
-        [void]$ps.AddScript($scriptBlock).AddArgument($path).AddArgument($ruleRegex).AddArgument($ruleWholeRegex).AddArgument($ruleNRegex).AddArgument($ruleNWholeRegex).AddArgument($ruleType).AddArgument($regexOptions)
+        [void]$ps.AddScript($scriptBlock).AddArgument($path).AddArgument($ruleRegex).AddArgument($ruleWholeRegex).AddArgument($ruleNRegex).AddArgument($ruleNWholeRegex).AddArgument($ruleType).AddArgument($regexOptions).AddArgument($cancellationSource.Token)
 
         $asyncResult = $ps.BeginInvoke()
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -26923,20 +28247,57 @@ function Get-CleanerMlDeepScanTargetsParallel {
                     $pStatus.Dispatcher.Invoke([Action]{ $pStatus.Text = "$ProgressLabel ($([int]$sw.Elapsed.TotalSeconds)s)" }, [System.Windows.Threading.DispatcherPriority]::Background)
                 } catch {}
             }
+            if ($progressState -and $progressState.Closed) {
+                $cancelled = $true
+                try { $cancellationSource.Cancel() } catch {}
+                break
+            }
         }
-        $filePaths = $ps.EndInvoke($asyncResult)
-        $ps.Dispose()
+        if ($cancelled) {
+            if ($asyncResult.IsCompleted) {
+                try { [void]$ps.EndInvoke($asyncResult) } catch {}
+                try { $ps.Dispose() } catch {}
+                $ps = $null
+            }
+            else {
+                Start-WmtPowerShellCleanupDetached -PowerShell $ps -Invocation $asyncResult -Name "Deep CleanerML scan cancellation"
+                $ps = $null
+                $asyncResult = $null
+            }
+            return @()
+        }
+        $scanOutput = @($ps.EndInvoke($asyncResult))
+        try { $ps.Dispose() } catch {}
+        $ps = $null
+        $asyncResult = $null
 
         $targets = New-Object System.Collections.Generic.List[System.IO.FileSystemInfo]
-        foreach ($fp in @($filePaths)) {
-            $item = Get-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue
-            if ($item) { [void]$targets.Add($item) }
+        foreach ($emitted in @($scanOutput)) {
+            $item = $emitted
+            if ($item) {
+                try { if ($item.PSObject) { $item = $item.PSObject.BaseObject } } catch {}
+            }
+            if ($item -is [System.IO.FileSystemInfo]) {
+                [void]$targets.Add($item)
+                continue
+            }
+            $fp = [string]$item
+            if ([string]::IsNullOrWhiteSpace($fp)) { continue }
+            $resolved = Get-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue
+            if ($resolved) { [void]$targets.Add($resolved) }
         }
         return @($targets.ToArray())
     }
     catch {
         if ($script:WmtDebug) { Write-GuiLog "Deep scan parallel error: $($_.Exception.Message)" }
         return @()
+    }
+    finally {
+        if ($cancellationSource) {
+            if ($cancelled) { try { $cancellationSource.Cancel() } catch {} }
+            try { $cancellationSource.Dispose() } catch {}
+        }
+        if ($ps) { try { $ps.Dispose() } catch {} }
     }
 }
 
@@ -26966,11 +28327,13 @@ function Invoke-CleanerMlTruncate {
     )
 
     foreach ($target in (Get-CleanerMlScanTargets -Rule $Rule)) {
-        if ($target.PSIsContainer) { continue }
+        if ($target -is [System.IO.DirectoryInfo]) { continue }
         try {
             $size = $target.Length
-            [System.IO.File]::SetAttributes($target.FullName, [System.IO.FileAttributes]::Normal)
-            [System.IO.File]::WriteAllText($target.FullName, [string]::Empty)
+            if (-not $isAnalyze) {
+                [System.IO.File]::SetAttributes($target.FullName, [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::WriteAllText($target.FullName, [string]::Empty)
+            }
             if ($isAnalyze) {
                 $protectionInfo = Get-WmtCleanupProtectionInfo -Path $target.FullName -ItemInfo $target
                 $previewList.Add([PSCustomObject]@{
@@ -27043,7 +28406,7 @@ function Invoke-CleanerMlSqliteVacuum {
     )
 
     foreach ($target in (Get-CleanerMlScanTargets -Rule $Rule)) {
-        if ($target.PSIsContainer) { continue }
+        if ($target -is [System.IO.DirectoryInfo]) { continue }
         if ($target.Extension -ne ".db" -and $target.Extension -ne ".sqlite" -and
             $target.Extension -ne ".sqlite3" -and $target.Name -notmatch '\.db$') { continue }
         try {
@@ -27475,10 +28838,19 @@ function Invoke-WmtOutOfProcessAnalyze {
     $tasks = @($ScanTasks)
     if ($tasks.Count -eq 0) { return }
 
+    $analyzeCancellation = [System.Threading.CancellationTokenSource]::new()
+    $analyzeToken = $analyzeCancellation.Token
+
     $jobScript = {
-        param($Task)
+        param($Task, $CancellationToken)
 
         $ErrorActionPreference = "SilentlyContinue"
+        $token = if ($null -ne $CancellationToken) { $CancellationToken } else { [System.Threading.CancellationToken]::None }
+        $hasCleanerScanner = $false
+        try {
+            if ([Wmt.Cleaner.CleanerScanner]) { $hasCleanerScanner = $true }
+        }
+        catch {}
         $results = [System.Collections.Generic.List[object]]::new()
 
         function Measure-WorkerPathBytes {
@@ -27551,6 +28923,7 @@ function Invoke-WmtOutOfProcessAnalyze {
 
                     $protectedRoots = @(
                         "$env:SystemRoot\Temp",
+                        "$env:SystemRoot\Logs",
                         "$env:SystemRoot\System32",
                         "$env:SystemRoot\SysWOW64",
                         "$env:SystemRoot\WinSxS",
@@ -27584,7 +28957,7 @@ function Invoke-WmtOutOfProcessAnalyze {
                         }
                     }
 
-                    if (-not $ItemInfo.PSIsContainer) {
+                    if (-not ($ItemInfo -is [System.IO.DirectoryInfo])) {
                         $stream = $null
                         try {
                             $stream = [System.IO.File]::Open($ItemInfo.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
@@ -27659,12 +29032,41 @@ function Invoke-WmtOutOfProcessAnalyze {
         function Invoke-WorkerRobustScan {
             param($Task)
 
-            $path = [Environment]::ExpandEnvironmentVariables([string]$Task.Path)
-            $pathHasWildcard = ($path -match '[\*\?]')
-            if (-not $pathHasWildcard -and -not (Test-Path -LiteralPath $path)) { return }
+            if ($token.IsCancellationRequested) { return }
 
+            $excludeKeys = @()
+            try {
+                if ($Task.ExcludeKeys) { $excludeKeys = @($Task.ExcludeKeys | ForEach-Object { [string]$_ }) }
+            }
+            catch {}
+
+            $path = [Environment]::ExpandEnvironmentVariables([string]$Task.Path)
             $patterns = @([string]$Task.Pattern -split ';' | ForEach-Object { ([string]$_).Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
             if ($patterns.Count -eq 0) { $patterns = @("*") }
+
+            if ($hasCleanerScanner) {
+                try {
+                    $rows = [Wmt.Cleaner.CleanerScanner]::AnalyzeRobustTask(
+                        [string]$Task.RuleName,
+                        $path,
+                        [string]$Task.Pattern,
+                        [bool]$Task.Recurse,
+                        [string[]]$excludeKeys,
+                        $token)
+                    if ($token.IsCancellationRequested) { return }
+                    foreach ($row in @($rows)) {
+                        if ($row -and $row.FilePath) { [void]$results.Add($row) }
+                    }
+                    return
+                }
+                catch {
+                    if ($token.IsCancellationRequested) { return }
+                }
+            }
+
+            $pathHasWildcard = ($path -match '[\*\?]')
+            if (-not $pathHasWildcard -and -not (Test-Path -LiteralPath $path)) { return }
+            $hasExcludeKeys = ($excludeKeys.Count -gt 0)
 
             $roots = if ($pathHasWildcard) {
                 @(Get-ChildItem -Path $path -Force -ErrorAction SilentlyContinue)
@@ -27674,10 +29076,18 @@ function Invoke-WmtOutOfProcessAnalyze {
             }
 
             foreach ($root in $roots) {
+                if ($token.IsCancellationRequested) { return }
                 if (-not $root) { continue }
                 if (-not $root.PSIsContainer) {
                     foreach ($patternItem in $patterns) {
                         if ($root.Name -like $patternItem) {
+                            if ($hasExcludeKeys) {
+                                $excluded = $false
+                                foreach ($exKey in $excludeKeys) {
+                                    if ($root.FullName -like $exKey) { $excluded = $true; break }
+                                }
+                                if ($excluded) { break }
+                            }
                             Add-WorkerTarget -Path $root.FullName -RuleName $Task.RuleName
                             break
                         }
@@ -27685,7 +29095,16 @@ function Invoke-WmtOutOfProcessAnalyze {
                 }
                 else {
                     foreach ($patternItem in $patterns) {
+                        if ($token.IsCancellationRequested) { return }
                         foreach ($file in @(Get-ChildItem -LiteralPath $root.FullName -Filter $patternItem -File -Recurse:([bool]$Task.Recurse) -Force -ErrorAction SilentlyContinue)) {
+                            if ($token.IsCancellationRequested) { return }
+                            if ($hasExcludeKeys) {
+                                $excluded = $false
+                                foreach ($exKey in $excludeKeys) {
+                                    if ($file.FullName -like $exKey) { $excluded = $true; break }
+                                }
+                                if ($excluded) { continue }
+                            }
                             Add-WorkerTarget -Path $file.FullName -RuleName $Task.RuleName
                         }
                     }
@@ -27693,19 +29112,118 @@ function Invoke-WmtOutOfProcessAnalyze {
             }
         }
 
+        function Test-WorkerRegistryProtectedPath {
+            param([string]$Path)
+
+            if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+
+            $normalized = ([string]$Path).Trim() -replace '^Registry::', '' -replace '^Computer\\', ''
+            $normalized = $normalized -replace '^(?i)HKEY_LOCAL_MACHINE\\?', 'HKLM:\'
+            $normalized = $normalized -replace '^(?i)HKEY_CURRENT_USER\\?', 'HKCU:\'
+            $normalized = $normalized -replace '^(?i)HKEY_CLASSES_ROOT\\?', 'HKCR:\'
+            $normalized = $normalized -replace '^(?i)HKEY_USERS\\?', 'HKU:\'
+            $normalized = $normalized -replace '^(?i)HKEY_CURRENT_CONFIG\\?', 'HKCC:\'
+            $normalized = $normalized.TrimEnd('\')
+
+            if ($normalized -match '^(?i)(?:HKLM|HKCU|HKCR|HKU|HKCC):?$') { return $true }
+            if ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes$') { return $true }
+            if ($normalized -match '^(?i)HKLM:\\SOFTWARE\\Classes\\WOW6432Node$') { return $true }
+            if ($normalized -match '^(?i)HKLM:\\SOFTWARE\\WOW6432Node\\Classes$') { return $true }
+            if ($normalized -match '^(?i)HKCR:\\WOW6432Node$') { return $true }
+            if ($normalized -match '^(?i)HKCU:\\Software\\Classes$') { return $true }
+            if ($normalized -match '^(?i)HKCU:\\Software\\Classes\\WOW6432Node$') { return $true }
+            if ($normalized -match '^(?i)HKU:\\[^\\]+$') { return $true }
+            if ($normalized -match '^(?i)HKU:\\[^\\]+\\Software\\Classes$') { return $true }
+            if ($normalized -match '^(?i)HKU:\\[^\\]+\\Software\\Classes\\WOW6432Node$') { return $true }
+            if ($normalized -match '^(?i)HKU:\\[^\\]+_Classes$') { return $true }
+            if ($normalized -match '^(?i)HKU:\\[^\\]+_Classes\\WOW6432Node$') { return $true }
+
+            $classCategoryRoot = '^(?i)(?:' +
+            'HKCR:\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+            '|HKLM:\\SOFTWARE\\Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+            '|HKLM:\\SOFTWARE\\WOW6432Node\\Classes\\(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+            '|HKCU:\\Software\\Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+            '|HKU:\\[^\\]+\\Software\\Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+            '|HKU:\\[^\\]+_Classes\\(?:WOW6432Node\\)?(?:CLSID|Interface|TypeLib|AppID|RuntimeClass|PackagedCom)' +
+            ')$'
+            return ($normalized -match $classCategoryRoot)
+        }
+
+        function Invoke-WorkerCleanerMlWinreg {
+            param($Task)
+
+            if ($token.IsCancellationRequested) { return }
+
+            $regPath = [string]$Task.Path
+            if ([string]::IsNullOrWhiteSpace($regPath)) { return }
+            $regPath = [Environment]::ExpandEnvironmentVariables($regPath) -replace '/', '\'
+
+            if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { return }
+
+            if ($regPath -notmatch '^(HKEY_|Registry::)') {
+                if ($regPath -match '^(HKLM|HKCU|HKCR|HKU|HKCC)\\') { $regPath = "Registry::$regPath" }
+                else { return }
+            }
+            if (Test-WorkerRegistryProtectedPath -Path $regPath) { return }
+
+            if (Test-Path -LiteralPath $regPath -ErrorAction SilentlyContinue) {
+                [void]$results.Add([PSCustomObject]@{
+                        RuleName         = [string]$Task.RuleName
+                        FilePath         = $regPath
+                        RawBytes         = [int64]0
+                        IsProtected      = $false
+                        ProtectionReason = "Registry key"
+                    })
+            }
+        }
+
         function Invoke-WorkerCleanerMlScan {
             param($Task)
+
+            $command = ""
+            try { $command = [string]$Task.Command } catch {}
+            if ($command -eq "process") { return }
+            if ($command -eq "winreg") {
+                Invoke-WorkerCleanerMlWinreg -Task $Task
+                return
+            }
 
             $path = [Environment]::ExpandEnvironmentVariables([string]$Task.Path)
             if ([string]::IsNullOrWhiteSpace($path)) { return }
 
-            $targets = [System.Collections.Generic.List[System.IO.FileSystemInfo]]::new()
             $search = if ($Task.Search) { [string]$Task.Search } else { "file" }
+
+            if ($hasCleanerScanner) {
+                try {
+                    $rows = [Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask(
+                        [string]$Task.RuleName,
+                        $command,
+                        $path,
+                        $search,
+                        [string]$Task.Regex,
+                        [string]$Task.WholeRegex,
+                        [string]$Task.NRegex,
+                        [string]$Task.NWholeRegex,
+                        [string]$Task.Type,
+                        $token)
+                    if ($token.IsCancellationRequested) { return }
+                    foreach ($row in @($rows)) {
+                        if ($row -and $row.FilePath) { [void]$results.Add($row) }
+                    }
+                    return
+                }
+                catch {
+                    if ($token.IsCancellationRequested) { return }
+                }
+            }
+
+            $targets = [System.Collections.Generic.List[System.IO.FileSystemInfo]]::new()
 
             switch ($search) {
                 "file" {
                     if ($path -match '[\*\?]') {
                         foreach ($target in @(Get-ChildItem -Path $path -Force -ErrorAction SilentlyContinue)) {
+                            if ($token.IsCancellationRequested) { return }
                             if (Test-WorkerCleanerMlTargetMatch -Item $target -Rule $Task) { [void]$targets.Add($target) }
                         }
                     }
@@ -27716,6 +29234,7 @@ function Invoke-WmtOutOfProcessAnalyze {
                 }
                 "glob" {
                     foreach ($target in @(Get-ChildItem -Path $path -Force -ErrorAction SilentlyContinue)) {
+                        if ($token.IsCancellationRequested) { return }
                         if (Test-WorkerCleanerMlTargetMatch -Item $target -Rule $Task) { [void]$targets.Add($target) }
                     }
                 }
@@ -27725,12 +29244,14 @@ function Invoke-WmtOutOfProcessAnalyze {
                         $roots = @(Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)
                     }
                     foreach ($root in $roots) {
+                        if ($token.IsCancellationRequested) { return }
                         if (-not $root) { continue }
                         if (-not $root.PSIsContainer) {
                             if (Test-WorkerCleanerMlTargetMatch -Item $root -Rule $Task) { [void]$targets.Add($root) }
                             continue
                         }
                         foreach ($target in @(Get-ChildItem -LiteralPath $root.FullName -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+                            if ($token.IsCancellationRequested) { return }
                             if (Test-WorkerCleanerMlTargetMatch -Item $target -Rule $Task) { [void]$targets.Add($target) }
                         }
                     }
@@ -27741,10 +29262,12 @@ function Invoke-WmtOutOfProcessAnalyze {
                         $roots = @(Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)
                     }
                     foreach ($root in $roots) {
+                        if ($token.IsCancellationRequested) { return }
                         if (-not $root) { continue }
                         if (Test-WorkerCleanerMlTargetMatch -Item $root -Rule $Task) { [void]$targets.Add($root) }
                         if ($root.PSIsContainer) {
                             foreach ($target in @(Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
+                                if ($token.IsCancellationRequested) { return }
                                 if (Test-WorkerCleanerMlTargetMatch -Item $target -Rule $Task) { [void]$targets.Add($target) }
                             }
                         }
@@ -27756,6 +29279,7 @@ function Invoke-WmtOutOfProcessAnalyze {
                         if ($root -and (Test-WorkerCleanerMlTargetMatch -Item $root -Rule $Task)) { [void]$targets.Add($root) }
                         if ($root -and $root.PSIsContainer) {
                             foreach ($target in @(Get-ChildItem -LiteralPath $root.FullName -Force -ErrorAction SilentlyContinue)) {
+                                if ($token.IsCancellationRequested) { return }
                                 if (Test-WorkerCleanerMlTargetMatch -Item $target -Rule $Task) { [void]$targets.Add($target) }
                             }
                         }
@@ -27767,6 +29291,7 @@ function Invoke-WmtOutOfProcessAnalyze {
                         if ($root -and (Test-WorkerCleanerMlTargetMatch -Item $root -Rule $Task)) { [void]$targets.Add($root) }
                         if ($root -and $root.PSIsContainer) {
                             foreach ($target in @(Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
+                                if ($token.IsCancellationRequested) { return }
                                 if (Test-WorkerCleanerMlTargetMatch -Item $target -Rule $Task) { [void]$targets.Add($target) }
                             }
                         }
@@ -27775,6 +29300,13 @@ function Invoke-WmtOutOfProcessAnalyze {
             }
 
             foreach ($target in @($targets.ToArray() | Sort-Object FullName -Unique)) {
+                if ($token.IsCancellationRequested) { return }
+                if ($command -eq "truncate" -or $command -eq "sqlite.vacuum") {
+                    if ($target -is [System.IO.DirectoryInfo]) { continue }
+                    if ($command -eq "sqlite.vacuum" -and
+                        $target.Extension -ne ".db" -and $target.Extension -ne ".sqlite" -and
+                        $target.Extension -ne ".sqlite3" -and $target.Name -notmatch '\.db$') { continue }
+                }
                 Add-WorkerTarget -Path $target.FullName -RuleName $Task.RuleName
             }
         }
@@ -27787,6 +29319,7 @@ function Invoke-WmtOutOfProcessAnalyze {
                 $shell = New-Object -ComObject Shell.Application
                 $bin = $shell.Namespace(0xA)
                 foreach ($f in @($bin.Items())) {
+                    if ($token.IsCancellationRequested) { return }
                     try {
                         $path = $f.Path
                         if ($path -and (Test-Path -LiteralPath $path)) {
@@ -27821,50 +29354,66 @@ function Invoke-WmtOutOfProcessAnalyze {
     $total = $tasks.Count
     Write-GuiLog "Analyze scanner: starting $total task(s), up to $maxParallel pooled worker(s)."
 
-    while ($queue.Count -gt 0 -or $running.Count -gt 0) {
-        while ($queue.Count -gt 0 -and $running.Count -lt $maxParallel) {
-            $task = $queue.Dequeue()
-            $ps = New-WmtPooledPowerShell
-            [void]$ps.AddScript($jobScript.ToString()).AddArgument($task)
-            $async = $ps.BeginInvoke()
-            $nextWorkerId++
-            $running[$nextWorkerId] = [PSCustomObject]@{ PowerShell = $ps; Async = $async; Task = $task }
-            $pStatus.Text = "Scanning: $($task.RuleName)"
-        }
-
-        foreach ($entry in @($running.GetEnumerator())) {
-            $worker = $entry.Value
-            if (-not $worker.Async -or -not $worker.Async.IsCompleted) { continue }
-            $task = $worker.Task
-            $rows = @()
-            try { $rows = @($worker.PowerShell.EndInvoke($worker.Async)) }
-            catch { Write-GuiLog "Analyze scanner worker failed for $($task.RuleName): $($_.Exception.Message)" }
-            foreach ($row in $rows) {
-                if (-not $row.FilePath) { continue }
-                $rawBytes = [int64]0
-                try { $rawBytes = [int64]$row.RawBytes } catch {}
-                $previewList.Add([PSCustomObject]@{
-                        RuleName = [string]$row.RuleName
-                        FilePath = [string]$row.FilePath
-                        RawBytes = $rawBytes
-                        IsProtected = [bool]$row.IsProtected
-                        ProtectionReason = [string]$row.ProtectionReason
-                    })
-                $stats.Deleted++
-                $stats.Bytes += $rawBytes
+    try {
+        while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+            while ($queue.Count -gt 0 -and $running.Count -lt $maxParallel) {
+                $task = $queue.Dequeue()
+                $ps = New-WmtPooledPowerShell
+                [void]$ps.AddScript($jobScript.ToString()).AddArgument($task).AddArgument($analyzeToken)
+                $async = $ps.BeginInvoke()
+                $nextWorkerId++
+                $running[$nextWorkerId] = [PSCustomObject]@{ PowerShell = $ps; Async = $async; Task = $task }
+                $pStatus.Text = "Scanning: $($task.RuleName)"
             }
-            try { $worker.PowerShell.Dispose() } catch {}
-            $running.Remove($entry.Key)
-            $completed++
-            $stats.Progress = (100.0 * $completed / [Math]::Max(1, $total))
-            $pBar.Value = [Math]::Min(100, [int]$stats.Progress)
-            $mb = [math]::Round($stats.Bytes / 1MB, 2)
-            $pLabel.Text = "Found: $($stats.Deleted) | Space: $mb MB"
-            $pStatus.Text = "Finished: $($task.RuleName)"
-        }
 
-        Invoke-WmtDispatcherPump -Dispatcher $pForm.Dispatcher
-        if ($progressState.Closed) {
+            foreach ($entry in @($running.GetEnumerator())) {
+                $worker = $entry.Value
+                if (-not $worker.Async -or -not $worker.Async.IsCompleted) { continue }
+                $task = $worker.Task
+                $rows = @()
+                try { $rows = @($worker.PowerShell.EndInvoke($worker.Async)) }
+                catch { Write-GuiLog "Analyze scanner worker failed for $($task.RuleName): $($_.Exception.Message)" }
+                foreach ($row in $rows) {
+                    if (-not $row.FilePath) { continue }
+                    $rawBytes = [int64]0
+                    try { $rawBytes = [int64]$row.RawBytes } catch {}
+                    $previewList.Add([PSCustomObject]@{
+                            RuleName = [string]$row.RuleName
+                            FilePath = [string]$row.FilePath
+                            RawBytes = $rawBytes
+                            IsProtected = [bool]$row.IsProtected
+                            ProtectionReason = [string]$row.ProtectionReason
+                        })
+                    $stats.Deleted++
+                    $stats.Bytes += $rawBytes
+                }
+                try { $worker.PowerShell.Dispose() } catch {}
+                $running.Remove($entry.Key)
+                $completed++
+                $stats.Progress = (100.0 * $completed / [Math]::Max(1, $total))
+                $pBar.Value = [Math]::Min(100, [int]$stats.Progress)
+                $mb = [math]::Round($stats.Bytes / 1MB, 2)
+                $pLabel.Text = "Found: $($stats.Deleted) | Space: $mb MB"
+                $pStatus.Text = "Finished: $($task.RuleName)"
+            }
+
+            Invoke-WmtDispatcherPump -Dispatcher $pForm.Dispatcher
+            if ($progressState -and $progressState.Closed) {
+                try { $analyzeCancellation.Cancel() } catch {}
+                foreach ($entry in @($running.GetEnumerator())) {
+                    try {
+                        Start-WmtPowerShellCleanupDetached -PowerShell $entry.Value.PowerShell -Invocation $entry.Value.Async -Name "Cleaner analysis cancellation"
+                    }
+                    catch {}
+                }
+                $running.Clear()
+                break
+            }
+        }
+    }
+    finally {
+        if ($running.Count -gt 0) {
+            try { $analyzeCancellation.Cancel() } catch {}
             foreach ($entry in @($running.GetEnumerator())) {
                 try {
                     Start-WmtPowerShellCleanupDetached -PowerShell $entry.Value.PowerShell -Invocation $entry.Value.Async -Name "Cleaner analysis cancellation"
@@ -27872,8 +29421,9 @@ function Invoke-WmtOutOfProcessAnalyze {
                 catch {}
             }
             $running.Clear()
-            break
         }
+        try { $analyzeCancellation.Cancel() } catch {}
+        try { $analyzeCancellation.Dispose() } catch {}
     }
 
 }
