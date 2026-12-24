@@ -64949,6 +64949,87 @@ if ([string]::IsNullOrWhiteSpace($text) -or -not [System.IO.Path]::IsPathRooted(
 return $text.Trim()
 }
 
+function Get-WmtUpdateExecutablePathFromUninstallString {
+param([string]$UninstallString)
+if ([string]::IsNullOrWhiteSpace($UninstallString)) { return "" }
+$text = ([string]$UninstallString).Trim()
+$executable = ""
+if ($text.StartsWith('"')) {
+    $endQuote = $text.IndexOf('"', 1)
+    if ($endQuote -gt 1) { $executable = $text.Substring(1, $endQuote - 1) }
+}
+else {
+    # An unquoted uninstall command is only reliable when the executable path has
+    # no spaces; installers quote paths that contain spaces.
+    $spaceIndex = $text.IndexOf(' ')
+    if ($spaceIndex -gt 0) { $executable = $text.Substring(0, $spaceIndex) }
+    else { $executable = $text }
+}
+if ([string]::IsNullOrWhiteSpace($executable)) { return "" }
+try { $executable = [Environment]::ExpandEnvironmentVariables($executable.Trim()) } catch {}
+if ([string]::IsNullOrWhiteSpace($executable) -or -not [System.IO.Path]::IsPathRooted($executable)) { return "" }
+if ([System.IO.Path]::GetExtension($executable) -notmatch '^\.(exe|com)$') { return "" }
+$executableName = [System.IO.Path]::GetFileName($executable)
+if ($executableName -match '^(msiexec|rundll32|cmd|powershell|pwsh|wscript|cscript|bash)\.(exe|com)$') { return "" }
+return $executable.Trim()
+}
+
+function Test-WmtUpdateInstallRootIsCandidate {
+param([string]$Directory)
+if ([string]::IsNullOrWhiteSpace($Directory)) { return $false }
+$fullDirectory = ""
+try { $fullDirectory = [System.IO.Path]::GetFullPath($Directory).TrimEnd('\') } catch { return $false }
+if ([string]::IsNullOrWhiteSpace($fullDirectory)) { return $false }
+$pathRoot = ""
+try { $pathRoot = [System.IO.Path]::GetPathRoot($fullDirectory).TrimEnd('\') } catch { return $false }
+if ($fullDirectory.Equals($pathRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+$windowsDirectory = ""
+try { $windowsDirectory = [Environment]::GetEnvironmentVariable('WinDir') } catch {}
+if ([string]::IsNullOrWhiteSpace($windowsDirectory)) { $windowsDirectory = Join-Path $env:SystemDrive 'Windows' }
+if (Test-WmtUpdatePathWithinDirectory -Path $fullDirectory -Directory $windowsDirectory) { return $false }
+$broadRoots = @()
+foreach ($variableName in @('ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'CommonProgramFiles', 'CommonProgramFiles(x86)')) {
+    $broadRoot = ""
+    try { $broadRoot = [Environment]::GetEnvironmentVariable($variableName) } catch {}
+    if (-not [string]::IsNullOrWhiteSpace($broadRoot)) { $broadRoots += ([string]$broadRoot).TrimEnd('\') }
+}
+foreach ($broadRoot in $broadRoots) {
+    if ($fullDirectory.Equals($broadRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+}
+return $true
+}
+
+function Get-WmtUpdateApplicationRootDirectories {
+param([string]$ExecutablePath)
+$result = New-Object System.Collections.Generic.List[string]
+if ([string]::IsNullOrWhiteSpace($ExecutablePath)) { return $result.ToArray() }
+$directory = ""
+try { $directory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ExecutablePath.Trim())) } catch { return $result.ToArray() }
+if ([string]::IsNullOrWhiteSpace($directory)) { return $result.ToArray() }
+if (-not (Test-WmtUpdateInstallRootIsCandidate -Directory $directory)) { return $result.ToArray() }
+if (-not $result.Contains($directory)) { [void]$result.Add($directory) }
+# An application can install into a versioned folder and expose it through a
+# symlink (the EA app does). Add the resolved target as well so the running-process
+# check matches whether a process reports the link path or the real path.
+try {
+    $item = Get-Item -LiteralPath $directory -Force -ErrorAction Stop
+    $reparseAttribute = [System.IO.FileAttributes]::ReparsePoint
+    if (($item.Attributes -band $reparseAttribute) -eq $reparseAttribute) {
+        foreach ($targetValue in @($item.Target)) {
+            $targetText = ([string]$targetValue).Trim()
+            if ([string]::IsNullOrWhiteSpace($targetText)) { continue }
+            if (-not [System.IO.Path]::IsPathRooted($targetText)) {
+                try { $targetText = [System.IO.Path]::GetFullPath((Join-Path $item.Parent.FullName $targetText)) } catch { continue }
+            }
+            if (-not (Test-WmtUpdateInstallRootIsCandidate -Directory $targetText)) { continue }
+            if (-not $result.Contains($targetText)) { [void]$result.Add($targetText) }
+        }
+    }
+}
+catch {}
+return $result.ToArray()
+}
+
 function ConvertFrom-WmtWingetDetailsText {
 param([string]$Text)
 $blocks = New-Object System.Collections.Generic.List[object]
@@ -65440,6 +65521,27 @@ foreach ($entry in @($InstalledEntries)) {
     $iconExecutable = Get-WmtUpdateExecutablePathFromIcon -DisplayIcon ([string]$entry.DisplayIcon)
     if (-not [string]::IsNullOrWhiteSpace($iconExecutable) -and -not $executables.Contains($iconExecutable)) {
         [void]$executables.Add($iconExecutable)
+    }
+
+    # Some installers record no InstallLocation and no DisplayIcon; the EA app ARP
+    # entry is one example. Its uninstaller still lives in the application install
+    # root, so derive that exact directory as a last resort instead of failing the
+    # running-application check for the whole package.
+    if ($directories.Count -eq 0 -and $executables.Count -eq 0) {
+        $uninstallExecutable = Get-WmtUpdateExecutablePathFromUninstallString -UninstallString $uninstallString
+        if (-not [string]::IsNullOrWhiteSpace($uninstallExecutable)) {
+            foreach ($applicationRoot in @(Get-WmtUpdateApplicationRootDirectories -ExecutablePath $uninstallExecutable)) {
+                try {
+                    $normalizedRoot = [IO.Path]::GetFullPath([string]$applicationRoot).TrimEnd('\')
+                    $rootPath = [IO.Path]::GetPathRoot($normalizedRoot).TrimEnd('\')
+                    if (-not $normalizedRoot.Equals($rootPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+                        -not $directories.Contains($normalizedRoot)) {
+                        [void]$directories.Add($normalizedRoot)
+                    }
+                }
+                catch {}
+            }
+        }
     }
 }
 
