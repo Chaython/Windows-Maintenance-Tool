@@ -89832,7 +89832,7 @@ function Write-WmtCompactRecompressWorker {
     # Bump this whenever the generated worker's behavior changes. The worker
     # also compares its complete generated content, so accidental version-bump
     # omissions still self-heal the next time WMT starts.
-    $workerVersion = 3
+    $workerVersion = 4
     $trackerPath = Get-WmtCompactTrackerPath
 
     # Scheduled tasks run this worker as SYSTEM. Keep executable script content
@@ -89847,6 +89847,156 @@ function Write-WmtCompactRecompressWorker {
     $logPath = Join-Path $workerRoot "compact-recompress.log"
     $trackerBase64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($trackerPath))
     $logBase64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($logPath))
+
+    $scannerSource = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Wmt.Compact
+{
+    public sealed class WmtCompactEnumerateResult
+    {
+        public List<string> Candidates = new List<string>();
+        public long Skipped = 0;
+    }
+
+    public sealed class WmtCompactTreeScanResult
+    {
+        public bool Exists = false;
+        public bool NeedsRecompress = true;
+        public long FilesScanned = 0;
+        public string ChangedPath = "";
+        public string Error = "";
+    }
+
+    public static class Scanner
+    {
+        public static WmtCompactEnumerateResult EnumerateCandidates(string root, HashSet<string> skipExtensions)
+        {
+            WmtCompactEnumerateResult result = new WmtCompactEnumerateResult();
+            Stack<string> pending = new Stack<string>();
+            try { pending.Push(new DirectoryInfo(root).FullName); }
+            catch { return result; }
+            while (pending.Count > 0)
+            {
+                string dir = pending.Pop();
+                try
+                {
+                    DirectoryInfo di = new DirectoryInfo(dir);
+                    if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch { continue; }
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            FileInfo fi = new FileInfo(file);
+                            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            string ext = Path.GetExtension(fi.Name);
+                            if (!string.IsNullOrWhiteSpace(ext) && skipExtensions != null && skipExtensions.Contains(ext))
+                            {
+                                result.Skipped++;
+                                continue;
+                            }
+                            result.Candidates.Add(fi.FullName);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    foreach (string child in Directory.EnumerateDirectories(dir, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            FileAttributes attrs = File.GetAttributes(child);
+                            if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                            pending.Push(child);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+            return result;
+        }
+
+        public static WmtCompactTreeScanResult ScanTree(string path, DateTime cutoffUtc, HashSet<string> skipExtensions)
+        {
+            WmtCompactTreeScanResult result = new WmtCompactTreeScanResult();
+            result.Exists = true;
+            result.NeedsRecompress = true;
+            try
+            {
+                HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Stack<string> pending = new Stack<string>();
+                pending.Push(new DirectoryInfo(path).FullName);
+                while (pending.Count > 0)
+                {
+                    string dir = pending.Pop();
+                    try
+                    {
+                        DirectoryInfo dirInfo = new DirectoryInfo(dir);
+                        string dirKey = dirInfo.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        if (!visited.Add(dirKey)) continue;
+                        if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    }
+                    catch { continue; }
+                    try
+                    {
+                        foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            result.FilesScanned++;
+                            string ext = Path.GetExtension(file);
+                            if (skipExtensions != null && !string.IsNullOrWhiteSpace(ext) && skipExtensions.Contains(ext)) continue;
+                            try
+                            {
+                                FileInfo fi = new FileInfo(file);
+                                DateTime stamp = fi.CreationTimeUtc > fi.LastWriteTimeUtc ? fi.CreationTimeUtc : fi.LastWriteTimeUtc;
+                                if (stamp > cutoffUtc)
+                                {
+                                    result.NeedsRecompress = true;
+                                    result.ChangedPath = fi.FullName;
+                                    return result;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        foreach (string child in Directory.EnumerateDirectories(dir, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            try
+                            {
+                                FileAttributes attrs = File.GetAttributes(child);
+                                if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                                pending.Push(child);
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+                result.NeedsRecompress = false;
+            }
+            catch (Exception ex)
+            {
+                result.NeedsRecompress = true;
+                result.Error = ex.Message;
+            }
+            return result;
+        }
+    }
+}
+'@
+
+    $scannerBase64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($scannerSource))
 
     $worker = @'
 # Windows Maintenance Tool - Compact recompression worker
@@ -89866,6 +90016,14 @@ if (-not [string]::IsNullOrWhiteSpace($OnlyPathBase64)) {
 }
 $compactExe = Join-Path $env:SystemRoot "System32\compact.exe"
 if (-not (Test-Path -LiteralPath $compactExe -PathType Leaf)) { $compactExe = "compact.exe" }
+
+try {
+    if (-not ('Wmt.Compact.Scanner' -as [type])) {
+        $wmtScannerSrc = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String("__COMPACT_SCANNER__"))
+        Add-Type -TypeDefinition $wmtScannerSrc -ErrorAction Stop
+    }
+}
+catch { }
 
 function Set-EntryValue {
     param($Entry, [string]$Name, $Value)
@@ -89936,52 +90094,78 @@ function Invoke-CompactSelective {
         $script:selectiveBatchChars = 0
     }
 
-    $pending = [System.Collections.Generic.Stack[string]]::new()
-    $pending.Push([System.IO.DirectoryInfo]::new($Target).FullName)
-
-    while ($pending.Count -gt 0) {
-        $dir = $pending.Pop()
+    $enumDone = $false
+    if ('Wmt.Compact.Scanner' -as [type]) {
         try {
-            $di = [System.IO.DirectoryInfo]::new($dir)
-            if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-        }
-        catch { continue }
-
-        try {
-            foreach ($file in [System.IO.Directory]::EnumerateFiles($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
-                try {
-                    $fi = [System.IO.FileInfo]::new($file)
-                    if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                    $ext = [System.IO.Path]::GetExtension($fi.Name)
-                    if (-not [string]::IsNullOrWhiteSpace($ext) -and $SkipExtensions.Contains($ext)) {
-                        $skipped++
-                        continue
-                    }
-
-                    $candidates++
-                    $argChars = $fi.FullName.Length + 3
-                    if ($batch.Count -ge 96 -or ($script:selectiveBatchChars + $argChars) -gt 24000) {
-                        Flush-CompactBatch
-                    }
-                    [void]$batch.Add($fi.FullName)
-                    $script:selectiveBatchChars += $argChars
+            $scan = [Wmt.Compact.Scanner]::EnumerateCandidates($Target, $SkipExtensions)
+            $skipped = [int64]$scan.Skipped
+            $candidates = [int64]$scan.Candidates.Count
+            foreach ($cand in $scan.Candidates) {
+                $argChars = $cand.Length + 3
+                if ($batch.Count -ge 96 -or ($script:selectiveBatchChars + $argChars) -gt 24000) {
+                    Flush-CompactBatch
                 }
-                catch {}
+                [void]$batch.Add($cand)
+                $script:selectiveBatchChars += $argChars
             }
+            $enumDone = $true
         }
-        catch {}
+        catch {
+            $enumDone = $false
+            $skipped = [int64]0
+            $candidates = [int64]0
+            $batch.Clear()
+            $script:selectiveBatchChars = 0
+        }
+    }
+    if (-not $enumDone) {
+        $pending = [System.Collections.Generic.Stack[string]]::new()
+        $pending.Push([System.IO.DirectoryInfo]::new($Target).FullName)
 
-        try {
-            foreach ($child in [System.IO.Directory]::EnumerateDirectories($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
-                try {
-                    $attrs = [System.IO.DirectoryInfo]::new($child).Attributes
-                    if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                    $pending.Push($child)
-                }
-                catch {}
+        while ($pending.Count -gt 0) {
+            $dir = $pending.Pop()
+            try {
+                $di = [System.IO.DirectoryInfo]::new($dir)
+                if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             }
+            catch { continue }
+
+            try {
+                foreach ($file in [System.IO.Directory]::EnumerateFiles($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
+                    try {
+                        $fi = [System.IO.FileInfo]::new($file)
+                        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                        $ext = [System.IO.Path]::GetExtension($fi.Name)
+                        if (-not [string]::IsNullOrWhiteSpace($ext) -and $SkipExtensions.Contains($ext)) {
+                            $skipped++
+                            continue
+                        }
+
+                        $candidates++
+                        $argChars = $fi.FullName.Length + 3
+                        if ($batch.Count -ge 96 -or ($script:selectiveBatchChars + $argChars) -gt 24000) {
+                            Flush-CompactBatch
+                        }
+                        [void]$batch.Add($fi.FullName)
+                        $script:selectiveBatchChars += $argChars
+                    }
+                    catch {}
+                }
+            }
+            catch {}
+
+            try {
+                foreach ($child in [System.IO.Directory]::EnumerateDirectories($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
+                    try {
+                        $attrs = [System.IO.DirectoryInfo]::new($child).Attributes
+                        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                        $pending.Push($child)
+                    }
+                    catch {}
+                }
+            }
+            catch {}
         }
-        catch {}
     }
 
     Flush-CompactBatch
@@ -90024,6 +90208,18 @@ function Test-TargetChanged {
         $result.NeedsRecompress = $true
         $result.Error = "Last compression timestamp could not be parsed."
         return $result
+    }
+
+    if ('Wmt.Compact.Scanner' -as [type]) {
+        try {
+            $scan = [Wmt.Compact.Scanner]::ScanTree($Path, $cutoff, $SkipExtensions)
+            $result.FilesScanned = [int64]$scan.FilesScanned
+            $result.NeedsRecompress = [bool]$scan.NeedsRecompress
+            $result.ChangedPath = [string]$scan.ChangedPath
+            $result.Error = [string]$scan.Error
+            return $result
+        }
+        catch { }
     }
 
     try {
@@ -90244,7 +90440,7 @@ catch {
 }
 '@
 
-    $worker = $worker.Replace("__TRACKER__", $trackerBase64).Replace("__LOG__", $logBase64).Replace("__WORKER_VERSION__", [string]$workerVersion)
+    $worker = $worker.Replace("__TRACKER__", $trackerBase64).Replace("__LOG__", $logBase64).Replace("__WORKER_VERSION__", [string]$workerVersion).Replace("__COMPACT_SCANNER__", $scannerBase64)
 
     # Keep the scheduled worker synchronized with the currently running WMT
     # implementation. Reading removes the UTF-8 BOM, so a direct ordinal
