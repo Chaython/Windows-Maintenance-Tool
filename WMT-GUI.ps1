@@ -78307,7 +78307,7 @@ $script:WmtPeriodicMemoryTrimTimer.Add_Tick({
             try {
                 $proc = [System.Diagnostics.Process]::GetCurrentProcess()
                 $proc.Refresh()
-                if ($proc.WorkingSet64 -ge 512MB) {
+                if ($proc.WorkingSet64 -ge 512MB -and (Test-WmtSafeToTrimWorkingSet) -and -not ($script:FirewallLoadInProgress -or $script:DriverLoadInProgress)) {
                     Clear-WmtCleanerRuleMemoryCaches
                     $script:WmtLegendaryLibraryCache = $null
                     $script:WmtGogLibraryCache = $null
