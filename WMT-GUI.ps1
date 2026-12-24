@@ -89974,7 +89974,7 @@ function Invoke-CompactSelective {
         try {
             foreach ($child in [System.IO.Directory]::EnumerateDirectories($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
                 try {
-                    $attrs = [System.IO.Directory]::GetAttributes($child)
+                    $attrs = [System.IO.DirectoryInfo]::new($child).Attributes
                     if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                     $pending.Push($child)
                 }
@@ -90063,7 +90063,7 @@ function Test-TargetChanged {
             try {
                 foreach ($child in [System.IO.Directory]::EnumerateDirectories($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
                     try {
-                        $attrs = [System.IO.Directory]::GetAttributes($child)
+                        $attrs = [System.IO.DirectoryInfo]::new($child).Attributes
                         if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                         $pending.Push($child)
                     }
@@ -90491,7 +90491,7 @@ function Invoke-ManualSelectiveCompact {
         try {
             foreach ($child in [System.IO.Directory]::EnumerateDirectories($dir, "*", [System.IO.SearchOption]::TopDirectoryOnly)) {
                 try {
-                    $attrs = [System.IO.Directory]::GetAttributes($child)
+                    $attrs = [System.IO.DirectoryInfo]::new($child).Attributes
                     if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                     $pending.Push($child)
                 }
