@@ -84890,6 +84890,440 @@ $lblDrvStatus = Get-Ctrl "lblDrvStatus"
 $btnDrvReload = Get-Ctrl "btnDrvReload"
 $lblDrvLegend = Get-Ctrl "lblDrvLegend"
 
+# === Embedded C# driver-pipeline acceleration ===
+# Wmt.Drivers types (INF parsing, service-registry checks, and list filtering)
+# are compiled once and cached through Add-WmtCachedType. Every accelerated
+# path keeps its original PowerShell implementation as a fallback.
+$script:WmtDriverAccelSource = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+using System.Management.Automation;
+
+namespace Wmt.Drivers
+{
+    public sealed class InfParseResult
+    {
+        public string[] ModelIds = new string[0];
+        public string[] AddServiceNames = new string[0];
+        public bool AddServiceUnresolved = false;
+        public string Error = "";
+    }
+
+    public static class WmtInfParser
+    {
+        public static InfParseResult[] ParseBatch(string[] infPaths)
+        {
+            List<InfParseResult> results = new List<InfParseResult>();
+            if (infPaths != null)
+            {
+                foreach (string path in infPaths)
+                {
+                    results.Add(Parse(path));
+                }
+            }
+            return results.ToArray();
+        }
+
+        public static InfParseResult Parse(string infPath)
+        {
+            InfParseResult result = new InfParseResult();
+            try
+            {
+                string[] rawLines = File.ReadAllLines(infPath);
+                ParseContent(rawLines, result);
+            }
+            catch (Exception ex)
+            {
+                result.Error = ex.Message;
+            }
+            return result;
+        }
+
+        private static string StripComment(string rawLine)
+        {
+            int idx = rawLine.IndexOf(';');
+            if (idx >= 0)
+            {
+                return rawLine.Substring(0, idx);
+            }
+            return rawLine;
+        }
+
+        private static void ParseContent(string[] rawLines, InfParseResult result)
+        {
+            Dictionary<string, List<string>> sections = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            string sectionName = "";
+            foreach (string rawLine in rawLines)
+            {
+                string line = StripComment(rawLine).Trim();
+                if (line.Length == 0)
+                {
+                    continue;
+                }
+                Match sectionMatch = Regex.Match(line, @"^\[(?<name>[^\]]+)\]$");
+                if (sectionMatch.Success)
+                {
+                    sectionName = sectionMatch.Groups["name"].Value.Trim();
+                    List<string> bucket;
+                    if (!sections.TryGetValue(sectionName, out bucket))
+                    {
+                        bucket = new List<string>();
+                        sections[sectionName] = bucket;
+                    }
+                    continue;
+                }
+                if (sectionName.Length > 0)
+                {
+                    sections[sectionName].Add(line);
+                }
+            }
+
+            string architecture = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432");
+            if (string.IsNullOrEmpty(architecture))
+            {
+                architecture = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE");
+            }
+            string architectureDecoration = "";
+            if (string.Equals(architecture, "AMD64", StringComparison.OrdinalIgnoreCase))
+            {
+                architectureDecoration = "NTamd64";
+            }
+            else if (string.Equals(architecture, "ARM64", StringComparison.OrdinalIgnoreCase))
+            {
+                architectureDecoration = "NTarm64";
+            }
+            else if (string.Equals(architecture, "ARM", StringComparison.OrdinalIgnoreCase))
+            {
+                architectureDecoration = "NTarm";
+            }
+            else if (string.Equals(architecture, "x86", StringComparison.OrdinalIgnoreCase))
+            {
+                architectureDecoration = "NTx86";
+            }
+
+            List<string> modelSections = new List<string>();
+            HashSet<string> modelSectionSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> manufacturerLines;
+            if (sections.TryGetValue("Manufacturer", out manufacturerLines))
+            {
+                foreach (string line in manufacturerLines)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+                    int eq = line.IndexOf('=');
+                    if (eq < 1)
+                    {
+                        continue;
+                    }
+                    string[] fields = line.Substring(eq + 1).Split(',');
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        fields[i] = fields[i].Trim().Trim('"');
+                    }
+                    string baseSection = fields.Length > 0 ? fields[0] : "";
+                    if (string.IsNullOrWhiteSpace(baseSection))
+                    {
+                        continue;
+                    }
+                    if (sections.ContainsKey(baseSection) && modelSectionSet.Add(baseSection))
+                    {
+                        modelSections.Add(baseSection);
+                    }
+                    for (int i = 1; i < fields.Length; i++)
+                    {
+                        string decoration = fields[i];
+                        if (string.IsNullOrWhiteSpace(decoration))
+                        {
+                            continue;
+                        }
+                        Match archMatch = Regex.Match(decoration, @"^(?<arch>NT(?:amd64|arm64|arm|x86))(?:\.|$)", RegexOptions.IgnoreCase);
+                        if (archMatch.Success && architectureDecoration.Length > 0 && !string.Equals(archMatch.Groups["arch"].Value, architectureDecoration, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        string decoratedSection = baseSection + "." + decoration;
+                        if (sections.ContainsKey(decoratedSection) && modelSectionSet.Add(decoratedSection))
+                        {
+                            modelSections.Add(decoratedSection);
+                        }
+                    }
+                }
+            }
+
+            List<string> allIds = new List<string>();
+            foreach (string name in modelSections)
+            {
+                List<string> lines;
+                if (!sections.TryGetValue(name, out lines))
+                {
+                    continue;
+                }
+                foreach (string line in lines)
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq < 1)
+                    {
+                        continue;
+                    }
+                    string[] fields = line.Substring(eq + 1).Split(',');
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        fields[i] = fields[i].Trim().Trim('"');
+                    }
+                    if (fields.Length < 2)
+                    {
+                        continue;
+                    }
+                    for (int i = 1; i < fields.Length; i++)
+                    {
+                        if (!string.IsNullOrWhiteSpace(fields[i]))
+                        {
+                            allIds.Add(fields[i]);
+                        }
+                    }
+                }
+            }
+            allIds.Sort(StringComparer.OrdinalIgnoreCase);
+            List<string> uniqueIds = new List<string>();
+            HashSet<string> seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string id in allIds)
+            {
+                if (seenIds.Add(id))
+                {
+                    uniqueIds.Add(id);
+                }
+            }
+            result.ModelIds = uniqueIds.ToArray();
+
+            HashSet<string> svcNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool unresolved = false;
+            foreach (string rawLine in rawLines)
+            {
+                if (!Regex.IsMatch(rawLine, @"^\s*AddService\s*=", RegexOptions.IgnoreCase))
+                {
+                    continue;
+                }
+                if (Regex.IsMatch(rawLine, @"^\s*AddService\s*=\s*,\s*(?:0x[0-9a-f]+|\d+)\s*(?:;.*)?$", RegexOptions.IgnoreCase))
+                {
+                    continue;
+                }
+                Match nameMatch = Regex.Match(rawLine, @"^\s*AddService\s*=\s*""?([A-Za-z0-9_.\-]+)""?\s*(,|$)", RegexOptions.IgnoreCase);
+                if (nameMatch.Success)
+                {
+                    svcNames.Add(nameMatch.Groups[1].Value);
+                }
+                else
+                {
+                    unresolved = true;
+                }
+            }
+            string[] svcArray = new string[svcNames.Count];
+            svcNames.CopyTo(svcArray);
+            result.AddServiceNames = svcArray;
+            result.AddServiceUnresolved = unresolved;
+        }
+    }
+
+    public static class WmtDriverRegistry
+    {
+        public static string[] ExistingServices(string[] serviceNames)
+        {
+            List<string> present = new List<string>();
+            if (serviceNames == null)
+            {
+                return present.ToArray();
+            }
+            foreach (string name in serviceNames)
+            {
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+                bool exists = false;
+                RegistryKey key = null;
+                try
+                {
+                    key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name, false);
+                    exists = key != null;
+                }
+                catch
+                {
+                    exists = false;
+                }
+                finally
+                {
+                    if (key != null)
+                    {
+                        try
+                        {
+                            key.Dispose();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                if (exists)
+                {
+                    present.Add(name);
+                }
+            }
+            return present.ToArray();
+        }
+    }
+
+    public sealed class WmtDriverFilter
+    {
+        private string query;
+        private string statusFilter;
+
+        public WmtDriverFilter()
+        {
+            this.query = "";
+            this.statusFilter = "";
+        }
+
+        public string Query
+        {
+            get { return query; }
+            set { query = value; }
+        }
+
+        public string StatusFilter
+        {
+            get { return statusFilter; }
+            set { statusFilter = value; }
+        }
+
+        public bool Matches(object row)
+        {
+            return RowMatches(row, this.query, this.statusFilter);
+        }
+
+        public static bool RowMatches(object row, string query, string statusFilter)
+        {
+            if (row == null)
+            {
+                return false;
+            }
+            string q = query;
+            if (q == null)
+            {
+                q = "";
+            }
+            if (!IsBlankQuery(q))
+            {
+                if (!RowMatchesQuery(row, q.Trim()))
+                {
+                    return false;
+                }
+            }
+            if (!string.IsNullOrEmpty(statusFilter))
+            {
+                string status = GetProperty(row, "Status");
+                if (!string.Equals(status, statusFilter, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool RowMatchesQuery(object row, string query)
+        {
+            if (query.Length == 0)
+            {
+                return true;
+            }
+            string[] fields = new string[]
+            {
+                GetProperty(row, "Status"),
+                GetProperty(row, "Class"),
+                GetProperty(row, "Provider"),
+                GetProperty(row, "OriginalName"),
+                GetProperty(row, "PublishedName"),
+                GetProperty(row, "DisplayVer"),
+                GetProperty(row, "DisplayDate"),
+                GetProperty(row, "DevicesText"),
+                GetProperty(row, "DevicesTooltip")
+            };
+            foreach (string field in fields)
+            {
+                if (field != null && field.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsBlankQuery(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return true;
+            }
+            return string.Equals(text, "Search Drivers...", StringComparison.OrdinalIgnoreCase) || string.Equals(text, "Search drivers...", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetProperty(object row, string name)
+        {
+            try
+            {
+                PSObject ps = PSObject.AsPSObject(row);
+                PSPropertyInfo prop = ps.Properties[name];
+                if (prop != null)
+                {
+                    object value = prop.Value;
+                    if (value == null)
+                    {
+                        return "";
+                    }
+                    return Convert.ToString(value, CultureInfo.InvariantCulture);
+                }
+            }
+            catch
+            {
+            }
+            return "";
+        }
+    }
+}
+'@
+$script:DriverAccelReady = $false
+$script:DriverFilter = $null
+function Start-WmtDriverAccel {
+    if ($script:DriverAccelReady) { return }
+    if ('Wmt.Drivers.WmtInfParser' -as [type]) { $script:DriverAccelReady = $true; return }
+    try {
+        Add-WmtCachedType -TypeDefinition $script:WmtDriverAccelSource -CacheTag 'driver-accel' -ErrorAction Stop | Out-Null
+    }
+    catch { }
+    $script:DriverAccelReady = ('Wmt.Drivers.WmtInfParser' -as [type]) -ne $null
+}
+function Get-DriverFilterPredicate {
+    # Compiled Predicate<object> for the driver list when the C# acceleration
+    # type is available; $null otherwise so callers keep the scriptblock filter.
+    if (-not ('Wmt.Drivers.WmtDriverFilter' -as [type])) { return $null }
+    if (-not $script:DriverFilter) {
+        try {
+            $script:DriverFilter = New-Object Wmt.Drivers.WmtDriverFilter
+            $script:DriverFilter.Query = if ($txtDrvSearch) { [string]$txtDrvSearch.Text } else { "" }
+            $script:DriverFilter.StatusFilter = [string]$script:DriverStatusFilter
+        }
+        catch { $script:DriverFilter = $null; return $null }
+    }
+    try {
+        return [System.Delegate]::CreateDelegate([System.Predicate[object]], $script:DriverFilter, 'Matches')
+    }
+    catch { return $null }
+}
 function Set-DriverPackageRows {
 param([object[]]$Rows)
 # Do not mutate an ObservableCollection while its CollectionView is inside
@@ -84918,6 +85352,8 @@ if ($lstDrivers) {
             if (-not [string]::IsNullOrWhiteSpace($script:DriverStatusFilter) -and [string]$row.Status -ne $script:DriverStatusFilter) { return $false }
             return $true
         }
+        $driverFilterPredicate = Get-DriverFilterPredicate
+        if ($driverFilterPredicate) { $script:DriverCollectionView.Filter = $driverFilterPredicate }
     }
 }
 }
@@ -84935,6 +85371,8 @@ if ($lstDrivers) {
             if (-not [string]::IsNullOrWhiteSpace($script:DriverStatusFilter) -and [string]$row.Status -ne $script:DriverStatusFilter) { return $false }
             return $true
         }
+        $driverFilterPredicate = Get-DriverFilterPredicate
+        if ($driverFilterPredicate) { $script:DriverCollectionView.Filter = $driverFilterPredicate }
     }
     $lstDrivers.ItemsSource = $script:DriverPackages
 }
@@ -84957,6 +85395,7 @@ if ([string]::IsNullOrWhiteSpace($Status) -or $script:DriverStatusFilter -eq $St
     $script:DriverStatusFilter = ""
 }
 else { $script:DriverStatusFilter = $Status }
+if ($script:DriverFilter) { try { $script:DriverFilter.StatusFilter = [string]$script:DriverStatusFilter } catch {} }
 foreach ($entry in @($script:DriverLegendLinks.GetEnumerator())) {
     $link = $entry.Value
     if (-not $link) { continue }
@@ -85329,6 +85768,7 @@ try { return [bool](Test-WmtAggressiveTrayMemoryMode) } catch { return $false }
 function Start-DriverUsageLoad {
 param([string[]]$Infs)
 if (-not $script:DriverLoadInProgress) { return }
+Start-WmtDriverAccel
 $script:DriverLoadPhase = "Usage"
 Set-DriverStatus "Driver packages loaded — checking device/service usage in background..." -Visible $true
 
@@ -85336,7 +85776,7 @@ $infModelEntriesBody = ${function:Get-WmtInfModelEntries}.ToString()
 $declaredHardwareIdsBody = ${function:Get-WmtInfDeclaredHardwareIds}.ToString()
 $modelIdHelperFunctions = "function Get-WmtInfModelEntries {`r`n$infModelEntriesBody`r`n}`r`nfunction Get-WmtInfDeclaredHardwareIds {`r`n$declaredHardwareIdsBody`r`n}"
 $usageWorker = @'
-param($infs, $infSvcCache)
+param($infs, $infSvcCache, $accelSource)
 __MODEL_ID_HELPERS__
 $result = [PSCustomObject]@{ Success = $false; Usage = $null; Services = $null; InfServiceCache = $null; ModelIds = $null; ModelIdErrors = $null; Error = "" }
 try {
@@ -85381,6 +85821,13 @@ try {
     $modelIdErrors = @{}
     $svcCache = if ($infSvcCache) { $infSvcCache } else { @{} }
     $newSvcCache = @{}
+    $infParserType = 'Wmt.Drivers.WmtInfParser' -as [type]
+    $driverRegistryType = 'Wmt.Drivers.WmtDriverRegistry' -as [type]
+    if (-not $infParserType -and $accelSource) {
+        try { Add-Type -TypeDefinition $accelSource -Language CSharp -ErrorAction Stop } catch {}
+        $infParserType = 'Wmt.Drivers.WmtInfParser' -as [type]
+        $driverRegistryType = 'Wmt.Drivers.WmtDriverRegistry' -as [type]
+    }
     foreach ($infName in @($infs)) {
         if ([string]::IsNullOrWhiteSpace([string]$infName)) { continue }
         $infPath = Join-Path $env:SystemRoot ("INF\" + $infName)
@@ -85389,10 +85836,23 @@ try {
             throw "Cannot verify driver service bindings for $infName : INF is missing."
         }
         $infLower = [string]$infName.ToLowerInvariant()
-        try { $modelIdsByInf[$infLower] = [string[]]@(Get-WmtInfDeclaredHardwareIds -InfPath $infPath) }
-        catch {
-            $modelIdsByInf[$infLower] = @()
-            $modelIdErrors[$infLower] = $_.Exception.Message
+        $parsedInf = $null
+        if ($infParserType) {
+            try {
+                $parsedInf = $infParserType::Parse($infPath)
+                if ($parsedInf -and $parsedInf.Error) { $parsedInf = $null }
+            }
+            catch { $parsedInf = $null }
+        }
+        if ($parsedInf) {
+            $modelIdsByInf[$infLower] = [string[]]@($parsedInf.ModelIds)
+        }
+        else {
+            try { $modelIdsByInf[$infLower] = [string[]]@(Get-WmtInfDeclaredHardwareIds -InfPath $infPath) }
+            catch {
+                $modelIdsByInf[$infLower] = @()
+                $modelIdErrors[$infLower] = $_.Exception.Message
+            }
         }
         $stamp = ""
         try { $stamp = (Get-Item -LiteralPath $infPath -ErrorAction Stop).LastWriteTimeUtc.Ticks.ToString() } catch {}
@@ -85408,24 +85868,30 @@ try {
             }
         }
         if ($null -eq $svcNames) {
-            $svcNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            try {
-                foreach ($line in @(Get-Content -LiteralPath $infPath -ErrorAction Stop)) {
-                    if ($line -notmatch '(?i)^\s*AddService\s*=') { continue }
-                    # A blank service name with numeric flags is a valid NULL-driver declaration.
-                    if ($line -match '(?i)^\s*AddService\s*=\s*,\s*(?:0x[0-9a-f]+|\d+)\s*(?:;.*)?$') { continue }
-                    if ($line -match '(?i)^\s*AddService\s*=\s*"?([A-Za-z0-9_\.\-]+)"?\s*(,|$)') {
-                        [void]$svcNames.Add($matches[1])
-                    }
-                    else {
-                        # Unresolved %tokens% and unknown AddService syntax are
-                        # NOT proof of an unused driver; mark only this INF unknown.
-                        $hasUnresolvedService = $true
+            if ($parsedInf) {
+                $svcNames = [string[]]$parsedInf.AddServiceNames
+                $hasUnresolvedService = [bool]$parsedInf.AddServiceUnresolved
+            }
+            else {
+                $svcNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                try {
+                    foreach ($line in @(Get-Content -LiteralPath $infPath -ErrorAction Stop)) {
+                        if ($line -notmatch '(?i)^\s*AddService\s*=') { continue }
+                        # A blank service name with numeric flags is a valid NULL-driver declaration.
+                        if ($line -match '(?i)^\s*AddService\s*=\s*,\s*(?:0x[0-9a-f]+|\d+)\s*(?:;.*)?$') { continue }
+                        if ($line -match '(?i)^\s*AddService\s*=\s*"?([A-Za-z0-9_\.\-]+)"?\s*(,|$)') {
+                            [void]$svcNames.Add($matches[1])
+                        }
+                        else {
+                            # Unresolved %tokens% and unknown AddService syntax are
+                            # NOT proof of an unused driver; mark only this INF unknown.
+                            $hasUnresolvedService = $true
+                        }
                     }
                 }
-            }
-            catch {
-                throw "Cannot verify driver service bindings for $infName : $($_.Exception.Message)"
+                catch {
+                    throw "Cannot verify driver service bindings for $infName : $($_.Exception.Message)"
+                }
             }
         }
         if ($stamp) { $newSvcCache[$infLower] = @{ Stamp = $stamp; Names = @($svcNames); Verified = (-not $hasUnresolvedService) } }
@@ -85435,9 +85901,21 @@ try {
         }
         if (@($svcNames).Count -eq 0) { continue }
 
+        $registrySet = $null
+        if ($driverRegistryType) {
+            try {
+                $existingNames = $driverRegistryType::ExistingServices([string[]]@($svcNames))
+                $registrySet = [System.Collections.Generic.HashSet[string]]::new([string[]]$existingNames, [System.StringComparer]::OrdinalIgnoreCase)
+            }
+            catch { $registrySet = $null }
+        }
         $present = @()
         foreach ($svcName in @($svcNames)) {
-            $installed = $svcState.ContainsKey($svcName) -or (Test-Path -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Services\" + $svcName) -ErrorAction Stop)
+            $installed = $svcState.ContainsKey($svcName)
+            if (-not $installed) {
+                if ($registrySet) { $installed = $registrySet.Contains($svcName) }
+                else { $installed = Test-Path -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Services\" + $svcName) -ErrorAction Stop }
+            }
             if (-not $installed) { continue }
             $isRunning = ($svcState.ContainsKey($svcName) -and $svcState[$svcName] -eq "Running")
             $present += [PSCustomObject]@{ Name = $svcName; Running = $isRunning }
@@ -85456,7 +85934,7 @@ $usageWorker = $usageWorker.Replace('__MODEL_ID_HELPERS__', $modelIdHelperFuncti
 
 try {
     if (-not $script:DriverInfServiceCache) { $script:DriverInfServiceCache = @{} }
-    $script:DriverLoadRunspace = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript($usageWorker).AddArgument(@($Infs)).AddArgument($script:DriverInfServiceCache)
+    $script:DriverLoadRunspace = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript($usageWorker).AddArgument(@($Infs)).AddArgument($script:DriverInfServiceCache).AddArgument($script:WmtDriverAccelSource)
     $script:DriverLoadAsyncResult = $script:DriverLoadRunspace.BeginInvoke()
     $script:DriverPoolRetryAtUtc = $null
 }
@@ -85579,6 +86057,7 @@ Register-WmtUiPollOperation -Name "DriverUsageLoad" -IntervalMs 200 -TimeoutMs 1
 function Start-DriverListLoad {
 param([switch]$Force)
 if (-not $lstDrivers) { return }
+Start-WmtDriverAccel
 
 if ($script:DriverLoadInProgress) {
     if (-not $Force) { return }
@@ -87702,6 +88181,7 @@ $script:DrvSearchDebounceTimer.Add_Tick({
 $txtDrvSearch.Add_TextChanged({
     try { $script:DrvSearchDebounceTimer.Stop() } catch {}
     try { $script:DrvSearchDebounceTimer.Start() } catch {}
+    if ($script:DriverFilter) { try { $script:DriverFilter.Query = [string]$txtDrvSearch.Text } catch {} }
     $hasRealText = (-not [string]::IsNullOrWhiteSpace($txtDrvSearch.Text)) -and
                     ($txtDrvSearch.Text -notin @("Search Drivers...", "Search drivers..."))
     if ($btnDrvClearSearch) {
