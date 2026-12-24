@@ -64577,7 +64577,159 @@ try { if ($Item.PSObject.Properties["CustomUpdateCommand"]) { $hasCustomCommand 
 return (-not $hasCustomCommand)
 }
 
+$script:WmtUpdateInventorySource = @'
+using System;
+using System.Collections.Generic;
+using Microsoft.Win32;
+
+namespace Wmt.Update
+{
+    // One installed-application entry from an Uninstall registry key. Property
+    // names mirror the PSCustomObject the PowerShell fallback builds so every
+    // downstream consumer reads them unchanged.
+    public sealed class InstalledAppEntry
+    {
+        public string ProductCode { get; set; }
+        public string DisplayName { get; set; }
+        public string InstallLocation { get; set; }
+        public string DisplayIcon { get; set; }
+        public string UninstallString { get; set; }
+        public string WinGetPackageIdentifier { get; set; }
+        public string WinGetSourceIdentifier { get; set; }
+
+        public InstalledAppEntry()
+        {
+            ProductCode = String.Empty;
+            DisplayName = String.Empty;
+            InstallLocation = String.Empty;
+            DisplayIcon = String.Empty;
+            UninstallString = String.Empty;
+            WinGetPackageIdentifier = String.Empty;
+            WinGetSourceIdentifier = String.Empty;
+        }
+    }
+
+    public static class InstalledApps
+    {
+        private const string UninstallPath64 = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+        private const string UninstallPathWow = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+
+        private static string ReadString(RegistryKey key, string name)
+        {
+            object value = null;
+            try { value = key.GetValue(name); }
+            catch { return String.Empty; }
+            if (value == null) return String.Empty;
+            string text = value as string;
+            if (text == null)
+            {
+                try { text = value.ToString(); }
+                catch { return String.Empty; }
+            }
+            return text.Trim();
+        }
+
+        private static void ReadHive(RegistryKey uninstallKey, List<InstalledAppEntry> result)
+        {
+            string[] childNames;
+            try { childNames = uninstallKey.GetSubKeyNames(); }
+            catch { childNames = new String[0]; }
+            if (childNames == null) childNames = new String[0];
+            foreach (string childName in childNames)
+            {
+                RegistryKey childKey = null;
+                try
+                {
+                    childKey = uninstallKey.OpenSubKey(childName);
+                    if (childKey == null) continue;
+                    // Get-ItemProperty returns $null for a key that defines no
+                    // values, and the PowerShell fallback skips those. Mirror that
+                    // so empty placeholder keys (e.g. stale Steam entries) are not
+                    // surfaced as installed applications.
+                    string[] valueNames = null;
+                    try { valueNames = childKey.GetValueNames(); }
+                    catch { valueNames = new String[0]; }
+                    if (valueNames == null || valueNames.Length == 0) continue;
+                    InstalledAppEntry entry = new InstalledAppEntry();
+                    entry.ProductCode = (childName ?? String.Empty).Trim();
+                    entry.DisplayName = ReadString(childKey, "DisplayName");
+                    entry.InstallLocation = ReadString(childKey, "InstallLocation");
+                    entry.DisplayIcon = ReadString(childKey, "DisplayIcon");
+                    entry.UninstallString = ReadString(childKey, "UninstallString");
+                    entry.WinGetPackageIdentifier = ReadString(childKey, "WinGetPackageIdentifier");
+                    entry.WinGetSourceIdentifier = ReadString(childKey, "WinGetSourceIdentifier");
+                    result.Add(entry);
+                }
+                finally
+                {
+                    if (childKey != null) { try { childKey.Close(); } catch { } }
+                }
+            }
+        }
+
+        private static RegistryKey OpenUninstall(RegistryKey baseKey, string path, string label)
+        {
+            RegistryKey uninstall = null;
+            try { uninstall = baseKey.OpenSubKey(path); }
+            catch { }
+            if (uninstall == null)
+                throw new InvalidOperationException("Uninstall registry key could not be read: " + label);
+            return uninstall;
+        }
+
+        public static InstalledAppEntry[] ReadAll()
+        {
+            List<InstalledAppEntry> result = new List<InstalledAppEntry>();
+
+            RegistryKey hkcu = OpenUninstall(Registry.CurrentUser, UninstallPath64, "HKCU");
+            try { ReadHive(hkcu, result); }
+            finally { try { hkcu.Close(); } catch { } }
+
+            RegistryKey hklmBase = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            try
+            {
+                RegistryKey hklm64 = OpenUninstall(hklmBase, UninstallPath64, "HKLM");
+                try { ReadHive(hklm64, result); }
+                finally { try { hklm64.Close(); } catch { } }
+
+                RegistryKey hklmWow = OpenUninstall(hklmBase, UninstallPathWow, "HKLM WOW6432Node");
+                try { ReadHive(hklmWow, result); }
+                finally { try { hklmWow.Close(); } catch { } }
+            }
+            finally { try { hklmBase.Close(); } catch { } }
+
+            return result.ToArray();
+        }
+    }
+}
+'@
+$script:WmtUpdateInventoryAccelReady = $false
+$script:WmtUpdateInventoryAccelAttempted = $false
+function Start-WmtUpdateInventoryAccel {
+# Compilation is deterministic: attempt it once per runspace. The per-call
+# type check still picks up the type when another runspace compiled it.
+if ($script:WmtUpdateInventoryAccelReady) { return }
+if ('Wmt.Update.InstalledApps' -as [type]) { $script:WmtUpdateInventoryAccelReady = $true; return }
+if ($script:WmtUpdateInventoryAccelAttempted) { return }
+$script:WmtUpdateInventoryAccelAttempted = $true
+try {
+    Add-WmtCachedType -TypeDefinition $script:WmtUpdateInventorySource -CacheTag 'update-inventory-accel' -ErrorAction Stop | Out-Null
+}
+catch { }
+$script:WmtUpdateInventoryAccelReady = ('Wmt.Update.InstalledApps' -as [type]) -ne $null
+}
 function Get-WmtUpdateInstalledApplicationEntries {
+# Prefer the compiled registry reader: it enumerates the same three Uninstall
+# hives with Microsoft.Win32.Registry and was verified field-for-field against
+# this fallback. Any C# failure falls through to the PowerShell path below,
+# which keeps the fail-closed behavior intact.
+Start-WmtUpdateInventoryAccel
+if ('Wmt.Update.InstalledApps' -as [type]) {
+    try {
+        return @([Wmt.Update.InstalledApps]::ReadAll())
+    }
+    catch { }
+}
 $paths = @(
     'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
     'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
