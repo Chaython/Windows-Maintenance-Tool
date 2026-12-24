@@ -84891,6 +84891,26 @@ if ($selectedName) {
 }
 }
 
+function Refresh-FirewallListItem {
+    # Targeted single-row refresh: remove+reinsert re-realizes only this row's
+    # container. Items.Refresh() re-renders every realized row, which hitched
+    # scrolling when a rule click's detail load landed mid-scroll.
+    param($Rule)
+    if (-not $lstFw -or -not $Rule) { return }
+    $items = $lstFw.Items
+    $idx = -1
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        if ([object]::ReferenceEquals($items[$i], $Rule)) { $idx = $i; break }
+    }
+    if ($idx -lt 0) { return }
+    $selIndex = $lstFw.SelectedIndex
+    try {
+        $items.RemoveAt($idx)
+        $items.Insert($idx, $Rule)
+        if ($selIndex -ge 0 -and $selIndex -lt $items.Count) { $lstFw.SelectedIndex = $selIndex }
+    } catch { }
+}
+
 function Stop-FirewallDetailLoad {
 try { Unregister-WmtUiPollOperation -Name "FirewallDetailLoad" } catch {}
 $script:FirewallDetailTimer = $null
@@ -84931,17 +84951,12 @@ $name = [string]$Rule.Name
 if (-not $script:FirewallDetailCache) { $script:FirewallDetailCache = @{} }
 if ($script:FirewallDetailCache.ContainsKey($name)) {
     Set-FirewallRuleDetails -Rule $Rule -Details $script:FirewallDetailCache[$name]
-    if ($lstFw) { $lstFw.Items.Refresh() }
+    Refresh-FirewallListItem $Rule
     return
 }
 
 if ($script:FirewallDetailJob -and $script:FirewallDetailJob.Name -eq $name) { return }
 Stop-FirewallDetailLoad
-
-Set-FirewallRuleProperty -Rule $Rule -Name "Protocol" -Value "..."
-Set-FirewallRuleProperty -Rule $Rule -Name "LocalPort" -Value "..."
-Set-FirewallRuleProperty -Rule $Rule -Name "DetailsLoading" -Value $true
-if ($lstFw) { $lstFw.Items.Refresh() }
 
 $script:FirewallDetailToken++
 $token = $script:FirewallDetailToken
@@ -84979,6 +84994,10 @@ $ps = (New-WmtPooledPowerShell -PoolKind UiSupport).AddScript({
 
 $async = $ps.BeginInvoke()
 $script:FirewallDetailJob = [PSCustomObject]@{ Name = $name; PowerShell = $ps; Async = $async; Token = $token }
+Set-FirewallRuleProperty -Rule $Rule -Name "Protocol" -Value "..."
+Set-FirewallRuleProperty -Rule $Rule -Name "LocalPort" -Value "..."
+Set-FirewallRuleProperty -Rule $Rule -Name "DetailsLoading" -Value $true
+Refresh-FirewallListItem $Rule
 $script:FirewallDetailTimer = $null
 Register-WmtUiPollOperation -Name "FirewallDetailLoad" -IntervalMs 150 -TestComplete { $false } -OnTick {
         if (-not $script:FirewallDetailJob -or -not $script:FirewallDetailJob.Async.IsCompleted) { return }
@@ -85008,7 +85027,8 @@ Register-WmtUiPollOperation -Name "FirewallDetailLoad" -IntervalMs 150 -TestComp
                 Update-FirewallListView
             }
             elseif ($lstFw) {
-                $lstFw.Items.Refresh()
+                if ($target.Count -gt 0) { Refresh-FirewallListItem $target[0] }
+                elseif ($lstFw.SelectedItem) { Refresh-FirewallListItem $lstFw.SelectedItem }
             }
         }
         catch {
@@ -85034,7 +85054,7 @@ $name = [string]$Rule.Name
 if (-not $script:FirewallDetailCache) { $script:FirewallDetailCache = @{} }
 if ($script:FirewallDetailCache.ContainsKey($name)) {
     Set-FirewallRuleDetails -Rule $Rule -Details $script:FirewallDetailCache[$name]
-    if ($lstFw) { $lstFw.Items.Refresh() }
+    Refresh-FirewallListItem $Rule
     return
 }
 
@@ -85050,7 +85070,7 @@ if ($Synchronous) {
         Set-FirewallRuleProperty -Rule $Rule -Name "DetailsLoading" -Value $false
         Write-GuiLog "[Firewall] Failed to load selected rule details: $($details.Error)"
     }
-    if ($lstFw) { $lstFw.Items.Refresh() }
+    Refresh-FirewallListItem $Rule
     Set-FirewallStatus "" -Visible $false
     return
 }
