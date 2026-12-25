@@ -7281,7 +7281,9 @@ jobs:
           $driverNativeAssign = $driverInstallFn.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$nativeSource' }, $true)
           Assert-Wmt ($null -ne $driverNativeAssign) 'driver install helper contains embedded native source'
           $driverNativeSource = [string]$driverNativeAssign.Right.Expression.Value
-          Add-Type -TypeDefinition $driverNativeSource -Language CSharp -CompilerOptions @('/langversion:5') -ErrorAction Stop
+          $driverAddTypeArgs = @{ TypeDefinition = $driverNativeSource; Language = 'CSharp'; ErrorAction = 'Stop' }
+          if ($PSVersionTable.PSVersion.Major -ge 6) { $driverAddTypeArgs['CompilerOptions'] = @('/langversion:5') }
+          Add-Type @driverAddTypeArgs
           $driverProbeInf = Join-Path ([IO.Path]::GetTempPath()) ('wmt-driver-probe-' + [guid]::NewGuid().ToString('N') + '.inf')
           [IO.File]::WriteAllText($driverProbeInf, "; WMT native driver probe`n")
           try {
