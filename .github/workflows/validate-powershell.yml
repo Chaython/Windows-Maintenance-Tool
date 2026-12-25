@@ -80,6 +80,43 @@ jobs:
               throw "PowerShell syntax validation failed."
           }
 
+      - name: Smoke test XAML nav structure
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+
+          $navBtnRegex = [regex]'Style\s*=\s*"\{StaticResource NavBtn\}"[^>]*?\bTag\s*=\s*"(?<tag>[^"\s]+)"'
+          $tags = @($navBtnRegex.Matches($source) | ForEach-Object { $_.Groups['tag'].Value })
+          if ($tags.Count -eq 0) {
+              throw 'No navigation buttons with Style="{StaticResource NavBtn}" and Tag= were found in WMT-GUI.ps1.'
+          }
+          $missing = @()
+          foreach ($tag in $tags) {
+              if ($source -notmatch [regex]::Escape('Name="' + $tag + '"')) {
+                  $missing += $tag
+              }
+          }
+          if ($missing.Count -gt 0) {
+              throw "Navigation button Tag(s) have no matching panel Name: $($missing -join ', ')"
+          }
+
+          $corePanels = @(
+              'pnlUpdates', 'pnlTweaks', 'pnlHealth', 'pnlNetwork', 'pnlFirewall',
+              'pnlDrivers', 'pnlCleanup', 'pnlUtils', 'pnlMyDevice', 'pnlSupport'
+          )
+          foreach ($panel in $corePanels) {
+              if ($source -notmatch [regex]::Escape('Name="' + $panel + '"')) {
+                  throw "Core panel missing from WMT-GUI.ps1: Name='$panel'"
+              }
+          }
+
+          if ($source -notmatch '<StackPanel\s[^>]*?\bName\s*=\s*"pnlNavButtons"') {
+              throw 'The pnlNavButtons StackPanel was not found in WMT-GUI.ps1.'
+          }
+
+          Write-Host ('PASS: {0} navigation button Tag(s) resolve to panel Names; all core panels and the pnlNavButtons StackPanel exist.' -f $tags.Count)
+
       - name: Smoke test WinGet comparator-version rows
         shell: powershell
         run: |
