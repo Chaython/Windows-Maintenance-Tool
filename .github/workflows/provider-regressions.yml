@@ -6337,8 +6337,8 @@ jobs:
               $deepLogFallback = @(Get-CleanerMlScanTargets -Rule $deepLogRule | ForEach-Object { $_.FullName })
               $deepParallelAllFallback = @(Get-CleanerMlDeepScanTargetsParallel -Rule $deepAllRule -ProgressLabel "Deep" | ForEach-Object { $_.FullName })
               $deepParallelLogFallback = @(Get-CleanerMlDeepScanTargetsParallel -Rule $deepLogRule -ProgressLabel "Deep" | ForEach-Object { $_.FullName })
-              Assert ($deepAllFallback -contains $fixtureRoot) "Non-parallel deep fallback omitted the scan root."
-              Assert ($deepParallelAllFallback -contains $fixtureRoot) "Parallel deep fallback omitted the scan root."
+              Assert ($deepAllFallback -contains $fixtureRoot) "Non-parallel deep fallback omitted the scan root. count=$($deepAllFallback.Count) fixture=[$fixtureRoot] first=[$($deepAllFallback | Select-Object -First 1)]"
+              Assert ($deepParallelAllFallback -contains $fixtureRoot) "Parallel deep fallback omitted the scan root. count=$($deepParallelAllFallback.Count) fixture=[$fixtureRoot] first=[$($deepParallelAllFallback | Select-Object -First 1)]"
               Compare-PathLists -Label "deep-parallel-all fallback" -Expected $deepAllFallback -Actual $deepParallelAllFallback
               Compare-PathLists -Label "deep-parallel-log fallback" -Expected $deepLogFallback -Actual $deepParallelLogFallback
 
