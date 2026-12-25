@@ -1589,6 +1589,8 @@ jobs:
 
           foreach ($name in @(
                   'Get-WmtUpdateItemKey',
+                  'Start-WmtUpdateInventoryAccel',
+                  'Start-WmtProcessSnapshotAccel',
                   'Test-WmtUpdateStandardWingetItem',
                   'Get-WmtUpdateInstalledApplicationEntries',
                   'Get-WmtUpdateWingetPackageIdFromProductCode',
@@ -1601,6 +1603,7 @@ jobs:
                   'Get-WmtUpdatePackageMetadata',
                   'Test-WmtUpdatePathWithinDirectory',
                   'Test-WmtUpdatePathEqual',
+                  'Get-WmtUpdateProcessSnapshot',
                   'Get-WmtUpdateProcessCreationTicks',
                   'Test-WmtUpdateProcessChildRelationship',
                   'Test-WmtUpdateProcessIdentityPresent',

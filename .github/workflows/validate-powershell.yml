@@ -534,7 +534,7 @@ jobs:
           $ast = [System.Management.Automation.Language.Parser]::ParseFile(
               (Resolve-Path '.\\WMT-GUI.ps1').Path, [ref]$tokens, [ref]$parseErrors)
           if ($parseErrors.Count -ne 0) { throw 'WMT must parse before search matching tests.' }
-          foreach ($name in @('ConvertTo-WmtQuickFindTokens', 'Get-WmtQuickFindMatchRank')) {
+          foreach ($name in @('Start-WmtQuickFindAccel', 'ConvertTo-WmtQuickFindTokens', 'Get-WmtQuickFindMatchRank')) {
               $functionAst = $ast.Find({
                   param($node)
                   $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
