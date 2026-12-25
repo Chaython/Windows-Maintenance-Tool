@@ -6202,6 +6202,9 @@ jobs:
           $systemPath = Join-Path $fixtureRoot "system.log"
           try {
               foreach ($d in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot, $typeCacheRoot)) { [void][System.IO.Directory]::CreateDirectory($d) }
+              # Runner TEMP can use an 8.3 short name (RUNNER~1) while DirectoryInfo.FullName
+              # returns the long path; normalize before string comparisons below.
+              $fixtureRoot = (Get-Item -LiteralPath $fixtureRoot -Force).FullName
 
               $files = @(
                   @("root.log", "11111"), @("root.txt", "222"), @("noext", "44"),
